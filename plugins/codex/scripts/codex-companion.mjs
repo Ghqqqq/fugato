@@ -3348,6 +3348,13 @@ function directProgressQueue(writeLine, onError) {
       else lines.push(line);
       draining ??= drain();
     },
+    // Events evicted from the retained window before they were read join the
+    // current omission episode, so displayed plus omitted lines still add up.
+    skip(count) {
+      if (stopped || !(count > 0)) return;
+      omitted += count;
+      draining ??= drain();
+    },
     async flush() { await draining; if (failure) throw failure; },
     stop() { stopped = true; lines.length = 0; omitted = 0; }
   };
@@ -3560,7 +3567,13 @@ async function waitForJob(workspaceRoot, job, { owner, timeoutSec, minIntervalSe
         if (unresolvedTask(current) && current.status === "failed") recovery = current.recovery ?? resolution?.recovery;
       }
       const next = (current.activity ?? []).filter(event => event.seq > cursor);
-      if (next[0]?.seq > cursor + 1) activityEvicted += next[0].seq - cursor - 1;
+      if (next[0]?.seq > cursor + 1) {
+        const evicted = next[0].seq - cursor - 1;
+        activityEvicted += evicted;
+        // Count only gaps after this reader has seen activity, not history
+        // that was already evicted before its first read.
+        if (cursor > 0) progress?.skip(evicted);
+      }
       for (const event of next) {
         if (direct && !quiet) {
           const text = redactActivity(formatActivity(event, { root: current.request?.cwd ?? workspaceRoot })).replace(/\s+/g, " ").trim();
