@@ -1262,7 +1262,11 @@ async function executeTaskRun(request) {
   } catch (error) {
     if (!runtime.reason) throw error;
     const saved = readStoredJob(workspaceRoot, request.jobId);
-    result = { status: 1, threadId: saved.threadId, turnId: saved.turnId, finalMessage: "Task interrupted.", touchedFiles: [], turnEnded: false };
+    // A stop observed before submission sent no turn: nothing is left running,
+    // so the interruption is confirmed rather than awaiting a turn outcome.
+    const notStarted = error?.code === "TURN_NOT_STARTED_STOPPED" && !saved.turnId && !saved.turnSubmission;
+    result = { status: 1, threadId: saved.threadId, turnId: saved.turnId, finalMessage: "Task interrupted.", touchedFiles: [],
+      turnEnded: notStarted, ...(notStarted ? { turnResolution: "notStarted" } : {}) };
   } finally {
     try {
       const saved = readStoredJob(workspaceRoot, request.jobId);

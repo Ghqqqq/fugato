@@ -9,7 +9,8 @@ const native = 'fugato:codex-native', gemini = 'fugato:gemini-native', key = 'na
 const flag = (argv, name) => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined;
 const ok = value => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: '' });
 const noop = async e => e;
-const defer = () => Promise.withResolvers();
+// Node 18 has no Promise.withResolvers.
+const defer = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 function supported(t, command, name) {
   const options = COMMAND_OPTIONS[command];
   if ([...options.valueOptions, ...(options.internalValueOptions || [])].includes(name)) return;
