@@ -887,7 +887,7 @@ function blocked(message, state = {}, code = 'native_adapter_error') {
 // A small argv tokenizer, never a shell. Quotes/backslashes allow cwd with spaces;
 // command substitution, expansions and shell operators have no special meaning.
 const invalidHeader = () => { throw new Error(`Invalid DUET header. Allowed flags: ${ALLOWED}.`); };
-function promptHeader(text) {
+export function promptHeader(text) {
   const newline = text.indexOf('\n');
   const firstLine = text.slice(0, newline < 0 ? undefined : newline).replace(/\r$/, '');
   const prefix = /^[ \t]*DUET:[ \t]+/.exec(firstLine);
@@ -915,7 +915,7 @@ function hasSteeringRoleHeader(text) {
   return hasRoleFlag(promptHeader(text)?.tokens ?? []);
 }
 
-function parsePrompt(text) {
+export function parsePrompt(text) {
   const header = promptHeader(text);
   if (!header) return { brief: text, flags: [] };
   if (header.invalid) invalidHeader();
