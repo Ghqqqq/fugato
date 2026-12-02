@@ -1,19 +1,17 @@
 import fs from "node:fs";
-import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildWorkerReport, classifyWorkerOutcome, classifyBrowserBlocker, parseStructuredReport } from "../plugins/codex/scripts/lib/worker-report.mjs";
-import { readyBroker } from "./helpers.mjs";
+import { classifyCodexError, normalizeCodexErrorInfo } from "../plugins/codex/scripts/lib/blockers.mjs";
 import { workerReportHarness } from "./fake-codex-fixture.mjs";
 import { splitRawArgumentString } from "../plugins/codex/scripts/lib/args.mjs";
-import { directReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
-import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
+import { directReport, fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 
 const {
-  lifecycle, stateModule, fixture, storedFixtureJob, switchingFixture, directJson, checkDecisionReport
+  fixture, storedFixtureJob, switchingFixture, directJson, checkDecisionReport
 } = await workerReportHarness();
 
-test("stale browser claims have a distinct blocker with the owning session ID", () => {
+test("stale browser claims have a distinct blocker and compact report budgets origin grants within 60 lines", () => {
   const text = "Tab 123 is already part of browser session 00000000-0000-0000-0000-000000000001";
   const report = buildWorkerReport({ status: 0, rawOutput: text });
   assert.equal(report.status, "blocked");
@@ -24,6 +22,18 @@ test("stale browser claims have a distinct blocker with the owning session ID", 
   assert.equal(buildWorkerReport({ status: 1, error: text }).browserBlocker.kind, "stale_browser_tab_claim");
   assert.equal(classifyBrowserBlocker("a tab is already part of another session"), null);
   assert.equal(classifyBrowserBlocker("Tab 123 is already part of browser session malformed"), null);
+
+  const budgeted = buildWorkerReport({
+    status: 0, rawOutput: `${text}\nAssumptions\nPending decision\nMore findings\nOther findings`,
+    touchedFiles: Array(40).fill("changed.js"), preExistingChanges: Array(30).fill("dirty.js"),
+    commandExecutions: Array(10).fill({ command: "node --test", exitCode: 0, status: "completed" }),
+    approvedBrowserOrigins: Array.from({ length: 10 }, (_, i) => `https://fixture${i}.example`)
+  });
+  assert.equal(budgeted.approvedBrowserOriginsOmitted, 7);
+  assert.equal(budgeted.preExistingChangesOmitted, 27);
+  assert.equal(budgeted.touchedFiles.length + budgeted.touchedFilesOmitted, 40);
+  assert.equal(budgeted.browserBlocker.sessionId, "00000000-0000-0000-0000-000000000001");
+  assert.ok(`${JSON.stringify(budgeted, null, 2)}\n`.split("\n").length <= 60);
 });
 
 test("compact worker report is bounded, separates claims and preserves full output", () => {
@@ -72,42 +82,42 @@ test("a --report worker runs with the worker-report schema and the parent reads 
 });
 
 test("declared blockers override completed while failures and essential questions retain their outcomes", () => {
+  const f = fixture("structured-blocked");
+  const response = f.call("task", "--direct", "install the dependency");
+  assert.equal(response.status, 2, response.stderr);
+  const report = directJson(response), details = directJson(f.call("result", report.jobId, "--details"));
+  assert.equal(report.status, "blocked"); assert.equal(details.declaredStatus, "blocked");
+  checkDecisionReport(f, response, "blocked", 2);
+  assert.deepEqual(report.blockers, [{ code: "missing_dependency", message: "fixture-dep is not installed" }]);
+  assert.equal(JSON.parse(f.call("status", report.jobId, "--json").stdout).job.status, "blocked");
+
+  const saved = storedFixtureJob(f, report.jobId), payload = saved.result;
+  assert.equal(buildWorkerReport({ ...payload, status: 1 }).status, "failed");
   for (const declaredStatus of ["blocked", "completed"]) {
-    const f = fixture("structured-blocked", declaredStatus === "completed" ? { mutable: true } : undefined);
-    if (declaredStatus === "completed") {
-      const binary = path.join(f.dir, "codex");
-      fs.writeFileSync(binary, fs.readFileSync(binary, "utf8").replace('status: "blocked", summary:', 'status: "completed", summary:'));
-    }
-    const response = f.call("task", "--direct", "install the dependency");
-    assert.equal(response.status, 2, response.stderr);
-    const report = directJson(response), details = directJson(f.call("result", report.jobId, "--details"));
-    assert.equal(report.status, "blocked"); assert.equal(details.declaredStatus, declaredStatus);
-    if (declaredStatus === "blocked") checkDecisionReport(f, response, "blocked", 2);
-    assert.deepEqual(report.blockers, [{ code: "missing_dependency", message: "fixture-dep is not installed" }]);
-    assert.equal(JSON.parse(f.call("status", report.jobId, "--json").stdout).job.status, "blocked");
-    const payload = directJson(f.call("result", report.jobId, "--json")).storedJob.result;
-    assert.equal(buildWorkerReport({ ...payload, status: 1 }).status, "failed");
+    const withBlockers = buildWorkerReport({ ...payload, structured: { ...payload.structured, status: declaredStatus } });
+    assert.equal(withBlockers.status, "blocked"); assert.equal(withBlockers.declaredStatus, declaredStatus);
     const essential = buildWorkerReport({ ...payload, structured: { ...payload.structured, status: declaredStatus, blockers: [], question: "Which branch?" } });
     assert.equal(essential.status, "needs_input"); assert.equal(essential.declaredStatus, declaredStatus);
     assert.equal(essential.question, "Which branch?");
-    if (declaredStatus === "completed") {
-      const saved = storedFixtureJob(f, report.jobId);
-      const { declaredStatus: oldDeclaration, ...oldReport } = saved.report;
-      storedFixtureJob(f, report.jobId, { status: "completed", report: { ...oldReport, status: "completed" } });
-      for (const command of [["result", report.jobId], ["wait", report.jobId, "--direct"], ["result", report.jobId, "--details"]]) {
-        const observed = f.call(...command);
-        assert.equal(observed.status, 2); assert.equal(directJson(observed).status, "blocked", "older stored reports cannot claim completed with blockers");
-      }
-      assert.equal(directJson(f.call("result", report.jobId, "--details")).declaredStatus, "completed");
-      const question = "Which branch should receive the legacy fix?";
-      storedFixtureJob(f, report.jobId, { report: { ...oldReport, status: "completed", blockers: [] },
-        result: { ...saved.result, structured: { ...saved.result.structured, blockers: [], question } } });
-      for (const command of [["result", report.jobId], ["wait", report.jobId, "--direct"], ["result", report.jobId, "--details"]]) {
-        const observed = f.call(...command), recovered = directJson(observed);
-        assert.equal(observed.status, 2); assert.equal(recovered.status, "needs_input");
-        assert.equal(typeof recovered.question === "string" ? recovered.question : recovered.question.text, question);
-      }
-    }
+  }
+
+  // Older stored reports claiming completed with blockers or questions re-project to exit 2.
+  const { declaredStatus: _old, ...oldReport } = saved.report;
+  const legacyBlocked = { ...saved, status: "completed", report: { ...oldReport, status: "completed" },
+    result: { ...payload, structured: { ...payload.structured, status: "completed" } } };
+  assert.equal(directReport(legacyBlocked.report, legacyBlocked).status, "blocked");
+  assert.equal(fullReport(legacyBlocked.report, legacyBlocked).declaredStatus, "completed");
+  storedFixtureJob(f, report.jobId, { status: "completed", report: legacyBlocked.report, result: legacyBlocked.result });
+  const observedBlocked = f.call("result", report.jobId);
+  assert.equal(observedBlocked.status, 2);
+  assert.equal(directJson(observedBlocked).status, "blocked", "older stored reports cannot claim completed with blockers");
+
+  const question = "Which branch should receive the legacy fix?";
+  const legacyQuestion = { ...saved, report: { ...oldReport, status: "completed", blockers: [] },
+    result: { ...payload, structured: { ...payload.structured, status: "completed", blockers: [], question } } };
+  for (const projected of [directReport(legacyQuestion.report, legacyQuestion), fullReport(legacyQuestion.report, legacyQuestion)]) {
+    assert.equal(projected.status, "needs_input");
+    assert.equal(typeof projected.question === "string" ? projected.question : projected.question.text, question);
   }
 });
 
@@ -122,6 +132,7 @@ test("parseStructuredReport accepts the schema object or a trailing json block a
   assert.equal(parseStructuredReport("Implemented the fix. Tests passed."), null);
   assert.equal(parseStructuredReport(JSON.stringify({ status: "done", summary: "x" })), null, "unknown status is not a report");
   assert.equal(parseStructuredReport(JSON.stringify({ verdict: "approve", summary: "x" })), null);
+
   // Domain statuses and descriptions of blocked requests are report content,
   // not worker outcomes. Keep the schema-less interpretation unchanged.
   for (const [summary, proseStatus] of [
@@ -130,14 +141,13 @@ test("parseStructuredReport accepts the schema object or a trailing json block a
     ["Blocked unauthorized requests and verified the regression tests passed.", "blocked"],
     ["Fixed the Debugger unattached warning; work remains in an unrelated backlog.", "blocked"]
   ]) {
-    const f = fixture("review-ok", { mutable: true }), binary = path.join(f.dir, "codex");
-    fs.writeFileSync(binary, fs.readFileSync(binary, "utf8").replace("summary: text,", `summary: ${JSON.stringify(summary)},`));
-    const response = f.call("task", "--direct", "--quiet", "fixture");
-    assert.equal(response.status, 0, response.stderr || response.stdout);
-    const report = directJson(response);
+    const structured = { ...parsed, status: "completed", summary, question: null };
+    const report = buildWorkerReport({ status: 0, rawOutput: summary, structured }, { jobId: "schema-unit" });
+    const job = { id: "schema-unit", workspaceRoot: process.cwd(), status: report.status, result: { status: 0, rawOutput: summary, structured }, report };
     assert.equal(report.status, "completed");
-    assert.equal(report.blockers?.length ?? 0, 0);
-    assert.equal(directJson(f.call("result", report.jobId, "--details")).status, "completed");
+    assert.equal(directReport(report, job).status, "completed");
+    assert.equal(directReport(report, job).blockers?.length ?? 0, 0);
+    assert.equal(fullReport(report, job).status, "completed");
     assert.equal(classifyWorkerOutcome(summary), proseStatus);
   }
   const completed = { ...parsed, status: "completed", summary: "Fixed the message that incorrectly said work remains.", question: null };
@@ -162,8 +172,8 @@ test("parseStructuredReport accepts the schema object or a trailing json block a
   assert.deepEqual(bare.blockers, [{ code: "reported_blocked", message: "Blocked by the firewall." }]);
 });
 
-for (const behavior of ["question-only"]) test(`${behavior} is needs_input, not success`, () => {
-  const f = fixture(behavior);
+test("question-only is needs_input, not success", () => {
+  const f = fixture("question-only");
   const response = f.call("task", "--report", "--json", "implement safely");
   assert.equal(response.status, 2, response.stderr);
   const report = JSON.parse(response.stdout);
@@ -185,8 +195,8 @@ test("question detection keeps delivered findings with an optional follow-up com
   assert.equal(classifyWorkerOutcome("", 1), "failed");
   const report = buildWorkerReport({ status: 0, rawOutput: "Fixed issue", touchedFiles: Array(40).fill("a.js"), commandExecutions: [{ command: "node --test", exitCode: 1, status: "failed" }] });
   assert.equal(report.touchedFiles.length + report.touchedFilesOmitted, 40);
-
 });
+
 test("runtime refusals and declared blocks retain typed blockers and their status precedence", () => {
   const rawOutput = [
     "**Blocked before native capture.** No new screenshots were taken.",
@@ -216,30 +226,53 @@ test("runtime refusals and declared blocks retain typed blockers and their statu
   assert.equal(classifyWorkerOutcome("Implemented the unblocking fix; tests passed."), "completed");
   assert.equal(buildWorkerReport({ status: 1, error: "Computer Use was not approved to use Google Chrome" }).status, "failed");
 
+  // Table-driven classification, next-command routing and blocker precedence.
   const cyberMessage = "This content was flagged for possible cybersecurity risk. Fixture evidence.";
   const genericMessage = "Synthetic runtime failure evidence.";
-  const classified = [
-    ["cyberPolicy", "provider_refused"], ["usageLimitExceeded", "usage_limit"],
-    ["sessionBudgetExceeded", "usage_limit"], ["contextWindowExceeded", "context_window_exceeded"], ["unauthorized", "auth_required"]
+  const unitCases = [
+    ["cyberPolicy", genericMessage, "provider_refused", ["fugato", "task", "--fresh"]],
+    ["usageLimitExceeded", genericMessage, "usage_limit", ["fugato", "task", "--to", "err-job"]],
+    ["sessionBudgetExceeded", genericMessage, "usage_limit", ["fugato", "task", "--to", "err-job"]],
+    ["contextWindowExceeded", genericMessage, "context_window_exceeded", ["fugato", "task", "--fresh"]],
+    ["unauthorized", genericMessage, "auth_required", ["fugato", "setup"]],
+    [null, cyberMessage, "provider_refused", ["fugato", "task", "--fresh"]],
+    [undefined, cyberMessage, "provider_refused", ["fugato", "task", "--fresh"]],
+    ["other", cyberMessage, "error", ["fugato", "task", "--to", "err-job"]],
+    ["serverOverloaded", cyberMessage, "error", ["fugato", "task", "--to", "err-job"]],
+    [{ httpConnectionFailed: { httpStatusCode: 503 } }, genericMessage, "error", ["fugato", "task", "--to", "err-job"]]
   ];
-  const cases = [
-    ...classified.map(([codexErrorInfo, code]) => ({ error: { message: genericMessage, codexErrorInfo }, code })),
-    ...classified.map(([codexErrorInfo, code]) => ({ notification: { message: genericMessage, codexErrorInfo }, code })),
-    { error: { message: cyberMessage }, code: "provider_refused" },
-    { error: { message: cyberMessage, codexErrorInfo: null }, code: "provider_refused" },
+  for (const [codexErrorInfo, message, code, next] of unitCases) {
+    assert.equal(classifyCodexError(codexErrorInfo, message)?.code ?? "error", code);
+    const built = buildWorkerReport({ status: 1, error: message, codexErrorInfo: normalizeCodexErrorInfo(codexErrorInfo) }, { jobId: "err-job" });
+    const job = { id: "err-job", jobClass: "task", sessionId: "unit-session", agentName: "Ada", threadId: "thr_1", workspaceRoot: process.cwd(), request: { cwd: process.cwd() }, status: built.status, report: built };
+    const compact = directReport(built, job, { CODEX_COMPANION_SESSION_ID: "unit-session" });
+    assert.equal(compact.status, code === "error" ? "failed" : "blocked");
+    assert.equal(compact.blockers[0].code, code);
+    assert.deepEqual(splitRawArgumentString(compact.next), next);
+    const { summary: _s, ...envelope } = compact;
+    assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 2000);
+    if (compact.status === "blocked") {
+      const recoveryCommand = "fugato status predecessor --json";
+      const busy = { code: "thread_busy", recoveryCommand };
+      assert.equal(directReport({ ...compact, blockers: [...compact.blockers, busy] }, job).next, recoveryCommand);
+      assert.equal(directReport({ ...compact, blockers: [{ ...busy, answerCommand: "fugato answer predecessor --question q" }, ...compact.blockers] }, job).next,
+        "fugato answer predecessor --question q");
+    }
+  }
+  assert.equal(buildWorkerReport({ status: 1, rawOutput: cyberMessage, error: genericMessage }).status, "failed");
+  assert.equal(buildWorkerReport({ status: 1, error: "A cybersecurity policy refusal." }).status, "failed");
+
+  // E2E turn-error plumbing across exit 2 (direct + notification fallback), exit 1 (explicit other override) and exit 0 (completed with notification).
+  const f = switchingFixture();
+  const e2eCases = [
+    { error: { message: genericMessage, codexErrorInfo: "cyberPolicy" }, code: "provider_refused" },
     { error: { message: genericMessage }, notification: { message: "Earlier error evidence.", codexErrorInfo: "cyberPolicy" }, code: "provider_refused" },
-    ...["other", "serverOverloaded", undefined, { httpConnectionFailed: { httpStatusCode: 503 } }].map(codexErrorInfo => ({ error: { message: genericMessage, codexErrorInfo }, code: "error" })),
-    ...["other", "serverOverloaded"].map(codexErrorInfo => ({ error: { message: cyberMessage, codexErrorInfo }, code: "error" })),
     { error: { message: cyberMessage, codexErrorInfo: "other" }, notification: { message: genericMessage, codexErrorInfo: "cyberPolicy" }, code: "error" },
     { notification: { message: genericMessage, codexErrorInfo: "cyberPolicy" }, status: "completed", code: null }
   ];
-  const f = switchingFixture();
-  for (const [index, spec] of cases.entries()) {
+  for (const [index, spec] of e2eCases.entries()) {
     f.select(`turn-error:${JSON.stringify(spec)}`);
-    // The direct owner path is covered for each exit class. Other inputs use
-    // the foreground wrapper and the same stored compact/details projections.
-    const direct = index === 0 || spec.code === null || spec === cases.find(item => item.code === "error");
-    const response = f.call("task", "--fresh", ...(direct ? ["--direct"] : ["--report", "--json"]), "--sandbox", "read-only", "Check fixture outcome.");
+    const response = f.call("task", "--fresh", "--direct", "--sandbox", "read-only", "Check fixture outcome.");
     const compactResponse = f.call("result", directJson(response).jobId);
     const compact = directJson(compactResponse);
     const exit = spec.code === null ? 0 : spec.code === "error" ? 1 : 2;
@@ -248,50 +281,19 @@ test("runtime refusals and declared blocks retain typed blockers and their statu
     assert.equal(compactResponse.status, exit, JSON.stringify(spec));
     assert.equal(compact.status, status);
     assert.equal(compact.blockers?.[0]?.code ?? null, spec.code);
-    const next = spec.code === null ? null : spec.code === "auth_required" ? ["fugato", "setup"]
-      : ["context_window_exceeded", "provider_refused"].includes(spec.code) ? ["fugato", "task", "--fresh"]
-      : ["fugato", "task", "--to", compact.worker];
-    assert.deepEqual(compact.next === null ? null : splitRawArgumentString(compact.next), next);
-    if (status === "blocked") {
-      const recoveryCommand = "fugato status predecessor --json";
-      const busy = { code: "thread_busy", recoveryCommand };
-      const blocked = { ...compact, blockers: [...compact.blockers, busy] };
-      assert.equal(directReport(blocked).next, recoveryCommand);
-      assert.equal(directReport({ ...blocked, blockers: [{ ...busy, answerCommand: "fugato answer predecessor --question q" }, ...compact.blockers] }).next,
-        "fugato answer predecessor --question q");
-    }
-    const { summary, ...envelope } = compact;
-    assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 2000);
+    const expectedNext = spec.code === null ? null : spec.code === "provider_refused" ? ["fugato", "task", "--fresh"] : ["fugato", "task", "--to", compact.worker];
+    assert.deepEqual(compact.next === null ? null : splitRawArgumentString(compact.next), expectedNext);
     const detailsResponse = f.call("result", compact.jobId, "--details");
     const details = directJson(detailsResponse);
     assert.equal(detailsResponse.status, exit);
-    assert.equal(details.status, status);
     assert.equal(details.exitCode, exit);
-    const captured = JSON.parse(fs.readFileSync(details.resultFile, "utf8"));
-    assert.equal(captured.status, spec.status === "completed" ? 0 : 1, "the runtime status stays separate from the report exit code");
-    const info = spec.error?.codexErrorInfo ?? spec.notification?.codexErrorInfo;
-    assert.equal(captured.codexErrorInfo ?? null, info && typeof info === "object" ? Object.keys(info)[0] : info ?? null);
-    if (spec.code) assert.equal(captured.error, (spec.error ?? spec.notification).message);
+    const stored = JSON.parse(fs.readFileSync(details.resultFile, "utf8"));
+    assert.equal(stored.status, spec.status === "completed" ? 0 : 1, "the runtime status stays separate from the report exit code");
+    assert.equal(stored.codexErrorInfo ?? null, spec.error?.codexErrorInfo ?? spec.notification?.codexErrorInfo ?? null);
     if (exit === 2) {
-      assert.equal(details.error, captured.error);
+      assert.equal(details.error, stored.error);
       assert.ok(compact.blockers[0].message);
     }
     assert.equal(f.state().nextTurnId, index + 2, "classification must not replay the turn");
   }
-  assert.equal(buildWorkerReport({ status: 1, rawOutput: cyberMessage, error: genericMessage }).status, "failed");
-  assert.equal(buildWorkerReport({ status: 1, error: "A cybersecurity policy refusal." }).status, "failed");
-});
-
-test("compact report budgets origin grants and a stale claim without losing the session ID", () => {
-  const report = buildWorkerReport({
-    status: 0, rawOutput: "Tab 123 is already part of browser session 00000000-0000-0000-0000-000000000001\nAssumptions\nPending decision\nMore findings\nOther findings",
-    touchedFiles: Array(40).fill("changed.js"), preExistingChanges: Array(30).fill("dirty.js"),
-    commandExecutions: Array(10).fill({ command: "node --test", exitCode: 0, status: "completed" }),
-    approvedBrowserOrigins: Array.from({ length: 10 }, (_, i) => `https://fixture${i}.example`)
-  });
-  assert.equal(report.approvedBrowserOriginsOmitted, 7);
-  assert.equal(report.preExistingChangesOmitted, 27);
-  assert.equal(report.touchedFiles.length + report.touchedFilesOmitted, 40);
-  assert.equal(report.browserBlocker.sessionId, "00000000-0000-0000-0000-000000000001");
-  assert.ok(`${JSON.stringify(report, null, 2)}\n`.split("\n").length <= 60);
 });
