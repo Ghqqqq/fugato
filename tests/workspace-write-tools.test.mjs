@@ -111,14 +111,9 @@ test("workspace_edit handles replace_all and expected_occurrences as specified",
   const file = path.join(repo, "repeat.txt");
   const initial = "foo 1\nkeep\nfoo 2\nfoo 3\n";
   fs.writeFileSync(file, initial);
+  const edit = args => callWorkspaceWriteTool("workspace_edit", { path: "repeat.txt", ...args }, repo, { env });
 
-  // expected_occurrences mismatch returns isError with count + line numbers and leaves file unchanged.
-  const wrongCount = callWorkspaceWriteTool(
-    "workspace_edit",
-    { path: "repeat.txt", target: "foo", replacement: "bar", replace_all: true, expected_occurrences: 2 },
-    repo,
-    { env }
-  );
+  const wrongCount = edit({ target: "foo", replacement: "bar", replace_all: true, expected_occurrences: 2 });
   assert.equal(wrongCount.result.isError, true);
   assert.equal(wrongCount.fileChange, undefined);
   assert.match(wrongCount.result.content[0].text, /3 occurrences/i);
@@ -126,34 +121,15 @@ test("workspace_edit handles replace_all and expected_occurrences as specified",
   assert.match(wrongCount.result.content[0].text, /1,\s*3,\s*4/);
   assert.equal(fs.readFileSync(file, "utf8"), initial);
 
-  // replace_all on 0 matches still errors.
-  const zeroAll = callWorkspaceWriteTool(
-    "workspace_edit",
-    { path: "repeat.txt", target: "missing", replacement: "bar", replace_all: true },
-    repo,
-    { env }
-  );
-  assert.equal(zeroAll.result.isError, true);
+  assert.equal(edit({ target: "missing", replacement: "bar", replace_all: true }).result.isError, true);
   assert.equal(fs.readFileSync(file, "utf8"), initial);
 
-  // expected_occurrences matching actual count succeeds.
-  const exactExpected = callWorkspaceWriteTool(
-    "workspace_edit",
-    { path: "repeat.txt", target: "foo", replacement: "baz", expected_occurrences: 3 },
-    repo,
-    { env }
-  );
+  const exactExpected = edit({ target: "foo", replacement: "baz", expected_occurrences: 3 });
   assert.equal(exactExpected.result.isError, false);
   assert.deepEqual(exactExpected.fileChange, { path: "repeat.txt", kind: "edit", added: 3, removed: 3 });
   assert.equal(fs.readFileSync(file, "utf8"), "baz 1\nkeep\nbaz 2\nbaz 3\n");
 
-  // replace_all: true replaces every match.
-  const allRes = callWorkspaceWriteTool(
-    "workspace_edit",
-    { path: "repeat.txt", target: "baz", replacement: "qux", replace_all: true },
-    repo,
-    { env }
-  );
+  const allRes = edit({ target: "baz", replacement: "qux", replace_all: true });
   assert.equal(allRes.result.isError, false);
   assert.deepEqual(allRes.fileChange, { path: "repeat.txt", kind: "edit", added: 3, removed: 3 });
   assert.equal(fs.readFileSync(file, "utf8"), "qux 1\nkeep\nqux 2\nqux 3\n");
@@ -161,59 +137,31 @@ test("workspace_edit handles replace_all and expected_occurrences as specified",
 
 test("workspace_write supports create, overwrite, and append, and rejects create on existing files", () => {
   const { repo, env } = makeWorkspaceFixture("ws-write-modes-");
+  const write = args => callWorkspaceWriteTool("workspace_write", args, repo, { env });
+  const notes = path.join(repo, "nested", "dir", "notes.txt");
 
-  // Default mode is create; creates nested parent directories inside root.
-  const created = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "nested/dir/notes.txt", content: "line 1\nline 2\n" },
-    repo,
-    { env }
-  );
+  const created = write({ path: "nested/dir/notes.txt", content: "line 1\nline 2\n" });
   assert.equal(created.result.isError, false);
   assert.deepEqual(created.fileChange, { path: "nested/dir/notes.txt", kind: "create", added: 2, removed: 0 });
-  assert.equal(fs.readFileSync(path.join(repo, "nested", "dir", "notes.txt"), "utf8"), "line 1\nline 2\n");
+  assert.equal(fs.readFileSync(notes, "utf8"), "line 1\nline 2\n");
 
-  // create on an existing file errors and leaves content intact.
-  const duplicate = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "nested/dir/notes.txt", content: "clobber\n", mode: "create" },
-    repo,
-    { env }
-  );
+  const duplicate = write({ path: "nested/dir/notes.txt", content: "clobber\n", mode: "create" });
   assert.equal(duplicate.result.isError, true);
   assert.equal(duplicate.fileChange, undefined);
   assert.match(duplicate.result.content[0].text, /already exists/i);
-  assert.equal(fs.readFileSync(path.join(repo, "nested", "dir", "notes.txt"), "utf8"), "line 1\nline 2\n");
+  assert.equal(fs.readFileSync(notes, "utf8"), "line 1\nline 2\n");
 
-  // append adds lines to existing file.
-  const appended = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "nested/dir/notes.txt", content: "line 3\nline 4\n", mode: "append" },
-    repo,
-    { env }
-  );
+  const appended = write({ path: "nested/dir/notes.txt", content: "line 3\nline 4\n", mode: "append" });
   assert.equal(appended.result.isError, false);
   assert.deepEqual(appended.fileChange, { path: "nested/dir/notes.txt", kind: "append", added: 2, removed: 0 });
-  assert.equal(fs.readFileSync(path.join(repo, "nested", "dir", "notes.txt"), "utf8"), "line 1\nline 2\nline 3\nline 4\n");
+  assert.equal(fs.readFileSync(notes, "utf8"), "line 1\nline 2\nline 3\nline 4\n");
 
-  // overwrite replaces existing file with exact diff counts.
-  const overwritten = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "nested/dir/notes.txt", content: "line 1\nreplaced\n", mode: "overwrite" },
-    repo,
-    { env }
-  );
+  const overwritten = write({ path: "nested/dir/notes.txt", content: "line 1\nreplaced\n", mode: "overwrite" });
   assert.equal(overwritten.result.isError, false);
   assert.deepEqual(overwritten.fileChange, { path: "nested/dir/notes.txt", kind: "overwrite", added: 1, removed: 3 });
-  assert.equal(fs.readFileSync(path.join(repo, "nested", "dir", "notes.txt"), "utf8"), "line 1\nreplaced\n");
+  assert.equal(fs.readFileSync(notes, "utf8"), "line 1\nreplaced\n");
 
-  // append on a non-existent file creates it.
-  const appendNew = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "fresh/log.txt", content: "first\n", mode: "append" },
-    repo,
-    { env }
-  );
+  const appendNew = write({ path: "fresh/log.txt", content: "first\n", mode: "append" });
   assert.equal(appendNew.result.isError, false);
   assert.deepEqual(appendNew.fileChange, { path: "fresh/log.txt", kind: "append", added: 1, removed: 0 });
   assert.deepEqual(listTempArtifacts(repo), []);

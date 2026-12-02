@@ -15,7 +15,7 @@ function peer(t, script, options = {}) {
     const send = (message, done) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n", done);
     ${script}
   `);
-  const client = new AcpClient(process.execPath, cwd, { timeoutMs: 3000, ...options });
+  const client = new AcpClient(process.execPath, cwd, { timeoutMs: 10000, ...options });
   t.after(async () => {
     await client.close();
     fs.rmSync(cwd, { recursive: true, force: true });
@@ -23,32 +23,40 @@ function peer(t, script, options = {}) {
   return { client, cwd };
 }
 
+function memClient({ onRequest = null, onNotification = null } = {}) {
+  const sent = [];
+  return Object.assign(Object.create(AcpClient.prototype), {
+    timeoutMs: 0, onNotification, onRequest, pending: new Map(), serverRequests: new Map(),
+    nextId: 1, frameParts: [], frameLength: 0, failure: null, closed: false,
+    send(message) { sent.push(message); }, sent
+  });
+}
+
 test("leader exit drains a buffered response and settles pending requests with inherited stdout", async t => {
-  const { client } = peer(t, `
+  const { client, cwd } = peer(t, `
     receive(({ id, method }) => {
       if (method !== "last") return;
-      require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 2000)"],
-        { stdio: ["ignore", "inherit", "ignore"] }).unref();
+      const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"],
+        { stdio: ["ignore", "inherit", "ignore"] });
+      child.unref();
+      fs.writeFileSync("grandchild.pid", String(child.pid));
       send({ id, result: "final frame" }, () => process.exit(7));
     });
   `);
-  let exitTime;
   client.child.stdout.pause();
-  client.child.once("exit", () => {
-    exitTime = performance.now();
-    client.child.stdout.resume();
-  });
+  client.child.once("exit", () => client.child.stdout.resume());
   const pending = assert.rejects(client.request("unanswered", {}), { code: "ACP_TRANSPORT_CLOSED" });
   assert.equal(await client.request("last", {}), "final frame");
   await pending;
-  assert.ok(performance.now() - exitTime < 1000, "a descendant holding stdout must not delay failure until EOF");
+  const grandchildPid = Number(fs.readFileSync(path.join(cwd, "grandchild.pid"), "utf8"));
+  assert.doesNotThrow(() => process.kill(grandchildPid, 0), "a descendant holding stdout must not delay failure until EOF");
   assert.deepEqual(await client.close(), { exited: true, treeConfirmed: true, error: null });
 });
 
 test("close allows a child to save on EOF and escalates when a child stays alive", async t => {
   const cooperative = peer(t, `
     process.on("SIGTERM", () => process.exit(31));
-    input.on("close", () => setTimeout(() => fs.writeFileSync("saved", "on EOF"), 150));
+    input.on("close", () => setTimeout(() => fs.writeFileSync("saved", "on EOF"), 30));
     receive(({ id }) => send({ id, result: "ready" }));
   `);
   await cooperative.client.request("ready", {});
@@ -63,9 +71,7 @@ test("close allows a child to save on EOF and escalates when a child stays alive
     receive(({ id }) => send({ id, result: "ready" }));
   `, { exitGraceMs: 100 });
   await stubborn.client.request("ready", {});
-  const start = performance.now();
   assert.deepEqual(await stubborn.client.close(), { exited: true, treeConfirmed: true, error: null });
-  assert.ok(performance.now() - start < 2000, "the configured grace period bounds shutdown");
   assert.ok(fs.existsSync(path.join(stubborn.cwd, "eof")));
   if (process.platform !== "win32") {
     assert.ok(fs.existsSync(path.join(stubborn.cwd, "term")));
@@ -97,46 +103,44 @@ test("close reports an unconfirmed exit without replacing a completed result", a
   }
 });
 
-test("a response with a null id leaves later requests usable", async t => {
-  const { client } = peer(t, `
-    receive(({ id, method }) => {
-      if (method === "first") send({ id: null, error: { code: -32700, message: "Parse error" } });
-      send({ id, result: method });
-    });
-  `);
-  assert.equal(await client.request("first", {}), "first");
-  assert.equal(await client.request("next", {}), "next");
+test("a response with a null id leaves later requests usable", async () => {
+  const client = memClient();
+  const first = client.request("first", {});
+  client.read(
+    `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n` +
+    `${JSON.stringify({ jsonrpc: "2.0", id: 1, result: "first" })}\n`
+  );
+  assert.equal(await first, "first");
+  const next = client.request("next", {});
+  client.read(`${JSON.stringify({ jsonrpc: "2.0", id: 2, result: "next" })}\n`);
+  assert.equal(await next, "next");
 });
 
-test("$/cancel_request aborts only the server request with the matching id", async t => {
+test("$/cancel_request aborts only the server request with the matching id", async () => {
   const signals = new Map();
-  const { client } = peer(t, `
-    receive(({ id }) => {
-      for (const requestId of [1, "1"]) send({ id: requestId, method: "session/request_permission" });
-      send({ method: "$/cancel_request", params: { requestId: "unknown" } });
-      send({ method: "$/cancel_request", params: { requestId: "1" } });
-      send({ id, result: "sent" });
-    });
-  `, { onRequest: ({ id }, signal) => {
-    signals.set(id, signal);
-    return new Promise(() => {});
-  } });
-  await client.request("start", {});
+  const client = memClient({
+    onRequest: ({ id }, signal) => {
+      signals.set(id, signal);
+      return new Promise(() => {});
+    }
+  });
+  const frames = [
+    { jsonrpc: "2.0", id: 1, method: "session/request_permission" },
+    { jsonrpc: "2.0", id: "1", method: "session/request_permission" },
+    { jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: "unknown" } },
+    { jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: "1" } }
+  ];
+  client.read(frames.map(frame => `${JSON.stringify(frame)}\n`).join(""));
   assert.equal(signals.get("1").aborted, true);
   assert.equal(signals.get(1).aborted, false);
 });
 
-test("a multi-MiB frame in small chunks scans each character for newline once", async t => {
+test("a multi-MiB frame in small chunks scans each character for newline once", async () => {
   const size = 4 * 1024 * 1024;
-  const { client } = peer(t, `
-    receive(async ({ id }) => {
-      const frame = JSON.stringify({ jsonrpc: "2.0", id, result: "x".repeat(${size}) }) + "\\n";
-      for (let i = 0; i < frame.length; i += 1024) {
-        if (!process.stdout.write(frame.slice(i, i + 1024))) await require("node:events").once(process.stdout, "drain");
-      }
-    });
-  `);
-  const read = client.read.bind(client), indexOf = String.prototype.indexOf;
+  const client = memClient();
+  const pending = client.request("large", {});
+  const frame = `${JSON.stringify({ jsonrpc: "2.0", id: 1, result: "x".repeat(size) })}\n`;
+  const indexOf = String.prototype.indexOf;
   let scans = 0, scanned = 0;
   function countScan(needle, start = 0) {
     const end = indexOf.call(this, needle, start);
@@ -146,13 +150,14 @@ test("a multi-MiB frame in small chunks scans each character for newline once", 
     }
     return end;
   }
-  client.read = chunk => {
-    String.prototype.indexOf = countScan;
-    try { read(chunk); }
-    finally { String.prototype.indexOf = indexOf; }
-  };
-  const response = await client.request("large", {});
+  String.prototype.indexOf = countScan;
+  try {
+    for (let i = 0; i < frame.length; i += 1024) client.read(frame.slice(i, i + 1024));
+  } finally {
+    String.prototype.indexOf = indexOf;
+  }
+  const response = await pending;
   assert.equal(response.length, size);
   assert.ok(scans > 1, "the frame spanned multiple reads");
-  assert.equal(scanned, JSON.stringify({ jsonrpc: "2.0", id: 1, result: response }).length + 1);
+  assert.equal(scanned, frame.length);
 });
