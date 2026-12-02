@@ -765,3 +765,74 @@ test("isC2Report exempts action-approval text up to 16 KiB raw for both Codex an
     assert.equal(isC2Report({ ...report, next: "x".repeat(2001) }), false);
   }
 });
+
+test("Gemini denial evidence survives details and compact delivery with exact omission counts", async () => {
+  const { buildWorkerReport } = await import("../plugins/codex/scripts/lib/worker-report.mjs");
+  const deniedActions = Array.from({ length: 505 }, (_, i) => ({ code: "approval_denied", tool: "edit_file",
+    target: `file-${i}`, guidance: `Review ${i}. ${"工".repeat(210)}` }));
+  const result = { status: 0, backend: "antigravity", rawOutput: "Completed.", deniedActions, denialResumes: 2 };
+  const job = { id: "job-denials", status: "completed", result };
+  const report = buildWorkerReport(result, { jobId: job.id });
+  const details = fullReport(report, job), compact = directReport(report, job);
+  assert.deepEqual(details.deniedActions, deniedActions.slice(0, 500));
+  assert.equal(details.deniedActionsOmitted, 5);
+  assert.equal(details.denialResumes, 2);
+  assert.ok(compact.deniedActions.length >= 1 && compact.deniedActions.length < 4);
+  assert.deepEqual(compact.deniedActions, deniedActions.slice(0, compact.deniedActions.length));
+  assert.equal(compact.deniedActionsOmitted, deniedActions.length - compact.deniedActions.length);
+  assert.equal(compact.denialResumes, 2);
+  const { summary, ...envelope } = compact;
+  assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 2000);
+  assert.ok(isC2Report(compact));
+});
+
+test("isC2Report validates deniedActions, deniedActionsOmitted and denialResumes", () => {
+  const base = {
+    status: "completed", worker: "Ada", jobId: "task-denial-c2", summary: "ok",
+    backend: "antigravity", provider: "Google Antigravity", next: null, details: null
+  };
+  const validEntry = { code: "approval_denied", guidance: "Use workspace_edit.", tool: "edit_file", target: "src/app.mjs" };
+  // Valid projections: full, minimal (without optional tool/target), max lengths, and 0 omitted.
+  assert.equal(isC2Report({ ...base, deniedActions: [validEntry], deniedActionsOmitted: 0, denialResumes: 1 }), true);
+  assert.equal(isC2Report({ ...base, deniedActions: [{ code: "protected_home", guidance: "Stay inside the workspace." }], deniedActionsOmitted: 2, denialResumes: 2 }), true);
+  assert.equal(isC2Report({ ...base, deniedActions: Array.from({ length: 3 }, (_, i) => ({ code: "approval_denied", guidance: `Fix ${i}.` })) }), true);
+  assert.equal(isC2Report({ ...base, deniedActions: [{ code: "c".repeat(64), guidance: "g".repeat(240), tool: "t".repeat(64), target: "p".repeat(200) }] }), true);
+
+  // Malformed deniedActions shapes, counts, types, bounds and extra keys.
+  for (const [label, patch] of [
+    ["deniedActions string", { deniedActions: "bad" }],
+    ["deniedActions null", { deniedActions: null }],
+    ["deniedActions object", { deniedActions: {} }],
+    ["deniedActions > 3 entries", { deniedActions: Array.from({ length: 4 }, (_, i) => ({ code: "approval_denied", guidance: `Fix ${i}.` })) }],
+    ["deniedActions non-object entry", { deniedActions: ["bad"] }],
+    ["deniedActions null entry", { deniedActions: [null] }],
+    ["deniedActions missing code", { deniedActions: [{ guidance: "Use workspace_edit." }] }],
+    ["deniedActions non-string code", { deniedActions: [{ code: 123, guidance: "Use workspace_edit." }] }],
+    ["deniedActions blank code", { deniedActions: [{ code: "   ", guidance: "Use workspace_edit." }] }],
+    ["deniedActions overlong code", { deniedActions: [{ code: "c".repeat(65), guidance: "Use workspace_edit." }] }],
+    ["deniedActions missing guidance", { deniedActions: [{ code: "approval_denied" }] }],
+    ["deniedActions non-string guidance", { deniedActions: [{ code: "approval_denied", guidance: 123 }] }],
+    ["deniedActions blank guidance", { deniedActions: [{ code: "approval_denied", guidance: "   " }] }],
+    ["deniedActions overlong guidance", { deniedActions: [{ code: "approval_denied", guidance: "g".repeat(241) }] }],
+    ["deniedActions non-string tool", { deniedActions: [{ ...validEntry, tool: 123 }] }],
+    ["deniedActions null tool", { deniedActions: [{ ...validEntry, tool: null }] }],
+    ["deniedActions undefined tool", { deniedActions: [{ ...validEntry, tool: undefined }] }],
+    ["deniedActions overlong tool", { deniedActions: [{ ...validEntry, tool: "t".repeat(65) }] }],
+    ["deniedActions non-string target", { deniedActions: [{ ...validEntry, target: 123 }] }],
+    ["deniedActions null target", { deniedActions: [{ ...validEntry, target: null }] }],
+    ["deniedActions undefined target", { deniedActions: [{ ...validEntry, target: undefined }] }],
+    ["deniedActions overlong target", { deniedActions: [{ ...validEntry, target: "p".repeat(201) }] }],
+    ["deniedActions unexpected key", { deniedActions: [{ ...validEntry, extra: true }] }],
+    ["deniedActionsOmitted negative", { deniedActionsOmitted: -1 }],
+    ["deniedActionsOmitted float", { deniedActionsOmitted: 1.5 }],
+    ["deniedActionsOmitted string", { deniedActionsOmitted: "1" }],
+    ["deniedActionsOmitted unsafe int", { deniedActionsOmitted: Number.MAX_SAFE_INTEGER + 1 }],
+    ["denialResumes string", { denialResumes: "bad" }],
+    ["denialResumes zero", { denialResumes: 0 }],
+    ["denialResumes negative", { denialResumes: -1 }],
+    ["denialResumes float", { denialResumes: 1.5 }],
+    ["denialResumes unsafe int", { denialResumes: Number.MAX_SAFE_INTEGER + 1 }]
+  ]) {
+    assert.equal(isC2Report({ ...base, ...patch }), false, label);
+  }
+});

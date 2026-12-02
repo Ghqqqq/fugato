@@ -36,7 +36,8 @@ header for an assignment authorized for full access. Native `worktree` and
 `remote` isolation are refused before spawn. Claude plan mode and permission
 mapping are unsupported.
 
-In agy's default mode each edit and command needs approval. The card shows
+In agy's default mode the parent reviews built-in edits and commands that pass
+boundary policy, except commands covered by a job grant. The card shows
 the full operation and preserves whitespace. The parent obtains authorization
 for the displayed operation before answering. If the operation changes before
 the answer or agy's `rawInput` and `args` disagree, Fugato denies it with
@@ -44,8 +45,16 @@ the answer or agy's `rawInput` and `args` disagree, Fugato denies it with
 larger operations are staged verbatim as `0600` SHA-256-verified files behind a
 compact card with the `Exact operation` path to read in full before answering
 (unstageable operations are denied with `operation-too-large-to-display-exactly`).
-After a denial, agy usually ends the turn with an
-`approval_denied` blocker. Denied commands are excluded from checks that ran.
+When agy stops silently after a denial, Fugato can resume the same session
+up to twice. Every new blocker must be a guided denial or a recoverable policy
+code listed in the [Gemini guide](../../../docs/antigravity.md). Each resume
+details up to 32 denied calls and counts any others. Recovered denials appear
+in `deniedActions`. A plain `Deny` leaves the job blocked with `approval_denied`. Prefer `Deny: <guidance>` unless the job should stop.
+Denied commands are excluded from checks that ran. Do not brief a Gemini worker
+to write outside its `--cwd` (for example a Claude scratchpad); ask for that
+content in its final report. An otherwise permitted outside write requires a
+parent and a reviewable card that fits the `OUTSIDE WORKSPACE` warning within
+16 KiB. Fugato denies it locally if any requirement fails or its destination changes.
 
 A SendMessage to a running worker with no pending question is queued as a
 steering note and delivered with its next parent-bridge tool result; one the
@@ -66,9 +75,9 @@ job's execution directory with no shell: read-only `workspace_list`,
 `workspace_grep`, `workspace_git_read`, and `workspace_edit` (one match by
 default) and `workspace_write`. They are auto-allowed one call at a time
 alongside `ask_parent` (and `forum_read`, `forum_post` on roundtable seats) and
-audited in job activity without arguments. Built-in edits and shell commands
-still require approval; a boundary policy denies protected-home access,
-out-of-worktree or `.git` writes and forbidden commands before they park. Gemini roundtable seats cannot be read-only.
+audited in job activity without arguments. Boundary policy locally denies protected-home access
+(including other roundtable worktrees: seats read peers through `forum_read`),
+`.git` writes and forbidden commands before they park. Gemini roundtable seats cannot be read-only.
 
 If a model reads this prompt, the native adapter is unavailable or failed.
 Return exactly this blocked report without performing the assignment:

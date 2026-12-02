@@ -205,9 +205,10 @@ discriminating experiment; untestable trade-offs go to the chair. Candidates
 are references to inspect, not pasted full diffs or self-accepting votes.
 
 Members use bound `forum_read`/`forum_post` tools. On Gemini seats, Fugato
-auto-allows parent-bridge `ask_parent`, `forum_read` and `forum_post` calls one
-call at a time and appends an audit entry (`parent bridge tool auto-allowed: <tool>`,
-without arguments) to job activity; edits and commands still park for approval.
+auto-allows validated parent-bridge `ask_parent`, forum and confined workspace
+tools, including `workspace_edit` and `workspace_write`. Each call adds an
+argument-free audit entry to job activity. The chair reviews built-in edits and
+commands that pass boundary policy, except commands covered by a job grant.
 The chair uses:
 
 ```bash

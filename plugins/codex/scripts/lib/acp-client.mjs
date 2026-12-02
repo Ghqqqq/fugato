@@ -110,6 +110,9 @@ export class AcpClient {
         if (!pending) continue;
         this.pending.delete(message.id);
         pending.cleanup();
+        // Close prompt capture at this frame for both results and errors.
+        try { pending.onResponseFrame?.(); }
+        catch (error) { pending.reject(error); continue; }
         if (message.error) pending.reject(rpcError(String(message.error.message || "Antigravity ACP request failed."), "ACP_RPC_ERROR", { rpcCode: message.error.code, rpcData: message.error.data }));
         else if (Object.hasOwn(message, "result")) {
           try { pending.onResponse?.(message.result); pending.resolve(message.result); }
@@ -130,7 +133,7 @@ export class AcpClient {
     this.child.stdin.write(frame);
   }
 
-  request(method, params, { timeoutMs = this.timeoutMs, signal = null, onResponse = null } = {}) {
+  request(method, params, { timeoutMs = this.timeoutMs, signal = null, onResponse = null, onResponseFrame = null } = {}) {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) { reject(rpcError("Antigravity ACP request interrupted.", "ACP_ABORTED")); return; }
       const id = this.nextId++;
@@ -142,7 +145,7 @@ export class AcpClient {
       };
       // Apply response state in wire order, before another notification in
       // this same stdout chunk. Promise continuations run after the read loop.
-      this.pending.set(id, { resolve, reject, cleanup, onResponse });
+      this.pending.set(id, { resolve, reject, cleanup, onResponse, onResponseFrame });
       if (timeoutMs > 0) timer = setTimeout(() => {
         this.pending.delete(id); cleanup();
         reject(rpcError(`Antigravity ACP ${method} timed out.`, "ACP_REQUEST_TIMEOUT"));

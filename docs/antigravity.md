@@ -151,7 +151,8 @@ Answer <questionId>
 Allow once
 ```
 
-For a permission question, the body must be exactly `Allow once` or `Deny`.
+For a permission question, use `Allow once`, the displayed
+`Allow "<prefix>" for this job`, `Deny`, or `Deny: <guidance>`.
 For an ordinary question, supply a nonempty text answer of up to 8,000
 characters. Fugato checks the ID against the job's actual pending question.
 It refuses replies with a missing header, a stale or mismatched ID, or an
@@ -174,9 +175,9 @@ running Gemini worker at parent-bridge tool boundaries.
   `[Chair steering update — apply immediately]` (or `[Chair denial guidance]`
   for denial guidance). Subsequent tool replies never repeat already-applied
   notes.
-- Delivery happens only at parent-bridge tool boundaries. During a
-  pure-reasoning stretch or local tool sequence with no parent-bridge calls,
-  queued notes stay undrained until the turn ends. At turn end, Fugato marks
+- A denial resume can also deliver queued chair notes. If agy rejects that
+  prompt with a JSON-RPC error, Fugato returns its chair notes as
+  `unconsumedSteers`. At turn end, Fugato marks
   any remaining queued notes terminal so they are never delivered twice, and
   surfaces them on the job report in `unconsumedSteers` (`[{ id, text }]`,
   bounded to 3 clipped entries plus `unconsumedSteersOmitted`) alongside a
@@ -230,18 +231,26 @@ assign disjoint paths or start each CLI task in a separately prepared worktree.
 [Task validation](../plugins/codex/scripts/lib/backends.mjs) ·
 [Native isolation checks](../plugins/codex/hooks/native-agent.mjs)
 
-In agy's default mode, every edit and command prompts for permission. The
-report card shows the full approval text with its whitespace preserved.
+In agy's default mode, Fugato forwards reviewable built-in edits and commands
+that pass boundary policy. Validated parent-bridge calls run automatically,
+as do commands covered by an active job grant. Local policy denials bypass the
+parent. The report card preserves the approval text's whitespace.
 Claude reviews the operation and follows the report's `next` instructions.
 `Allow once` applies only to the operation shown. For a safe, parseable
 `run_command` matching one of the four parsed-argv allowlist forms—`node --test <file>...`
 (existing regular files), `claude plugin test <dir>` (an existing directory),
 `npm test`, or `npm run test` / `npm run test:<name>`—the card also offers a
-third option: `Allow "<prefix>" for this job`. Commands must contain no quotes,
-no shell operators, expansions, globs, or non-ASCII characters, and no `.`,
-`..`, or `node_modules` path segments; every path argument must exist and
-`realpath` inside the job execution directory, and any `Cwd`/`cwd` field must
-`realpath` to that exact execution directory. `git` commands are never
+third option, `Allow "<prefix>" for this job`. The entire npm script token,
+including any `test:` prefix, is limited to 80 characters. Tokens must be plain
+ASCII without quotes, shell operators, expansions or globs. Each path argument
+must be relative, exist and resolve inside the job execution directory.
+Path segments may not be empty, `.`, `..` or `node_modules`.
+
+A grant requires a named `run_command` call with an ID, no diff and matching
+argument copies. The allowed input fields are `CommandLine` or `command`,
+`Cwd` or `cwd`, `WaitMsBeforeAsync`, `NotificationTimeoutSeconds` and
+`toolSummary`. Both spellings of the command or cwd must agree when supplied
+together. A supplied cwd must resolve to the exact execution directory. `git` commands are never
 grantable and show only `Allow once` and `Deny`—use the auto-allowed,
 hook-free `workspace_git_read` tool for `git` inspection instead. Answering the
 exact job-grant option allows the command and grants that prefix in memory for
@@ -258,16 +267,30 @@ that is acceptable.
 If the operation changes while the answer is pending, or if agy's `rawInput`
 and its `args` copy disagree, Fugato denies the request with
 `operation-changed-before-approval`. You may deny either with plain `Deny` or
-with `Deny: <guidance>` (1–1,000 trimmed characters after `Deny:`); both are
-accepted by native `Answer <questionId>` replies and `fugato answer`. Guidance
-is queued for the worker and delivered with its next parent-bridge tool result
-as `[Chair denial guidance]`. If agy then ends the turn normally and every
-blocker is such a guided denial, the job completes with `deniedActions`
-(`[{ code, guidance }]`) and a notice instead of `blocked`. Otherwise (agy
-stops the turn, a plain `Deny`, or any other blocker) Fugato reports the job as
-blocked with `approval_denied`, recording `guidance` on that blocker. Any
-answer other than `Allow once`, the exact displayed job-grant option, `Deny`,
-or `Deny: <guidance>` denies the request.
+with `Deny: <guidance>` (1–1,000 UTF-16 code units after trimming). Native
+`Answer <questionId>` replies and CLI `fugato answer` accept both forms.
+When queued, guidance travels with the next parent-bridge tool result as
+`[Chair denial guidance]`. Every action-approval card's native `next` lists
+`Deny: <guidance>` beside `Deny`. An invalid native answer leaves the question open.
+An unrecognized, in-range CLI answer to the current question denies the request.
+
+If agy ends the prompt without a message after the last denial, Fugato can
+resume the same session up to twice per job turn. Every new blocker must be
+a guided parent denial or a policy denial with built-in guidance. The eligible
+policy codes are `protected_home`, `outside_workspace`, `git_metadata_write`, `forbidden_command`,
+`unresolvable_path` or `invalid_path`. The resume describes at most 32 denied
+calls, counts any additional calls, and includes guidance, the redacted target
+when known, and queued chair notes. Other policy errors, including
+`invalid_execution_cwd` and `policy_error`, do not qualify.
+
+When the worker ends normally with a message after the last denial and all
+blockers qualify, the report records `deniedActions` entries with `code`,
+`guidance` and optional `tool` and `target`. Details retain up to 500 entries.
+Compact reports carry up to three within the 2,000-byte envelope.
+`deniedActionsOmitted` counts omitted entries and `denialResumes` counts
+submitted resumes when positive. A plain `Deny`, even alongside a guided
+denial, leaves both in the job's blockers. A silent final resume also leaves
+the job blocked.
 
 For a CLI task, run the `fugato answer` command in the report's `next` field.
 The command already targets the displayed question ID. Pass just the answer
@@ -312,27 +335,38 @@ several matches. `workspace_write({ path, content, mode? })` creates
 refuse `..`, symlinks, any `.git` component and results over 256 KiB, write
 atomically, and record a `fileChange` entry (`Update(path) · +N −M` /
 `Write(path)`) whose path joins the turn's `touchedFiles`. Gemini workers are
-told to prefer them; the built-in `edit_file` and `write_file` still park.
-When a built-in `edit_file` would replace several matches, or finds none, its
-card starts with `AMBIGUOUS:` or `NO MATCH:`.
+told to prefer them. Reviewable built-in edits still go to the parent.
+For a readable regular file inside the execution directory up to 4 MiB,
+Fugato scans a built-in `edit_file` target. Multiple matches yield
+`AMBIGUOUS:` and zero matches yield `NO MATCH:` when the warning plus card
+fits within 16 KiB. A skipped scan or a full card can leave either warning out.
 [`workspace-write-tools.mjs`](../plugins/codex/scripts/lib/workspace-write-tools.mjs)
 
 Before any request parks, Fugato applies a fail-closed boundary policy.
 Inside the job's execution directory a request passes the gate, except a write
 to any `.git` path; passing is not approval. Outside it, reads and writes under
 `~/.claude`, `~/.codex`, `~/.gemini` or the isolated Fugato home (including
-sibling roundtable worktrees), writes to the worktree's `gitdir`/`commondir`, and
-any other write are denied locally without waking Claude. Commands that run
+sibling roundtable worktrees) and writes to the worktree's `gitdir`/`commondir`
+or any other `.git` path are denied locally without waking Claude. Any other
+write outside the directory requires a parent and a reviewable card. The
+`OUTSIDE WORKSPACE:` warning and card must fit within 16 KiB together.
+Otherwise Fugato denies it locally with `outside_workspace`. The warning lists
+the job directory and up to three clipped canonical destinations. Approval
+binds to the full destinations, including missing components below a resolved
+parent. Fugato denies a destination change on recheck. Protected-home and Git
+metadata denials retain their specific policy codes.
+Arguments with more than 256 entries at one level, or nested more than six
+levels deep, are denied with `policy_error`. Commands that run
 `npm run build`, `npm run verify`, `npm publish`, `npm install`/`ci`,
 `git push`, a recursive `rm` of an absolute or parent path, or that reference a
 protected home are denied the same way, as is a command whose working directory
-lies outside the job's directory. Paths are taken from every path-like argument
-(including nested and array values, `file:` URIs and diff targets) and resolved
-against the request's own working directory; a tool not clearly read-only is
-checked as a write. Each denial ends up as a blocker with
-its policy code (`protected_home`, `outside_workspace`, `git_metadata_write`,
-`forbidden_command`). Fugato gates only the tool calls agy submits through
-`session/request_permission`; it is not an operating-system sandbox.
+lies outside the job's directory. Fugato inspects named path fields, including
+nested and array values, file URIs, locations and diff targets, relative to the
+request's working directory. Execute requests treat explicit input paths as
+reads and output or unclassified path fields as writes. Other possible writers
+receive write checks. A denial records its code and any available target with
+recognizable credential values redacted. Progress logs record the tool and
+code. These checks cover calls agy submits through `session/request_permission`.
 [`acp-policy.mjs`](../plugins/codex/scripts/lib/acp-policy.mjs)
 
 ## Reports, budgets and stopping
@@ -355,8 +389,8 @@ its policy code (`protected_home`, `outside_workspace`, `git_metadata_write`,
 - Repeated status updates for the same tool call leave the final report
   intact. When an edit's arguments or locations change without a new diff,
   Fugato drops the previous diff. Captured commands use agy's
-  `rawInput.CommandLine`. A permission denial stays in the report as a
-  blocker. Fugato excludes the denied command from the checks that ran and
+  `rawInput.CommandLine`. Recovered denials appear under `deniedActions`.
+  Unrecovered denials remain blockers. Fugato excludes the denied command from the checks that ran and
   lists the worker's own verification claims separately.
   Fugato sends the requested JSON format in the prompt and parses the response.
   [Command capture and prompt handling](../plugins/codex/scripts/lib/antigravity.mjs)
@@ -409,8 +443,8 @@ chair posts or mentions exist beyond the member's read and notification cursors;
 computing the footer never mutates `room.json` or cursors. Parked
 approvals hold that member's notices until answered, and `fugato roundtable
 status <roomId>` reports pending and answered action approvals alongside token
-totals per member and for the room. Edits and commands still
-park for approval in agy's default mode, while parent-bridge calls
+totals per member and for the room. The parent reviews built-in edits and
+commands that pass policy, except commands covered by a job grant. Validated parent-bridge calls
 (`ask_parent`, `forum_read`, `forum_post`, `workspace_list`, `workspace_grep`,
 `workspace_git_read`, `workspace_edit`, `workspace_write`) are auto-allowed one
 call at a time and audited in job activity without arguments.

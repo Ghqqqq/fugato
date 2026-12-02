@@ -61,11 +61,13 @@ fugato models --backend antigravity
 
 Dispatch `Agent(subagent_type: "fugato:gemini-native", prompt: "<brief>")` in
 Claude Code or pass a brief on stdin to `fugato task --backend antigravity`. In
-`agy`'s default mode, each edit and command needs approval; a running Gemini
-agent refuses `SendMessage`, so wait for its `needs_answer` report and follow
-`next`. For a native agent, reply with `Answer <questionId>` on the first line
-and, for a permission request, exactly `Allow once` or `Deny` on the second;
-from the CLI, run the `fugato answer` command that `next` shows.
+`agy`'s default mode, the parent reviews built-in edits and commands that pass
+Fugato's boundary checks, except commands covered by a job grant. Validated
+parent-bridge calls, including confined workspace edits and writes, run automatically.
+For a native permission question, send `Answer <questionId>` on the first line.
+Answer with `Allow once`, the displayed `Allow "<prefix>" for this job`, `Deny`,
+or `Deny: <guidance>`. From the CLI, pass the same body to the pinned
+`fugato answer` command in `next`.
 [Setup and usage](docs/antigravity.md#set-up)
 
 ## Quick start

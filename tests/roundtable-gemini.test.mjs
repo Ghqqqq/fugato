@@ -270,28 +270,29 @@ test("D8 refuses auto-allow on every negative condition and preserves the normal
     ["wrong server suffix", { roundtable: true, req: { server: "duet_parent_000000000000", tool: "ask_parent", rawInput: { question: "q", toolSummary: "s" } }, reviewable: true }],
     ["collision/substring name", { roundtable: true, req: { tool: "ask_parent", nameSuffix: "_extra", rawInput: { question: "q", toolSummary: "s" } }, reviewable: true }],
     ["kind execute", { roundtable: true, req: { tool: "ask_parent", kind: "execute", rawInput: { question: "q", toolSummary: "s" } }, reviewable: false }],
-    // The boundary policy denies a location outside the job directory before review.
-    ["non-empty locations", { roundtable: true, req: { tool: "forum_read", locations: [{ path: "/tmp/file" }], rawInput: { toolSummary: "s" } }, reviewable: false }],
+    // A location outside the job directory parks with an OUTSIDE WORKSPACE warning.
+    ["non-empty locations", { roundtable: true, req: { tool: "forum_read", locations: [{ path: "/tmp/file" }], rawInput: { toolSummary: "s" } }, reviewable: true, outside: true }],
     ["non-empty content", { roundtable: true, req: { tool: "forum_read", content: [{ type: "content", content: { type: "text", text: "x" } }], rawInput: { toolSummary: "s" } }, reviewable: true }],
     ["extra rawInput key", { roundtable: true, req: { tool: "forum_read", rawInput: { resource: "post/1", extra: "bad", toolSummary: "s" } }, reviewable: true }],
     ["missing allow_once", { roundtable: true, req: { tool: "ask_parent", rawInput: { question: "q", toolSummary: "s" }, options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] }, reviewable: false }],
     ["forum_read on non-roundtable job", { roundtable: false, req: { tool: "forum_read", rawInput: { toolSummary: "s" } }, reviewable: true }],
     ["forum_post on non-roundtable job", { roundtable: false, req: { tool: "forum_post", rawInput: { kind: "finding", body: "b", toolSummary: "s" } }, reviewable: true }]
   ];
-  for (const [label, { roundtable, req, reviewable }] of cases) {
+  for (const [label, { roundtable, req, reviewable, outside = false }] of cases) {
     await t.test(label, async () => {
       const dir = makeTempDir("rt-d8-neg-");
       const fake = installFakeAntigravity(dir, { mcpPermissionRequests: [req] });
       process.env.FUGATO_ANTIGRAVITY_BIN = fake.binary;
-      const asked = [], events = [];
+      const asked = [], questions = [], events = [];
       const result = await runAntigravityTurn(dir, {
         prompt: "Check negative D8 case.", sandbox: "danger-full-access",
         parentBridge: { cwd: dir, jobId: "job-neg", ...(roundtable ? { roundtable: { roomId: "rt-1-neg", persona: "critic" } } : {}) },
-        onApprovalRequest: r => { asked.push(r.toolCall.toolCallId); return "deny"; },
+        onApprovalRequest: r => { asked.push(r.toolCall.toolCallId); questions.push(r.question); return "deny"; },
         onProgress: ev => events.push(ev)
       });
       assert.equal(events.flatMap(ev => ev.activity ?? []).some(a => a.type === "permissionAutoAllowed"), false);
       assert.equal(asked.length, reviewable ? 1 : 0);
+      assert.equal(questions.some(question => question.startsWith("OUTSIDE WORKSPACE: ")), outside);
       assert.deepEqual(fake.state().serverResponses[0].result.outcome, { outcome: "selected", optionId: "deny" });
       assert.ok(result.blockers.length >= 1);
     });

@@ -1295,6 +1295,7 @@ function buildTaskExecution(result, request, taskMetadata = { title: "Codex Task
     ...(result.unconsumedSteers?.length ? { unconsumedSteers: result.unconsumedSteers } : {}),
     ...(typeof result.notice === "string" && result.notice.trim() ? { notice: result.notice } : {}),
     ...(Array.isArray(result.deniedActions) && result.deniedActions.length ? { deniedActions: result.deniedActions } : {}),
+    ...(Number.isInteger(result.denialResumes) && result.denialResumes > 0 ? { denialResumes: result.denialResumes } : {}),
     reasoningSummary: result.reasoningSummary,
     startupTimings: result.startupTimings ?? {}, startupWarning: result.startupWarning ?? null,
     turnEnded: Boolean(result.turnEnded),

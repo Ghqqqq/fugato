@@ -1941,7 +1941,7 @@ test('queued Gemini answers keep their question ID across a reload and a second 
   const inbox = geminiInbox(f);
   const q1 = await f.turn('Review both changes.', 1, false, { agentType: geminiType });
   assert.equal(q1.status, 'needs_answer');
-  assert.equal(q1.next, `SendMessage to ${q1.worker}: "Answer ${q1.question.id}\nAllow once" (or Deny)`);
+  assert.equal(q1.next, `SendMessage to ${q1.worker}: "Answer ${q1.question.id}\nAllow once" (or Deny, or Deny: <guidance>)`);
   const allow = answerTo(q1.question.id, 'Allow once'), deny = answerTo(q1.question.id, 'Deny');
   for (const message of [allow, deny]) assert.deepEqual(await inbox.send(message), { isDelivered: true });
   assert.deepEqual(inbox.messages, [allow, deny]);
@@ -1961,7 +1961,7 @@ test('queued Gemini answers keep their question ID across a reload and a second 
   for (const turn of [3, 4]) {
     const stale = await inbox.receive(turn);
     assert.equal(stale.question.id, q2.question.id);
-    assert.equal(stale.next, `SendMessage to ${q2.worker}: "Answer ${q2.question.id}\nAllow once" (or Deny)`);
+    assert.equal(stale.next, `SendMessage to ${q2.worker}: "Answer ${q2.question.id}\nAllow once" (or Deny, or Deny: <guidance>)`);
     assert.ok(stale.notice.includes(stale.next));
     assert.equal(f.jobs()[0].pendingQuestion.id, q2.question.id);
   }

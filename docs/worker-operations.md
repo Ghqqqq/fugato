@@ -898,6 +898,9 @@ Concurrent edits can appear in the comparison; a snapshot cannot prove which
 worker caused them. An edit reverted before the final snapshot is visible only
 if the server emitted a file-change event.
 The progress log excludes model message/reasoning bodies, command arguments and tool outputs.
+Gemini records one progress update when a message starts. Policy-denial log
+entries identify the tool and policy code. Redacted denial targets appear in
+job activity and the result.
 For structured reports, `<job-id>.output.txt` holds the summary; for unstructured
 responses, it holds the final text. Parsed worker declarations, the raw result,
 command events and reasoning summaries are in `<job-id>.result.json`.

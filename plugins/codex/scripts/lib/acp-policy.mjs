@@ -40,7 +40,8 @@ function resolveUserHome(env = process.env) {
 function expandLeadingTilde(targetPath, userHome) {
   if (targetPath === "~") return userHome;
   if (targetPath.startsWith("~/") || targetPath.startsWith("~\\")) {
-    return path.join(userHome, targetPath.slice(2));
+    // Keep ".." components: resolveCanonical follows symlinks before them.
+    return `${userHome.replace(/[\\/]+$/, "")}${path.sep}${targetPath.slice(2)}`;
   }
   return targetPath;
 }
@@ -228,8 +229,9 @@ function resolveProtectedHomes(env = process.env) {
  *       `outside_workspace` (or `git_metadata_write` for resolved gitdir/commondir
  *       or `.git` components). Reads elsewhere -> allowed.
  */
-/** @param {{ target?: string, executionCwd?: string, access?: string, env?: NodeJS.ProcessEnv }} [options] */
-export function evaluatePath({ target, executionCwd, access, env = process.env } = {}) {
+/** @param {{ target?: string, executionCwd?: string, access?: string, env?: NodeJS.ProcessEnv, includeCanonicalTarget?: boolean }} [options]
+ * @returns {{allowed: boolean, code?: string, reason?: string, canonicalTarget?: string}} */
+export function evaluatePath({ target, executionCwd, access, env = process.env, includeCanonicalTarget = false } = {}) {
   if (access !== "read" && access !== "write") {
     return { allowed: false, code: "invalid_access", reason: "Access mode must be 'read' or 'write'." };
   }
@@ -284,7 +286,7 @@ export function evaluatePath({ target, executionCwd, access, env = process.env }
         };
       }
     }
-    return { allowed: true };
+    return { allowed: true, ...(includeCanonicalTarget && access === "write" ? { canonicalTarget } : {}) };
   }
 
   // (b) Protected home denylist (both read and write; blocks sibling roundtable worktrees).
@@ -318,6 +320,7 @@ export function evaluatePath({ target, executionCwd, access, env = process.env }
     return {
       allowed: false,
       code: "outside_workspace",
+      ...(includeCanonicalTarget ? { canonicalTarget } : {}),
       reason: "Writes outside the job execution directory are denied."
     };
   }

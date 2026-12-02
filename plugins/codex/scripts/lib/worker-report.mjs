@@ -7,6 +7,39 @@ import { classifyBrowserBlocker, classifyCodexError, classifyKnownBlockers, dedu
 export { classifyBrowserBlocker };
 
 const shorten = (text, max = 240) => redactActivity(text).replace(/\s+/g, " ").trim().slice(0, max);
+// Targets are diagnostic excerpts. Strip URL userinfo while keeping scheme and
+// host, then keep the prefix up to the first credential and omit its tail,
+// including quoted, space-separated or escaped values.
+const URL_USERINFO = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s/?#'"`]+)@([^\s/?#'"`,;<>|&()@]+)/gi;
+const AUTH_CREDENTIAL = /\bauthorization["']?\s*[:=]\s*|\b(?:bearer|basic)\s+/i;
+const SECRET_ASSIGNMENT = /(?:^|[^a-z0-9])(?:token|(?:api|access)[-_]?key|(?:access|refresh)[-_]?token|password|passwd|(?:client[-_]?)?secret)["']?\s*[:=]\s*|--(?:token|api[-_]?key|password|secret)\s+/i;
+export function redactDenialCredentials(text) {
+  const withoutUserinfo = text.replace(URL_USERINFO, "$1[REDACTED]@$3");
+  const auth = AUTH_CREDENTIAL.exec(withoutUserinfo), assignment = SECRET_ASSIGNMENT.exec(withoutUserinfo);
+  const first = assignment && (!auth || assignment.index < auth.index) ? assignment : auth;
+  return first ? withoutUserinfo.slice(0, first.index + first[0].length) + "[REDACTED]" : withoutUserinfo;
+}
+
+// Runtime evidence comes from the job result. Older stored reports may only
+// have its bounded projection, in which case retain any earlier omission count.
+export function denialReportFields(source, limit, guidanceLimit) {
+  const actions = [];
+  let omitted = Number.isSafeInteger(source.deniedActionsOmitted) && source.deniedActionsOmitted > 0 ? source.deniedActionsOmitted : 0;
+  for (const entry of Array.isArray(source.deniedActions) ? source.deniedActions : []) {
+    if (typeof entry?.guidance !== "string") continue;
+    const guidance = shorten(entry.guidance, guidanceLimit);
+    if (!guidance) continue;
+    if (actions.length >= limit) { omitted++; continue; }
+    actions.push({ code: shorten(entry.code ?? "approval_denied", 64) || "approval_denied", guidance,
+      ...(typeof entry.tool === "string" ? { tool: shorten(entry.tool, 64) } : {}),
+      ...(typeof entry.target === "string" ? { target: shorten(redactDenialCredentials(entry.target), 200) } : {}) });
+  }
+  return {
+    ...(actions.length ? { deniedActions: actions } : {}),
+    ...(omitted ? { deniedActionsOmitted: omitted } : {}),
+    ...(Number.isSafeInteger(source.denialResumes) && source.denialResumes > 0 ? { denialResumes: source.denialResumes } : {})
+  };
+}
 const MAX_UNCONSUMED_STEERS = 3;
 const GEMINI_STEER_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 const unconsumedSteersNotice = count => `${count} mid-turn steering ${count === 1 ? "message was" : "messages were"} not delivered before the Gemini turn ended; resend with SendMessage if still needed.`;
@@ -83,7 +116,7 @@ export function taskArtifactPaths(workspaceRoot, jobId) {
 const blockerEntry = blocker => Object.fromEntries(Object.entries({ ...blocker, ...(typeof blocker.message === "string" ? { message: shorten(blocker.message) } : {}) }).filter(([, v]) => v !== null && v !== undefined));
 export const REPORT_LINE_BUDGET = 60;
 /** @type {[string, string | null, number][]} */
-const BUDGET_LISTS = [["touchedFiles", "touchedFilesOmitted", 1], ["keyFindings", null, 1], ["verification", null, 1], ["claimedVerification", null, 1], ["preExistingChanges", "preExistingChangesOmitted", 1], ["assumptions", null, 0], ["unconsumedSteers", "unconsumedSteersOmitted", 0], ["deniedActions", null, 1], ["blockers", "blockersOmitted", 1]];
+const BUDGET_LISTS = [["touchedFiles", "touchedFilesOmitted", 1], ["keyFindings", null, 1], ["verification", null, 1], ["claimedVerification", null, 1], ["preExistingChanges", "preExistingChangesOmitted", 1], ["assumptions", null, 0], ["unconsumedSteers", "unconsumedSteersOmitted", 0], ["deniedActions", "deniedActionsOmitted", 1], ["blockers", "blockersOmitted", 1]];
 const reportLines = report => `${JSON.stringify(report, null, 2)}\n`.split("\n").length;
 // Trim lists (longest first, blockers last) until the pretty-printed report
 // fits the budget; omitted counters account for every dropped entry.
@@ -201,8 +234,7 @@ export function buildWorkerReport(payload, meta = {}) {
     assumptions,
     ...(unconsumedSteers.length ? { unconsumedSteers } : {}),
     ...(unconsumedSteersOmitted ? { unconsumedSteersOmitted } : {}),
-    ...(Array.isArray(payload.deniedActions) && payload.deniedActions.length ? { deniedActions: payload.deniedActions.slice(0, 3)
-      .filter(entry => entry && typeof entry.guidance === "string").map(entry => ({ code: shorten(entry.code ?? "approval_denied", 64), guidance: shorten(entry.guidance) })) } : {}),
+    ...denialReportFields(payload, 3, 240),
     ...(notice ? { notice } : {}),
     ...(browserBlocker ? { browserBlocker } : {}),
     blockers,

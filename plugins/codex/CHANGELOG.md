@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.11.1
+
+- Resume a Gemini session up to twice per turn when agy stops silently after
+  denials. Every new blocker must be a guided `Deny: <guidance>` or one of
+  `protected_home`, `outside_workspace`, `git_metadata_write`, `forbidden_command`,
+  `unresolvable_path` or `invalid_path`. Each resume lists up to 32 calls with
+  guidance and any available target, counts the rest and includes queued chair
+  notes. A rejected resume returns its chair notes as `unconsumedSteers`.
+  A plain `Deny` in the same prompt keeps the job blocked.
+- Capture each prompt's answer through its response frame. A silent resume
+  leaves the denial blocked. Recovered denials appear in `deniedActions` in
+  details and compact reports, with `deniedActionsOmitted` when cut and
+  `denialResumes` when positive. Denial targets redact recognizable credentials.
+  Progress log entries omit streamed text and denial targets.
+- Reviewable outside writes require a parent and an `OUTSIDE WORKSPACE:`
+  warning that fits with the card within 16 KiB. Missing requirements or a
+  changed canonical destination deny the write. Protected homes and Git
+  metadata stay protected. Checks cover named output paths on execute calls.
+- The parent reviews permitted built-in edits and commands except commands
+  covered by a job grant. Validated bridge tools, including confined writes,
+  run automatically. Built-in edit warnings require a readable regular file
+  inside the job directory of at most 4 MiB and room on the 16 KiB card.
+  Job grants require relative path arguments and limit the entire npm script
+  token, including `test:`, to 80 characters.
+- Gemini workers are instructed to write inside their job directory, return
+  other content in the final report and read roundtable peers through the forum.
+
 ## 1.11.0
 
 - Cut routine Gemini approvals. The parent bridge adds confined

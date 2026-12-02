@@ -7,7 +7,7 @@ import { listJobs, updateJob, readJobFile, resolveJobFile, resolveStateRoot, res
 import { inertIndexlessWorkspace } from "./indexless-state.mjs";
 import { APPROVAL_OPTIONS, ACTION_APPROVAL_OPTIONS, parseApprovalAnswer, parseActionApprovalAnswer } from "./server-requests.mjs";
 import { finishJournalJob } from "./run-journal.mjs";
-import { buildWorkerReport } from "./worker-report.mjs";
+import { buildWorkerReport, denialReportFields } from "./worker-report.mjs";
 import { jobBackend } from "./backends.mjs";
 import { dedupeBlockers } from "./blockers.mjs";
 import { reportJobs, reportWorkerTarget } from "./worker-resolve.mjs";
@@ -294,6 +294,13 @@ export function fullReport(payload, job = {}) {
         ...(typeof blocker.message === "string" ? { message: redactActivity(blocker.message) } : {}) }));
       report.blockersOmitted = 0;
     }
+    const denialSource = Array.isArray(job.result?.deniedActions) ? job.result : payload;
+    if (Array.isArray(denialSource.deniedActions)) {
+      delete report.deniedActions;
+      delete report.deniedActionsOmitted;
+      Object.assign(report, denialReportFields(denialSource, DETAILS_LIST_LIMIT, 1000));
+    }
+    if (Number.isSafeInteger(job.result?.denialResumes) && job.result.denialResumes > 0) report.denialResumes = job.result.denialResumes;
     for (const [target, values] of [
       ["touchedFiles", job.result?.touchedFiles],
       ["preExistingChanges", job.result?.preExistingChanges],
@@ -366,7 +373,7 @@ const compactQuestion = question => ({ id: question.id ?? null, kind: question.k
 // both count. Details always retains the unabridged report behind this view.
 function fitDirectEnvelope(report, checkPriorities) {
   const lists = [
-    [report, "keyFindings"], [report, "assumptions"],
+    [report, "keyFindings"], [report, "assumptions"], [report, "deniedActions"],
     [report.checks, "ran"], [report.checks, "claimed"], [report, "changedFiles"],
     ...(report.question?.kind === "action-approval" ? [] : [[report.question, "options"]]), ...(report.blockers ?? []).map(blocker => [blocker.question, "options"]),
     [report, "blockers", 1]
@@ -383,6 +390,10 @@ function fitDirectEnvelope(report, checkPriorities) {
       checkPriorities.splice(index, 1);
     } else object[key].pop();
     if (key === "changedFiles") report.changedFilesOmitted = (report.changedFilesOmitted ?? 0) + 1;
+    else if (key === "deniedActions") {
+      report.deniedActionsOmitted = (report.deniedActionsOmitted ?? 0) + 1;
+      if (!report.deniedActions.length) delete report.deniedActions;
+    }
     else if (key === "options") object.optionsOmitted = (object.optionsOmitted ?? 0) + 1;
     else if (object === report.checks) report.checks.omitted += 1;
     else if (!object[key].length) delete object[key];
@@ -466,6 +477,7 @@ export function directReport(payload, job = {}, env = process.env) {
   }
   if (full.assumptions?.length) report.assumptions = full.assumptions.slice(0, 12).map(brief);
   if (full.keyFindings?.length) report.keyFindings = full.keyFindings.slice(0, 12).map(brief);
+  Object.assign(report, denialReportFields(full, 3, 240));
   const rawUnconsumed = Array.isArray(full.unconsumedSteers) ? full.unconsumedSteers
     : Array.isArray(job.result?.unconsumedSteers) ? job.result.unconsumedSteers
     : Array.isArray(job.unconsumedSteers) ? job.unconsumedSteers : [];

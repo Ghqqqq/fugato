@@ -24,11 +24,13 @@ refuse an explicit `--max-tokens` limit and ignore the saved default token
 limit because agy reports usage at the end of the turn.
 [Companion CLI](../plugins/codex/scripts/codex-companion.mjs)
 
-Native dispatch uses `fugato:gemini-native`. A running turn refuses
-`SendMessage`. For a `needs_answer` report, follow its `next` field. Send
+Native dispatch uses `fugato:gemini-native`. To answer a `needs_answer` report, send
 `Answer <questionId>` on the first line, using the displayed ID, then the
 answer body on the following lines. A permission answer must be exactly
-`Allow once` or `Deny`. An ordinary answer accepts up to 8,000 characters
+`Allow once`, the displayed `Allow "<prefix>" for this job`, `Deny`, or
+`Deny: <guidance>` (1–1,000 UTF-16 code units after trimming the guidance).
+The pinned CLI `fugato answer` command takes the same body on stdin.
+An ordinary answer accepts up to 8,000 characters
 of free text. Fugato checks the job's pending question and refuses missing,
 stale or mismatched IDs without starting work. After the turn finishes,
 send a plain brief for the next assignment.

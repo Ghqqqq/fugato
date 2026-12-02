@@ -73,6 +73,29 @@ function editCall(toolCallId, root = "/fixture") {
   return { toolCallId, name: "edit_file", title: "Correct the calculation", kind: "edit", args: rawInput, rawInput,
     locations: [{ path: rawInput.Path }], content: [{ type: "diff", path: rawInput.Path, oldText: rawInput.Target, newText: rawInput.Replacement }] };
 }
+// The default denial fixture ends its first prompt silently, then recovers on
+// a second prompt. Individual behaviors vary the calls, ordering or outcome.
+const DENIAL_BEHAVIORS = new Set(["policy-deny-resume", "policy-deny-loop", "guided-deny-silent", "mixed-denials", "outside-write-park", "deny-then-message", "resume-silent", "resume-rejected", "credential-denial"]);
+let denialPrompts = 0, activeDenial = null;
+function denialCall(index) {
+  if (["guided-deny-silent", "mixed-denials", "resume-rejected"].includes(behavior)) return editCall("guided-edit-" + index, sessionCwd ?? "/fixture");
+  if (behavior === "credential-denial") {
+    const CommandLine = "git push log-target-marker -H 'Authorization: Bearer secret-marker-1' token=secret-marker-2 api_key=\"secret-marker-3\" -H 'Authorization: Basic secret-marker-4'";
+    return { toolCallId: "deny-command", name: "run_command", kind: "execute", rawInput: { CommandLine } };
+  }
+  if (behavior === "outside-write-park") {
+    const rawInput = { TargetFile: path.join(path.dirname(sessionCwd ?? "/fixture"), "outside-note.md"), CodeContent: "note\n" };
+    return { toolCallId: "outside-write-" + index, name: "write_file", kind: "edit", title: "Write note", args: rawInput, rawInput };
+  }
+  const rawInput = { AbsolutePath: "~/.gemini/oauth_creds.json" };
+  return { toolCallId: "deny-read-" + index, name: "read_file", kind: "read", title: "Read file", args: rawInput, rawInput };
+}
+function requestDenialCall(index) {
+  activeDenial = denialCall(index);
+  update({ sessionUpdate: "tool_call", ...activeDenial, status: "pending" });
+  send({ id: "denial-" + index, method: "session/request_permission", params: { sessionId, toolCall: { sessionUpdate: "tool_call", ...activeDenial, status: "pending" },
+    options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+}
 function finish(stopReason = "end_turn") {
   if (!promptRequest) return;
   if (stopReason === "end_turn" && promptGate && !fs.existsSync(promptGate)) { setTimeout(() => finish(), 10); return; }
@@ -117,6 +140,16 @@ input.on("line", line => {
       update({ ...call, sessionUpdate: "tool_call_update", status: approved ? "in_progress" : "failed" });
       if (approved) update({ ...call, sessionUpdate: "tool_call_update", status: "completed" });
       if (++scriptedReplies === mcpPermissionRequests.length) finish();
+      return;
+    }
+    if (typeof message.id === "string" && message.id.startsWith("denial-") && activeDenial) {
+      const call = activeDenial; activeDenial = null;
+      const approved = message.result?.outcome?.outcome === "selected" && message.result.outcome.optionId === "allow";
+      update({ ...call, sessionUpdate: "tool_call_update", status: approved ? "completed" : "failed" });
+      if (behavior === "mixed-denials" && message.id === "denial-1") { requestDenialCall(2); return; }
+      if (approved || behavior === "deny-then-message") { finish(); return; }
+      const request = promptRequest; promptRequest = null;
+      send({ id: request.id, result: { stopReason: "end_turn" } });
       return;
     }
     if (handleGrantReply(message)) return;
@@ -201,6 +234,32 @@ input.on("line", line => {
           send({ id: String(index + 1), method, params: { sessionId, ...params } });
           for (const frame of afterUpdates) update(frame);
         });
+        break;
+      }
+      if (behavior === "late-message") {
+        const chunk = text => ({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: text, content: { type: "text", text } } } });
+        sendBatch([chunk("Final answer."), { id: promptRequest.id, result: { stopReason: "end_turn" } }, chunk("Late message.")]);
+        promptRequest = null;
+        break;
+      }
+      if (DENIAL_BEHAVIORS.has(behavior)) {
+        denialPrompts++;
+        if (denialPrompts > 1 && behavior === "resume-rejected") {
+          sendBatch([{ id: promptRequest.id, error: { code: -32602, message: "Fixture rejected the resume." } },
+            { method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "After rejection." } } } }]);
+          promptRequest = null;
+          break;
+        }
+        if (denialPrompts > 1 && behavior === "resume-silent") {
+          const request = promptRequest; promptRequest = null;
+          send({ id: request.id, result: { stopReason: "end_turn" } });
+          break;
+        }
+        if (denialPrompts > 1 && behavior !== "policy-deny-loop") { finish(); break; }
+        if (behavior === "resume-silent" || behavior === "credential-denial") {
+          for (const text of ["Model-text-marker.", " Still working."]) update({ sessionUpdate: "agent_message_chunk", messageId: "progress", content: { type: "text", text } });
+        }
+        requestDenialCall(denialPrompts);
         break;
       }
       if (behavior === "exit") { process.exit(7); break; }

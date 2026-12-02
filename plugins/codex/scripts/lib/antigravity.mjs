@@ -7,6 +7,7 @@ import { AcpClient } from "./acp-client.mjs";
 import { agentMessageActivity, itemActivity, planActivity, snippet } from "./activity.mjs";
 import { executableOnPath } from "./process.mjs";
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
+import { redactDenialCredentials } from "./worker-report.mjs";
 import { acquireConcurrency } from "./concurrency.mjs";
 import { ASK_PARENT, PARENT_BRIDGE_ENV, PARENT_BRIDGE_SERVER } from "./job-runtime.mjs";
 import { readJobFile, resolveJobFile, tryAcquirePidLock, updateJob } from "./state.mjs";
@@ -14,7 +15,7 @@ import { WORKSPACE_EXEC_CWD_ENV, WORKSPACE_READ_TOOLS, WORKSPACE_READ_TOOL_NAMES
 import { approvalArtifactDir, stageApprovalArtifact, verifyApprovalArtifact } from "./approval-artifacts.mjs";
 import { classifyCommand } from "./command-classify.mjs";
 import { ACTION_APPROVAL_OPTIONS, actionApprovalOptions } from "./server-requests.mjs";
-import { finalizeUnconsumedGeminiNotes, queueGeminiNote } from "./steering.mjs";
+import { drainGeminiNotes, finalizeUnconsumedGeminiNotes, queueGeminiNote } from "./steering.mjs";
 import { WORKSPACE_WRITE_TOOLS, WORKSPACE_WRITE_TOOL_NAMES } from "./workspace-write-tools.mjs";
 import { evaluateCommand, evaluatePath } from "./acp-policy.mjs";
 
@@ -236,7 +237,9 @@ function parentBridgeServers(cwd, options) {
 }
 
 export const GEMINI_WORKSPACE_GUIDANCE =
-  "Read files with read_file, and use workspace_list, workspace_grep and workspace_git_read instead of shell commands for directory listing, code search and git inspection. Edit files with workspace_edit (it changes exactly one match unless you set replace_all or expected_occurrences) and create or overwrite files with workspace_write instead of the built-in edit_file and write_file. These workspace tools stay inside the job execution directory and run without approval; built-in edits and shell commands each wait for the parent's approval.";
+  "Read files with read_file, and use workspace_list, workspace_grep and workspace_git_read instead of shell commands for directory listing, code search and git inspection. Edit files with workspace_edit (it changes exactly one match unless you set replace_all or expected_occurrences) and create or overwrite files with workspace_write instead of the built-in edit_file and write_file. These workspace tools stay inside the job execution directory and run without approval. The parent reviews permitted built-in edits and shell commands unless a matching job grant covers the command. Write only inside the job execution directory: if the brief asks you to save a report or notes anywhere else, put that content in your final answer instead. Outside the job execution directory, never read or write Claude, Codex, Gemini or Fugato state (~/.claude, ~/.codex, ~/.gemini). If Fugato resumes you after a denial, follow its guidance.";
+export const GEMINI_ROUNDTABLE_GUIDANCE =
+  "Other members' worktrees are outside your access. Read their work only through forum_read and the references they post.";
 
 // Fugato's fail-closed boundary gate for tool calls agy submits through
 // session/request_permission. Passing it is not approval: an allowed built-in
@@ -244,9 +247,24 @@ export const GEMINI_WORKSPACE_GUIDANCE =
 const normalizedKey = key => String(key).toLowerCase().replace(/[^a-z0-9]/g, "");
 const POLICY_PATH_KEYS = new Set(["path", "paths", "absolutepath", "file", "files", "filepath", "filepaths", "filename", "targetfile",
   "directory", "directorypath", "dir", "dirpath", "searchpath", "searchdirectory", "source", "sourcepath", "destination",
-  "destinationpath", "from", "to", "uri", "uris", "root", "location", "locations", "outputpath", "inputpath"]);
+  "destinationpath", "targetpath", "from", "to", "uri", "uris", "root", "location", "locations", "outputpath", "inputpath"]);
+// ACP tools may qualify a path field (targetPath, cache_file_path, etc.).
+const PATH_FIELD_SUFFIX = /(?:^|[^a-z0-9])(?:paths?|files?|filenames?|director(?:y|ies)|dirs?|uris?|locations?)$/i;
+const PLURAL_PATH_KEYS = new Set(["paths", "files", "filepaths", "uris", "locations"]);
+const PLURAL_PATH_SUFFIX = /(?:^|[^a-z0-9])(?:paths|files|filenames|directories|dirs|uris|locations)$/i;
+const EXEC_INPUT_PATH = /^(?:input|source)(?:(?:file|dir)?paths?|files?|filenames?|director(?:y|ies)|dirs?|uris?)?$/;
+// Only collected path fields reach this check. A read tool's target file is
+// an input, but a declared output or destination is always a write.
+const OUTPUT_PATH = /^(?:output|destination|to$)/;
 const POLICY_CWD_KEYS = new Set(["cwd", "workingdirectory", "workdir"]);
 const POLICY_COMMAND_KEYS = new Set(["commandline", "command", "cmd", "script", "shellcommand"]);
+const splitCamel = key => String(key).replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+const isPathField = (key, normalized = normalizedKey(key)) => Boolean(key)
+  && !POLICY_CWD_KEYS.has(normalized) && !POLICY_COMMAND_KEYS.has(normalized)
+  && (POLICY_PATH_KEYS.has(normalized) || PATH_FIELD_SUFFIX.test(splitCamel(key)));
+const isPluralPathField = (key, normalized = normalizedKey(key)) =>
+  PLURAL_PATH_KEYS.has(normalized) || PLURAL_PATH_SUFFIX.test(splitCamel(key));
+const newPolicyFields = () => ({ paths: [], invalidPaths: [], cwds: [], commands: [], truncated: false });
 const READ_KINDS = new Set(["read", "search", "fetch", "think"]);
 const WRITE_KINDS = new Set(["edit", "delete", "move"]);
 // Case-sensitive on purpose: a verb must end at "_", the name's end or a camelCase boundary.
@@ -256,39 +274,89 @@ function policyPathValue(value) {
   return value;
 }
 // evaluatePath expands a leading ~ against the configured HOME; keep it intact.
+// Never collapse ".." lexically: evaluatePath resolves each component, so a
+// symlink before ".." is followed the way the filesystem follows it.
 const resolvePolicyPath = (base, value) => {
   const raw = policyPathValue(value);
-  return raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\") ? raw : path.resolve(base, raw);
+  if (raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\")) return raw;
+  return path.isAbsolute(raw) ? raw : `${base}${path.sep}${raw}`;
 };
 function collectPolicyFields(value, out, depth = 0, key = "") {
-  if (depth > 6 || value == null) return;
+  if (depth > 6) { out.truncated = true; return; }
   const normalized = normalizedKey(key);
+  const pathField = isPathField(key, normalized);
+  // An absent value or a boolean flag (emptyFile, isDirectory) names no path.
+  if (value == null || typeof value === "boolean") return;
   if (typeof value === "string") {
-    if (!value) return;
-    if (POLICY_CWD_KEYS.has(normalized)) out.cwds.push(value);
-    else if (POLICY_COMMAND_KEYS.has(normalized)) out.commands.push(value);
-    else if (POLICY_PATH_KEYS.has(normalized)) out.paths.push(value);
+    if (POLICY_CWD_KEYS.has(normalized)) { if (value) out.cwds.push(value); }
+    else if (POLICY_COMMAND_KEYS.has(normalized)) { if (value) out.commands.push(value); }
+    else if (pathField) {
+      if (value.trim()) out.paths.push({ value, key: normalized });
+      else out.invalidPaths.push({ key: normalized, rawKey: key });
+    }
     return;
   }
-  if (Array.isArray(value)) { for (const item of value.slice(0, 256)) collectPolicyFields(item, out, depth + 1, key); return; }
-  if (typeof value === "object") {
-    for (const [childKey, child] of Object.entries(value).slice(0, 256)) collectPolicyFields(child, out, depth + 1, childKey);
+  if (Array.isArray(value)) {
+    if (value.length > 256) out.truncated = true;
+    if (pathField) {
+      if (value.length === 0) return;
+      if (!isPluralPathField(key, normalized)) {
+        out.invalidPaths.push({ key: normalized, rawKey: key });
+        return;
+      }
+      for (const item of value.slice(0, 256)) {
+        if (typeof item === "string" && item.trim()) out.paths.push({ value: item, key: normalized });
+        else out.invalidPaths.push({ key: normalized, rawKey: key });
+      }
+      return;
+    }
+    for (const item of value.slice(0, 256)) collectPolicyFields(item, out, depth + 1, key);
+    return;
   }
+  if (typeof value === "object") {
+    if (pathField) {
+      out.invalidPaths.push({ key: normalized, rawKey: key });
+      return;
+    }
+    const entries = Object.entries(value);
+    if (entries.length > 256) out.truncated = true;
+    for (const [childKey, child] of entries.slice(0, 256)) collectPolicyFields(child, out, depth + 1, childKey);
+    return;
+  }
+  // A number under a singular path key may be coerced into a file name; a
+  // plural key's number is a count (maxFiles).
+  if (pathField && !isPluralPathField(key, normalized)) out.invalidPaths.push({ key: normalized, rawKey: key });
 }
+const policyTarget = value => { const text = redactDenialCredentials(String(value)); return text.length > 200 ? `${text.slice(0, 199)}…` : text; };
+// Returns null when the call passes, a denial ({ tool, code, reason, target? }),
+// or for writes outside the worktree that touch nothing protected a park
+// verdict ({ park: true, code: "outside_workspace", targets }) that the parent
+// reviews with an OUTSIDE WORKSPACE warning.
+/** @typedef {{ tool: string, code: string, reason: string, target?: string, park?: boolean, targets?: string[], targetsOmitted?: number, allTargets?: string[] }} PolicyVerdict */
+/** @param {any} tool @param {string | null | undefined} executionCwd @param {NodeJS.ProcessEnv} [env] @returns {PolicyVerdict | null} */
 export function acpPolicyDenial(tool, executionCwd, env = process.env) {
   const name = typeof tool?.name === "string" && tool.name ? tool.name : String(tool?.kind ?? "tool");
-  const deny = (code, reason) => ({ tool: name, code, reason });
+  const deny = (code, reason, target = null) => ({ tool: name, code, reason: redactDenialCredentials(reason), ...(target ? { target: policyTarget(target) } : {}) });
   if (!tool || typeof tool !== "object") return null;
   if (!executionCwd) return deny("invalid_execution_cwd", "No job execution directory is known for this request.");
   try {
-    const fields = { paths: [], cwds: [], commands: [] };
+    const fields = newPolicyFields();
     if (typeof tool.rawInput === "string") fields.commands.push(tool.rawInput);
     else collectPolicyFields(tool.rawInput, fields);
     if (typeof tool.args === "string") fields.commands.push(tool.args);
     else if (!isDeepStrictEqual(tool.args, tool.rawInput)) collectPolicyFields(tool.args, fields);
-    for (const location of Array.isArray(tool.locations) ? tool.locations : []) if (typeof location?.path === "string" && location.path) fields.paths.push(location.path);
-    const diffs = Array.isArray(tool.content) ? tool.content.filter(block => block?.type === "diff" && typeof block.path === "string" && block.path) : [];
-    for (const block of diffs) fields.paths.push(block.path);
+    for (const location of Array.isArray(tool.locations) ? tool.locations : []) {
+      if (typeof location?.path === "string" && location.path.trim()) fields.paths.push({ value: location.path, key: "location" });
+      else fields.invalidPaths.push({ key: "location", rawKey: "locations" });
+    }
+    const diffs = Array.isArray(tool.content) ? tool.content.filter(block => block?.type === "diff") : [];
+    for (const block of diffs) {
+      if (typeof block.path === "string" && block.path.trim()) fields.paths.push({ value: block.path, key: "destinationpath" });
+      else fields.invalidPaths.push({ key: "destinationpath", rawKey: "content" });
+    }
+    // Every target must be checked; an input too large or deep to inspect fails closed.
+    if (fields.truncated || (Array.isArray(tool.locations) && tool.locations.length > 256)) return deny("policy_error", "The request has too many or too deeply nested arguments to check.");
+    if (fields.invalidPaths.length) return deny("policy_error", `Path field ${escapeApprovalControls(JSON.stringify(fields.invalidPaths[0].rawKey))} has an invalid or empty value.`);
     const execute = tool.name === "run_command" || tool.kind === "execute";
     const root = path.resolve(executionCwd);
     // A relative path is resolved against the request's own working directory.
@@ -297,8 +365,8 @@ export function acpPolicyDenial(tool, executionCwd, env = process.env) {
     for (const value of [...new Set(fields.cwds)]) {
       const candidate = resolvePolicyPath(root, value);
       const verdict = evaluatePath({ target: candidate, executionCwd: root, access: "read", env });
-      if (!verdict.allowed) return deny(verdict.code, verdict.reason);
-      const absolute = candidate.startsWith("~") ? path.join(env?.HOME || env?.USERPROFILE || process.env.HOME || "/", candidate.slice(1)) : candidate;
+      if (!verdict.allowed) return deny(verdict.code, verdict.reason, candidate);
+      const absolute = candidate.startsWith("~") ? `${env?.HOME || env?.USERPROFILE || process.env.HOME || ""}${candidate.slice(1)}` : candidate;
       cwdVerdicts.push(absolute);
       base = absolute;
     }
@@ -306,21 +374,33 @@ export function acpPolicyDenial(tool, executionCwd, env = process.env) {
       // Commands run only inside the job's directory; outside it the text checks
       // cannot see what relative paths refer to.
       for (const candidate of cwdVerdicts) {
-        const inside = evaluatePath({ target: path.join(candidate, ".fugato-cwd-probe"), executionCwd: root, access: "write", env });
-        if (!inside.allowed) return deny("outside_workspace", "Commands must run inside the job execution directory.");
+        const inside = evaluatePath({ target: `${candidate}${path.sep}.fugato-cwd-probe`, executionCwd: root, access: "write", env });
+        if (!inside.allowed) return deny("outside_workspace", "Commands must run inside the job execution directory.", candidate);
       }
       for (const commandLine of [...new Set(fields.commands)]) {
         const verdict = evaluateCommand(commandLine, { executionCwd: root, env });
-        if (!verdict.allowed) return deny(verdict.code, verdict.reason);
+        if (!verdict.allowed) return deny(verdict.code, verdict.reason, commandLine);
       }
     }
     const readOnly = !execute && !diffs.length && !WRITE_KINDS.has(tool.kind) && (READ_KINDS.has(tool.kind) || READ_NAME.test(String(tool.name ?? "")));
-    const access = execute || readOnly ? "read" : "write";
-    for (const value of [...new Set(fields.paths)]) {
-      const target = resolvePolicyPath(base, value);
-      const verdict = evaluatePath({ target, executionCwd: root, access, env });
-      if (!verdict.allowed) return deny(verdict.code, verdict.reason);
+    const paths = new Map();
+    for (const { value, key } of fields.paths) {
+      const input = execute ? EXEC_INPUT_PATH.test(key) : readOnly;
+      const access = input && !OUTPUT_PATH.test(key) ? "read" : "write";
+      if (paths.get(value) !== "write") paths.set(value, access);
     }
+    const outside = [], allTargets = [];
+    for (const [value, access] of paths) {
+      const target = resolvePolicyPath(base, value);
+      const verdict = evaluatePath({ target, executionCwd: root, access, env, includeCanonicalTarget: access === "write" });
+      if (verdict.canonicalTarget) allTargets.push(verdict.canonicalTarget);
+      if (verdict.allowed) continue;
+      // Every other path is still checked: one protected path denies the call.
+      if (verdict.code === "outside_workspace" && access === "write") outside.push(policyTarget(verdict.canonicalTarget));
+      else return deny(verdict.code, verdict.reason, target);
+    }
+    if (outside.length) return { tool: name, code: "outside_workspace", park: true, targets: outside.slice(0, 3), targetsOmitted: Math.max(0, outside.length - 3), allTargets,
+      reason: "Writes outside the job execution directory need the parent's approval." };
     return null;
   } catch (error) {
     return deny("policy_error", `Boundary check failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -364,10 +444,44 @@ function promptContent(options) {
   // ACP v1 has no portable developer-role or outputSchema field. Forward
   // Fugato's instructions as explicit task context; its existing report parser
   // validates the final response instead of claiming server-enforced output.
-  const instructions = [options.developerInstructions, options.parentBridge ? GEMINI_WORKSPACE_GUIDANCE : null].filter(Boolean).join("\n\n");
+  const instructions = [options.developerInstructions, options.parentBridge ? GEMINI_WORKSPACE_GUIDANCE : null,
+    options.parentBridge?.roundtable ? GEMINI_ROUNDTABLE_GUIDANCE : null].filter(Boolean).join("\n\n");
   if (instructions) content.push({ type: "text", text: `[Fugato task instructions]\n${instructions}` });
   content.push({ type: "text", text: prompt });
   if (options.outputSchema) content.push({ type: "text", text: `Return the final answer as one JSON object matching this schema. Do not surround the object with prose or Markdown fences.\n${JSON.stringify(options.outputSchema)}` });
+  return content;
+}
+
+// agy ends the whole turn after any rejected permission, usually before the
+// worker writes anything. When every denial in a turn is one the worker can
+// work around, Fugato resumes the same session once per stop with the reasons.
+const MAX_DENIAL_RESUMES = 2;
+const MAX_RESUME_LINES = 32;
+const RESUMABLE_POLICY_CODES = new Set(["protected_home", "outside_workspace", "git_metadata_write", "forbidden_command", "unresolvable_path", "invalid_path"]);
+const POLICY_GUIDANCE = {
+  protected_home: "That path is inside a protected Claude, Codex, Gemini or Fugato state directory, which workers can never read or write. In a roundtable, read other members' work only through forum_read and the references they post.",
+  outside_workspace: "Run commands and write files only inside the job execution directory; return any other content in your final answer.",
+  git_metadata_write: "Do not write Git metadata; leave commits, branches and hooks to the parent.",
+  forbidden_command: "That command is reserved for the parent (build/verify scripts, git push, publishing, credential reads). Do not retry it or a variant; list it in your final report as a step for the parent.",
+  unresolvable_path: "Use an existing path inside the job execution directory.",
+  invalid_path: "Use an existing path inside the job execution directory."
+};
+/** @param {any} blocker */
+function resumableDenial(blocker) {
+  if (blocker?.kind === "acp-policy") return RESUMABLE_POLICY_CODES.has(blocker.code);
+  return blocker?.kind === "acp-permission" && blocker.code === "approval_denied" && typeof blocker.guidance === "string" && Boolean(blocker.guidance);
+}
+/** @param {any[]} denials @param {string} executionCwd @param {any} options @param {string[]} [notes] */
+function denialResumeContent(denials, executionCwd, options, notes = []) {
+  const shown = denials.slice(0, MAX_RESUME_LINES);
+  const lines = shown.map(value => `- ${escapeApprovalControls(JSON.stringify(String(value.tool ?? "tool")))} (${value.code})${value.target ? ` for ${escapeApprovalControls(JSON.stringify(value.target))}` : ""}: ${value.code !== "approval_denied" ? value.guidance
+    : value.delivered ? `the parent said (already delivered to you during the turn; do not repeat anything you already did for it): ${value.guidance}` : `the parent said: ${value.guidance}`}`);
+  if (denials.length > shown.length) lines.push(`- ${denials.length - shown.length} more denied calls with the same kinds of reasons.`);
+  const text = ["[Fugato] Your turn stopped because these tool calls were denied:", ...lines,
+    `Do not retry them or work around the boundary. Continue the original task without them, keep every write inside ${executionCwd}, and finish with your final report. If the task cannot be finished without them, say so in that report.`,
+    ...(notes.length ? ["Messages from the parent:", ...notes.map(note => `- ${note}`)] : [])].join("\n");
+  const content = [{ type: "text", text }];
+  if (options.outputSchema) content.push({ type: "text", text: `Return the final answer as one JSON object matching the schema given earlier. Do not surround the object with prose or Markdown fences.\n${JSON.stringify(options.outputSchema)}` });
   return content;
 }
 
@@ -543,6 +657,21 @@ function runCommandPrefix(call, executionCwd) {
   return classified.eligible ? classified.prefix : null;
 }
 
+// The command or first path a denied call named, for the worker's resume prompt.
+function denialTarget(tool) {
+  if (!tool || typeof tool !== "object") return null;
+  const command = inputCommand(tool.rawInput);
+  if (command) return policyTarget(command);
+  const fields = newPolicyFields();
+  collectPolicyFields(tool.rawInput, fields);
+  const first = fields.paths[0]?.value ?? (Array.isArray(tool.locations) ? tool.locations.find(location => typeof location?.path === "string" && location.path)?.path : null)
+    ?? (Array.isArray(tool.content) ? tool.content.find(block => block?.type === "diff" && typeof block.path === "string" && block.path)?.path : null);
+  return first ? policyTarget(first) : null;
+}
+
+// Denial blocker -> delivery ID of its queued guidance note.
+const guidanceNotes = new WeakMap();
+
 function normalizeApprovalResult(value) {
   if (value === "once") return { decision: "once" };
   if (value && typeof value === "object" && ["once", "job_grant", "deny"].includes(value.decision)) {
@@ -553,7 +682,7 @@ function normalizeApprovalResult(value) {
   return { decision: "deny" };
 }
 
-async function permissionDecision(options, params, binding, turnSignal, requestSignal, blockers, call, bridge, workspaceRoot = null, executionCwd = workspaceRoot, jobGrants = null) {
+async function permissionDecision(options, params, binding, turnSignal, requestSignal, blockers, call, bridge, workspaceRoot = null, executionCwd = workspaceRoot, jobGrants = null, onDenied = () => {}) {
   const choices = Array.isArray(params.options) ? params.options : [];
   const allow = choices.find(value => value?.kind === "allow_once" && typeof value.optionId === "string");
   const controller = new AbortController();
@@ -574,17 +703,28 @@ async function permissionDecision(options, params, binding, turnSignal, requestS
       });
       return { outcome: { outcome: "selected", optionId: allow.optionId } };
     }
-    const policy = call && binding.turnId ? acpPolicyDenial(call.tool, executionCwd, options.env ?? process.env) : null;
-    if (policy) {
+    let policy = call && binding.turnId ? acpPolicyDenial(call.tool, executionCwd, options.env ?? process.env) : null;
+    let outsideWarning = null;
+    if (policy?.park) {
+      const quoted = value => escapeApprovalControls(JSON.stringify(String(value)));
+      const listed = policy.targets.map(quoted).join(", ");
+      outsideWarning = `OUTSIDE WORKSPACE: ${quoted(policy.tool)} writes outside the job directory ${quoted(executionCwd)}: ${listed}${policy.targetsOmitted ? ` and ${policy.targetsOmitted} more` : ""}. Allow only if the brief requires that location.`;
+    }
+    const denyByPolicy = () => {
       call.permission = "denied";
-      const message = `Fugato boundary policy denied ${policy.tool} (${policy.code}): ${policy.reason}`;
-      blockers.push({ code: policy.code, message, method: "session/request_permission", kind: "acp-policy" });
-      report(options, message, "working", {
-        activity: [{ type: "permissionAutoDenied", lifecycle: "completed", status: "denied", tool: policy.tool, code: policy.code, text: message }]
+      const message = `Fugato boundary policy denied ${escapeApprovalControls(JSON.stringify(String(policy.tool)))} (${policy.code})${policy.target ? ` for ${escapeApprovalControls(JSON.stringify(policy.target))}` : ""}: ${policy.reason}`;
+      const guidance = POLICY_GUIDANCE[policy.code] ?? null;
+      blockers.push({ code: policy.code, message, method: "session/request_permission", kind: "acp-policy", tool: policy.tool,
+        ...(policy.target ? { target: policy.target } : {}), ...(guidance ? { guidance } : {}) });
+      onDenied();
+      report(options, `Fugato boundary policy denied ${escapeApprovalControls(JSON.stringify(policy.tool))} (${policy.code}).`, "working", {
+        activity: [{ type: "permissionAutoDenied", lifecycle: "completed", status: "denied", tool: policy.tool, code: policy.code,
+          ...(policy.target ? { target: policy.target } : {}), text: message }]
       });
       return denyPermission(choices);
-    }
-    const grantPrefix = call && binding.turnId && allow ? runCommandPrefix(call, executionCwd) : null;
+    };
+    if (policy && !policy.park) return denyByPolicy();
+    const grantPrefix = call && binding.turnId && allow && !policy ? runCommandPrefix(call, executionCwd) : null;
     if (grantPrefix && jobGrants?.has(grantPrefix)) {
       if (call.permission !== "denied") call.permission = "approved";
       const message = `job grant auto-allowed: ${grantPrefix}`;
@@ -599,6 +739,14 @@ async function permissionDecision(options, params, binding, turnSignal, requestS
     const editWarning = review?.question ? editAmbiguityWarning(call.tool, executionCwd) : null;
     // Keep an inline card within the inline limit; a staged card is always small.
     if (editWarning && Buffer.byteLength(`${editWarning}\n${review.question}`, "utf8") <= MAX_APPROVAL_BYTES) review = { ...review, question: `${editWarning}\n${review.question}` };
+    if (outsideWarning) {
+      // The parent must see the warning; without room for it the write stays denied.
+      if (!review?.question || !options.onApprovalRequest || Buffer.byteLength(`${outsideWarning}\n${review.question}`, "utf8") > MAX_APPROVAL_BYTES) {
+        policy = { tool: policy.tool, code: "outside_workspace", reason: "Writes outside the job execution directory are denied.", target: policy.targets[0] };
+        return denyByPolicy();
+      }
+      review = { ...review, question: `${outsideWarning}\n${review.question}` };
+    }
     if (review?.question && options.onApprovalRequest) {
       const request = { kind: "acp-permission", question: review.question,
         options: grantPrefix ? actionApprovalOptions(grantPrefix) : ACTION_APPROVAL_OPTIONS,
@@ -620,20 +768,36 @@ async function permissionDecision(options, params, binding, turnSignal, requestS
       return cancelledOutcome();
     }
     if ((answer.decision === "once" || (answer.decision === "job_grant" && grantPrefix)) && allow) {
+      // Recheck protected boundaries and bind outside-write approval to every
+      // canonical write destination, including paths omitted from the card.
+      const recheck = acpPolicyDenial(call.tool, executionCwd, options.env ?? process.env);
+      if ((recheck && !recheck.park) || !isDeepStrictEqual(recheck?.allTargets, policy?.allTargets)) {
+        const parked = recheck ?? policy;
+        policy = recheck && !recheck.park ? recheck : { tool: parked.tool, code: "outside_workspace",
+          reason: "The write destination changed before approval.", target: parked.targets?.[0] };
+        return denyByPolicy();
+      }
       if (answer.decision === "job_grant") jobGrants?.add(grantPrefix);
       if (call.permission !== "denied") call.permission = "approved";
       return { outcome: { outcome: "selected", optionId: allow.optionId } };
     }
     if (call) call.permission = "denied";
     const guidance = !review?.code && answer.guidance ? answer.guidance : null;
+    const deniedTool = typeof call?.tool?.name === "string" && call.tool.name ? call.tool.name : null;
+    const deniedTarget = denialTarget(call?.tool);
     blockers.push({ code: review?.code ?? "approval_denied", message: review?.message ?? "Antigravity tool permission was denied or could not be forwarded.",
-      method: "session/request_permission", kind: "acp-permission", ...(guidance ? { guidance } : {}) });
+      method: "session/request_permission", kind: "acp-permission", ...(deniedTool ? { tool: deniedTool } : {}),
+      ...(deniedTarget ? { target: deniedTarget } : {}), ...(guidance ? { guidance } : {}) });
+    const denial = blockers[blockers.length - 1];
+    onDenied();
     // Phase A: if agy continues after reject_once, the guidance reaches the worker
     // at its next parent-bridge tool result; if agy ends the turn, the blocker keeps it.
     const guidanceJob = options.jobId ?? options.parentBridge?.jobId ?? null;
     if (guidance && guidanceJob) {
       const tool = typeof call?.tool?.name === "string" ? call.tool.name : "that tool";
-      await queueGeminiNote(options.parentBridge?.cwd ?? workspaceRoot, guidanceJob, `The parent denied ${tool}. ${guidance}`, { source: "denial-guidance" })
+      const deliveryId = `denial-${randomUUID()}`;
+      await queueGeminiNote(options.parentBridge?.cwd ?? workspaceRoot, guidanceJob, `The parent denied ${tool}. ${guidance}`, { source: "denial-guidance", deliveryId })
+        .then(receipt => { if (receipt.status === "queued") guidanceNotes.set(denial, deliveryId); })
         .catch(() => { /* The blocker still carries the guidance. */ });
     }
     return denyPermission(choices);
@@ -696,6 +860,14 @@ function promptUsage(raw) {
   return counts.length ? Object.fromEntries(counts) : null;
 }
 
+function addUsage(total, next) {
+  if (!next) return total;
+  if (!total) return next;
+  const sum = { ...total };
+  for (const [key, count] of Object.entries(next)) sum[key] = (sum[key] ?? 0) + count;
+  return sum;
+}
+
 function acquireSessionAdmission(threadId) {
   const directory = path.join(resolveIsolatedCodexHome(), "duet", "antigravity-session-admission");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -719,16 +891,16 @@ function toolActivityItem(tool, diffs) {
   const status = tool.status === "in_progress" || tool.status === "pending" ? "inProgress" : tool.status;
   if (tool.kind === "execute") {
     const command = commandResult(tool);
-    if (command.command !== null) return command;
+    if (command.command !== null) return { ...command, command: redactDenialCredentials(command.command) };
   }
   if (fileChangeKinds.has(tool.kind) || diffs.length) {
     return { type: "fileChange", id: tool.toolCallId, status, changes: changedPaths(tool, diffs).map(file => {
       const diff = diffs.find(value => value.path === file);
-      return { path: file, kind: tool.kind === "delete" ? "delete" : diff?.oldText === null ? "add" : tool.kind === "edit" || diff ? "update" : "unknown",
+      return { path: redactDenialCredentials(file), kind: tool.kind === "delete" ? "delete" : diff?.oldText === null ? "add" : tool.kind === "edit" || diff ? "update" : "unknown",
         ...(diff?.oldText === null && typeof diff.newText === "string" ? { content: diff.newText } : {}) };
     }) };
   }
-  return { type: "dynamicToolCall", id: tool.toolCallId, status, tool: tool.name ?? tool.title ?? tool.kind ?? "Antigravity tool" };
+  return { type: "dynamicToolCall", id: tool.toolCallId, status, tool: redactDenialCredentials(String(tool.name ?? tool.title ?? tool.kind ?? "Antigravity tool")) };
 }
 
 export async function listAntigravityModels(cwd, options = {}) {
@@ -786,7 +958,11 @@ export async function runAntigravityTurn(cwd, options = {}) {
   let turnEnded = false, stopReason = null, failure = null, promptPromise = null, cancellationTimer = null;
   let cancelRequested = false, resolveCancelTimeout;
   const cancellationTimeout = new Promise(resolve => { resolveCancelTimeout = resolve; });
-  const turnAbort = new AbortController(), tools = new Map(), blockers = [], jobGrants = new Set();
+  const turnAbort = new AbortController(), tools = new Map(), blockers = /** @type {any[]} */ ([]), jobGrants = new Set();
+  // Agent messages seen so far, and that count when the latest denial landed.
+  let messageCount = 0, messageCountAtDenial = -1, denialResumes = 0, endedOnDenial = false;
+  /** @type {{ id: string, text: string }[]} */
+  let unsentNotes = [];
   let unsupportedBlockers = 0;
   const activityStarts = new Map(), activityLifecycles = new Map(), activityDescriptors = new Map();
   // Named messages can resume until the turn ends. Keep pending messages
@@ -827,7 +1003,14 @@ export async function runAntigravityTurn(cwd, options = {}) {
           // ACP permits ToolCallUpdate here, including only toolCallId. Merge
           // with this session's observed call so approval shows its real scope.
           const call = params.sessionId === threadId && typeof partial?.toolCallId === "string" ? observeTool(tools, partial) : null;
-          return permissionDecision(options, params, { threadId, turnId }, turnAbort.signal, signal, blockers, call, parentBridge, cwd, executionCwd, jobGrants);
+          let denied = false;
+          return permissionDecision(options, params, { threadId, turnId }, turnAbort.signal, signal, blockers, call, parentBridge, cwd, executionCwd, jobGrants, () => { denied = true; })
+            .then(result => {
+              // Only a request that recorded its own denial moves the marker,
+              // when its reply is sent; approvals and cancellations never do.
+              if (denied) messageCountAtDenial = messageCount;
+              return result;
+            });
         }
         if (unsupportedBlockers < MAX_UNSUPPORTED_BLOCKERS) {
           const method = `unrecognized:${createHash("sha256").update(message.method).digest("hex").slice(0, 16)}`;
@@ -845,14 +1028,15 @@ export async function runAntigravityTurn(cwd, options = {}) {
         switch (update.sessionUpdate) {
           case "agent_message_chunk": {
             if (update.content?.type !== "text" || typeof update.content.text !== "string" || !update.content.text) break;
+            messageCount++;
             const id = update.messageId ?? (toolSinceChunk || messageId == null ? Symbol() : messageId);
+            if (!messages.has(id)) report(options, "Antigravity response received.", "working");
             if (id !== messageId) publishAnonymous();
             messageId = id;
             toolSinceChunk = false;
             finalMessage = (messages.get(id) ?? "") + update.content.text;
             messages.delete(id);
             messages.set(id, finalMessage);
-            report(options, "Antigravity response received.", "working", { logTitle: "Antigravity message", logBody: update.content.text });
             break;
           }
           case "agent_thought_chunk":
@@ -876,7 +1060,7 @@ export async function runAntigravityTurn(cwd, options = {}) {
             activityDescriptors.set(tool.toolCallId, item);
             const activity = itemActivity(item, lifecycle, activityStarts, tool.toolCallId);
             report(options, "Antigravity tool activity recorded.", "working", {
-              item: { type: item.type, summary: "Antigravity tool", lifecycle, callId: tool.toolCallId, title: snippet(tool.title ?? tool.name ?? tool.kind ?? "Tool", 160) }, activity
+              item: { type: item.type, summary: "Antigravity tool", lifecycle, callId: tool.toolCallId, title: snippet(redactDenialCredentials(String(tool.title ?? tool.name ?? tool.kind ?? "Tool")), 160) }, activity
             });
             }
             break;
@@ -914,25 +1098,89 @@ export async function runAntigravityTurn(cwd, options = {}) {
     turnId = `acp-${randomUUID()}`;
     persist({ threadId, turnId, selectedModel: model, selectedEffort: effort, turnSubmission: { at: new Date().toISOString(), transport: "acp-stdio", threadId } });
     reservation.submitted();
-    submitted = true; capture = true;
-    promptPromise = client.request("session/prompt", { sessionId: threadId, prompt: content }, { timeoutMs: 0 });
-    // Both outcomes are wrapped immediately so a cancellation timeout cannot
-    // leave a later transport rejection unhandled.
-    const settled = promptPromise.then(result => ({ result }), error => ({ error }));
-    report(options, `Antigravity session ready (${threadId}).`, "starting", { threadId, turnId });
-    const outcome = await Promise.race([settled, cancellationTimeout]);
-    if (outcome.cancelledWithoutAck) {
-      failure = new Error("Antigravity did not acknowledge cancellation; its owned process was stopped.");
-    } else if (outcome.error) {
-      failure = authenticationError(outcome.error);
-      turnEnded = outcome.error.code === "ACP_RPC_ERROR";
-    } else {
+    submitted = true;
+    const maxResumes = Number.isInteger(options.maxDenialResumes) ? Math.min(MAX_DENIAL_RESUMES, Math.max(0, options.maxDenialResumes)) : MAX_DENIAL_RESUMES;
+    const cancelPersisted = () => {
+      if (!steeringJobId) return false;
+      try {
+        const stored = readJobFile(resolveJobFile(steeringCwd, steeringJobId));
+        return Boolean(stored?.cancelRequested) || !["running", "queued"].includes(stored?.status);
+      } catch { return false; }
+    };
+    let prompt = content, resumeCount = 0;
+    for (;;) {
+      const promptStart = blockers.length;
+      finalMessage = "";
+      capture = true;
+      promptPromise = client.request("session/prompt", { sessionId: threadId, prompt }, {
+        timeoutMs: 0, onResponseFrame: () => { capture = false; }
+      });
+      // Both outcomes are wrapped immediately so a cancellation timeout cannot
+      // leave a later transport rejection unhandled.
+      const settled = promptPromise.then(result => ({ result }), error => ({ error }));
+      const resumeNotes = unsentNotes;
+      if (resumeCount) {
+        // Count and announce a resume only once its prompt is submitted; a stop
+        // from the progress callback then cancels that prompt normally.
+        unsentNotes = [];
+        denialResumes++;
+        report(options, `Fugato resumed Antigravity after ${resumeCount} denied tool ${resumeCount === 1 ? "call" : "calls"} (${denialResumes}/${maxResumes}).`, "working");
+      } else report(options, `Antigravity session ready (${threadId}).`, "starting", { threadId, turnId });
+      const outcome = await Promise.race([settled, cancellationTimeout]);
+      if (outcome.cancelledWithoutAck) {
+        failure = new Error("Antigravity did not acknowledge cancellation; its owned process was stopped.");
+        break;
+      }
+      if (outcome.error) {
+        failure = authenticationError(outcome.error);
+        turnEnded = outcome.error.code === "ACP_RPC_ERROR";
+        if (resumeCount) {
+          // Rejected prompts did not consume their steers. Transport loss
+          // retains the existing uncertain-delivery accounting.
+          unsentNotes = resumeNotes;
+          if (!turnEnded) denialResumes--;
+        }
+        break;
+      }
       stopReason = outcome.result?.stopReason;
-      usage = promptUsage(outcome.result?.usage);
-      if (!["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].includes(stopReason)) failure = new Error(`Antigravity returned an invalid stop reason: ${String(stopReason)}.`);
-      else turnEnded = true;
+      usage = addUsage(usage, promptUsage(outcome.result?.usage));
+      if (!["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].includes(stopReason)) {
+        failure = new Error(`Antigravity returned an invalid stop reason: ${String(stopReason)}.`);
+        break;
+      }
+      turnEnded = true;
       if (stopReason === "refusal") blockers.push({ code: "agent_refusal", message: "Antigravity refused to continue the task." });
       if (["max_tokens", "max_turn_requests"].includes(stopReason)) blockers.push({ code: "agent_limit", message: `Antigravity stopped because of ${stopReason}.` });
+      const fresh = blockers.slice(promptStart);
+      // agy stops a turn after a rejected call, usually without a word. Only a
+      // turn that produced no agent message after its last denial is resumed.
+      endedOnDenial = stopReason === "end_turn" && fresh.length > 0 && fresh.every(resumableDenial) && messageCount === messageCountAtDenial;
+      if (!endedOnDenial || denialResumes >= maxResumes || cancelRequested || options.signal?.aborted) break;
+      let drained = [], drainedOk = false;
+      try {
+        drained = await drainGeminiNotes(steeringCwd, steeringJobId, { turnId });
+        drainedOk = true;
+      } catch { /* Undrained notes are reported as unconsumed at turn end. */ }
+      const notes = drained.filter(note => note.source !== "denial-guidance");
+      // Chair steers drained here are reported as unconsumed unless the resume is sent.
+      unsentNotes = notes.map(note => ({ id: note.id, text: note.text }));
+      // Start the resumed answer as a new message; earlier prose stays activity.
+      // Publishing can run a progress callback, so it precedes the stop check.
+      for (const text of messages.values()) publishMessage(text);
+      messages.clear();
+      messageId = null;
+      toolSinceChunk = false;
+      // A stop can arrive while the inbox is drained or be persisted before the
+      // runtime polls it; never start a prompt after either.
+      if (cancelRequested || options.signal?.aborted || cancelPersisted()) break;
+      // Guidance whose note a successful drain no longer found already reached the worker.
+      const queuedGuidance = new Set(drained.filter(note => note.source === "denial-guidance").map(note => note.id));
+      const reasons = fresh.map(value => ({ tool: value.tool, code: value.code, target: value.target, guidance: value.guidance,
+        delivered: drainedOk && guidanceNotes.has(value) && !queuedGuidance.has(guidanceNotes.get(value)) }));
+      prompt = denialResumeContent(reasons, executionCwd, options, notes.map(note => note.text));
+      resumeCount = fresh.length;
+      turnEnded = false;
+      stopReason = null;
     }
   } catch (error) {
     failure = authenticationError(error);
@@ -978,20 +1226,25 @@ export async function runAntigravityTurn(cwd, options = {}) {
   }
   const touchedFiles = [...new Set([...fileChanges.flatMap(tool => changedPaths(tool)), ...bridgeTouchedFiles])];
   await finalizeSteering();
+  if (unsentNotes.length) unconsumedSteers = [...unsentNotes, ...unconsumedSteers];
   let steeringNotice = null;
   if (steeringFinalizeError) {
     steeringNotice = `Could not finalize Gemini steering inbox at turn end (${steeringFinalizeError}); queued steering messages may be unconsumed—inspect steering state before resending.`;
     blockers.push({ code: "steering_finalize_failed", message: steeringNotice });
   }
-  // A guided denial the worker recovered from is soft: when the turn ended
-  // cleanly and every blocker is such a denial, report deniedActions instead.
-  const guidanceOf = (/** @type {any} */ value) => typeof value?.guidance === "string" ? value.guidance : null;
-  const guidedDenials = blockers.filter(value => value?.kind === "acp-permission" && value.code === "approval_denied" && guidanceOf(value));
-  const deniedActions = stopReason === "end_turn" && !failure && !cancelRequested && guidedDenials.length && guidedDenials.length === blockers.length
-    ? blockers.splice(0).map(value => ({ code: value.code, guidance: guidanceOf(value) })) : [];
+  // A guided or policy denial the worker recovered from is soft: when the turn
+  // ended cleanly with a message after the last denial and every blocker is
+  // such a denial, report deniedActions instead.
+  const softDenials = blockers.filter(resumableDenial);
+  // A resumed prompt that ends silently has not recovered either.
+  const recovered = messageCount > messageCountAtDenial;
+  const deniedActions = stopReason === "end_turn" && !failure && !cancelRequested && !endedOnDenial && recovered && softDenials.length && softDenials.length === blockers.length
+    ? blockers.splice(0).map(value => ({ code: value.code, guidance: value.guidance,
+      ...(typeof value.tool === "string" ? { tool: value.tool } : {}), ...(typeof value.target === "string" ? { target: value.target } : {}) })) : [];
   const firstGuidance = deniedActions[0]?.guidance ? JSON.stringify(deniedActions[0].guidance.length > 160 ? `${deniedActions[0].guidance.slice(0, 159)}…` : deniedActions[0].guidance) : "";
+  const resumedText = denialResumes ? ` Fugato resumed the worker ${denialResumes === 1 ? "once" : `${denialResumes} times`} with the reasons;` : "";
   const denialNotice = deniedActions.length
-    ? `${deniedActions.length} denied ${deniedActions.length === 1 ? "action" : "actions"} came with guidance (${firstGuidance}${deniedActions.length > 1 ? ", …" : ""}); the worker continued and ended its turn normally.` : null;
+    ? `${deniedActions.length} denied ${deniedActions.length === 1 ? "action" : "actions"} came with guidance (${firstGuidance}${deniedActions.length > 1 ? ", …" : ""});${resumedText} the worker continued and ended its turn normally.` : null;
   const notice = [steeringNotice, denialNotice].filter(Boolean).join(" ") || null;
   const status = failure || ["cancelled", "max_tokens", "max_turn_requests"].includes(stopReason) ? 1 : 0;
   const turnStatus = stopReason === "cancelled" || cancelRequested ? "interrupted" : status ? "failed" : "completed";
@@ -999,6 +1252,7 @@ export async function runAntigravityTurn(cwd, options = {}) {
   return { provider: "antigravity", status, threadId, turnId, finalMessage, reasoningSummary: thought ? [thought] : [],
     turn: { id: turnId, status: turnStatus, error: failure ? { message: failure.message } : null },
     turnStatus, turnEnded, stopReason, turnInterruptAttempted: cancelRequested && submitted,
+    ...(denialResumes ? { denialResumes } : {}),
     interruptionConfirmed: stopReason === "cancelled", acpProcessExited: cleanupConfirmed,
     sandbox: "danger-full-access", approvalPolicy: options.onApprovalRequest ? "antigravity-rules+parent-once" : "antigravity-rules+deny",
     model, effort, ...(usage ? { usage } : {}),

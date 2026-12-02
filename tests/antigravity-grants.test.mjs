@@ -264,8 +264,8 @@ test("fugato answer handles Deny: <guidance>, plain Deny, Allow once, and reject
       if (soft) {
         assert.equal(job.status, "completed");
         assert.deepEqual(job.result.blockers, []);
-        assert.deepEqual(job.result.deniedActions, [{ code: "approval_denied", guidance: expectedGuidance }]);
-        assert.deepEqual(job.report.deniedActions, [{ code: "approval_denied", guidance: expectedGuidance.slice(0, 240) }]);
+        assert.deepEqual(job.result.deniedActions, [{ code: "approval_denied", guidance: expectedGuidance, tool: "run_command", target: "node --test tests/c.test.mjs" }]);
+        assert.deepEqual(job.report.deniedActions, [{ code: "approval_denied", tool: "run_command", target: "node --test tests/c.test.mjs", guidance: expectedGuidance.slice(0, 240) }]);
         assert.match(job.result.notice, /denied action came with guidance/);
         assert.equal(job.result.unconsumedSteers, undefined, "denial guidance is not reported as an unconsumed steer");
         return;
@@ -447,7 +447,7 @@ test("native adapter validator accepts Deny: <guidance> and job grants while ref
     assert.deepEqual(h.acp.state().serverResponses.map(r => r.result.outcome.optionId), ["deny"]);
     const job = h.stored(q.jobId);
     assert.deepEqual(job.result.blockers, []);
-    assert.deepEqual(job.result.deniedActions, [{ code: "approval_denied", guidance: "use workspace_grep instead" }]);
+    assert.deepEqual(job.result.deniedActions, [{ code: "approval_denied", guidance: "use workspace_grep instead", tool: "run_command", target: "node --test tests/c.test.mjs" }]);
   });
 
   await t.test("accepts displayed job-grant option, auto-allows match, and refuses grant answer on two-option card", async () => {
@@ -460,11 +460,12 @@ test("native adapter validator accepts Deny: <guidance> and job grants while ref
     assert.equal(q3.status, "needs_answer");
     assert.match(q3.question.text, /node --test a\.mjs && echo done/);
     assert.deepEqual(q3.question.options, ["Allow once", "Deny"]);
-    assert.equal(q3.next, `SendMessage to ${q3.worker}: "Answer ${q3.question.id}\nAllow once" (or Deny)`);
+    assert.equal(q3.next, `SendMessage to ${q3.worker}: "Answer ${q3.question.id}\nAllow once" (or Deny, or Deny: <guidance>)`);
 
     const refused = await h.runTurn(`Answer ${q3.question.id}\nAllow "node --test" for this job`);
     assert.equal(refused.status, "needs_answer");
     assert.equal(refused.question.id, q3.question.id);
+    assert.match(refused.notice, /Deny: <guidance>/);
 
     const done = await h.runTurn(`Answer ${q3.question.id}\nDeny`);
     assert.equal(done.status, "blocked");
@@ -474,5 +475,47 @@ test("native adapter validator accepts Deny: <guidance> and job grants while ref
       "job grant auto-allowed: node --test"
     ]);
     assert.equal("guidance" in job.result.blockers[0], false);
+  });
+});
+
+test("a guided Deny that ends the agy turn silently resumes the job once with the guidance", t => {
+  const f = cliFixture(t, "guided-deny-silent");
+  const launch = json(f.call("task", "--backend", "antigravity", "--detached", "--json", "Edit the calculator."));
+  const pending = json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json"));
+  assert.equal(pending.status, "needs_answer");
+  json(f.invoke(["answer", launch.jobId, "--question", pending.question.id, "--owner", launch.ownerId, "--json"], "Deny: edit with workspace_edit instead"));
+  const waited = f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json");
+  assert.equal(waited.status, 0, waited.stderr + waited.stdout);
+  const prompts = f.acp.requests().filter(value => value.method === "session/prompt");
+  assert.equal(prompts.length, 2);
+  const resume = prompts[1].params.prompt.map(block => block.text).join("\n");
+  assert.match(resume, /"edit_file" \(approval_denied\) for ".*calc\.py": the parent said: edit with workspace_edit instead/);
+  // The queued guidance note is consumed by the resume, not delivered twice or reported.
+  assert.equal(resume.match(/edit with workspace_edit instead/g).length, 1);
+  const job = f.stored(launch.jobId);
+  assert.equal(job.status, "completed");
+  assert.deepEqual(job.result.blockers, []);
+  assert.equal(job.result.denialResumes, 1);
+  assert.deepEqual(job.result.deniedActions.map(({ code, tool, guidance }) => ({ code, tool, guidance })), [{ code: "approval_denied", tool: "edit_file", guidance: "edit with workspace_edit instead" }]);
+  assert.match(job.result.deniedActions[0].target, /calc\.py$/);
+  assert.match(job.report.deniedActions[0].target, /calc\.py$/);
+  assert.equal(job.result.unconsumedSteers, undefined);
+});
+
+test("guided and plain denials within one silent prompt keep both blockers in either order", async t => {
+  for (const guidedFirst of [true, false]) await t.test(guidedFirst ? "guided first" : "plain first", t => {
+    const f = cliFixture(t, "mixed-denials");
+    const launch = json(f.call("task", "--backend", "antigravity", "--detached", "--json", "Review the edits."));
+    const guidance = "Use workspace_edit.";
+    for (const guided of [guidedFirst, !guidedFirst]) {
+      const question = json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json")).question;
+      json(f.invoke(["answer", launch.jobId, "--question", question.id, "--owner", launch.ownerId, "--json"], guided ? `Deny: ${guidance}` : "Deny"));
+    }
+    const done = json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json"), 2);
+    assert.equal(done.status, "blocked");
+    assert.equal(f.acp.requests().filter(frame => frame.method === "session/prompt").length, 1);
+    const result = f.stored(launch.jobId).result;
+    assert.deepEqual(result.blockers.map(({ code, guidance }) => [code, guidance]), [guidedFirst, !guidedFirst].map(guided => ["approval_denied", guided ? guidance : undefined]));
+    assert.equal(result.denialResumes, undefined);
   });
 });
