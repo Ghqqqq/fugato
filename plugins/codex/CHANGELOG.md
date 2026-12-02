@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.12.2
+
+- The runtime test suite no longer depends on runner speed in the remaining
+  timing-sensitive checks: early fixture cleanup is best effort, and tests that
+  expect a recorded rejection or lost-turn handles wait for them instead of
+  assuming a one-second budget. No runtime behavior changes.
+
 ## 1.12.1
 
 - A stop that lands before a Codex turn is submitted, including during startup

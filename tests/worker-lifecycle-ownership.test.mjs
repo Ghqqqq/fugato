@@ -12,7 +12,9 @@ const {
 const storedJob = (f, id) => readJobFile(path.join(resolveStateDir(f.repo, f.env), "jobs", `${id}.json`));
 
 // Direct-mode backpressure fixture: a fake Codex burst while the parent leaves stdout undrained.
-async function until(check, timeout = 15000) {
+// The deadline is spent only on failure; slow runners need far more than the
+// usual few seconds to persist a 3500-event burst.
+async function until(check, timeout = 45000) {
   for (const end = Date.now() + timeout; Date.now() < end;) {
     const result = check();
     if (result) return result;
