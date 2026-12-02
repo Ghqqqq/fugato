@@ -219,9 +219,11 @@ test("cancel or parent exit interrupts foreground work without killing a saved P
     const stopped = read();
     assert.equal(stopped.status, reason === "parent_exit" ? "interrupted" : "cancelled");
     assert.equal(stopped.result.interruptionReason, reason);
-    assert.equal(stopped.result.interruptionConfirmed, scenario !== "startup");
+    // A stop during startup submitted no turn, so nothing is left to confirm.
+    assert.equal(stopped.result.interruptionConfirmed, true);
     if (scenario === "startup") {
       assert.ok(!stopped.turnId);
+      assert.equal(stopped.result.turnStatus, "notStarted");
       const requests = fs.existsSync(path.join(f.dir, "fake-codex-state.json.requests.jsonl")) ? f.requests() : [];
       assert.ok(!requests.some(request => ["thread/start", "thread/resume", "turn/start"].includes(request.method)), "parent loss during availability must not dispatch a turn");
     } else assert.equal(f.state().lastInterrupt.turnId, initial.turnId);

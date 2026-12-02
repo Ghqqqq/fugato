@@ -128,8 +128,10 @@ test("mirror copies only the user's always-allowed apps, idempotently and withou
     computerUseSetup({ env, allow: ["com.local.Explicit"] });
     const previous = fs.readFileSync(interrupted.isolatedFile, "utf8");
     fs.writeFileSync(source, USER_FILE);
-    const preload = path.join(interrupted.dir, "mirror-fault.mjs");
-    fs.writeFileSync(preload, `import fs from 'node:fs';
+    // A CommonJS preload: children inherit NODE_OPTIONS, and Node 18.18 cannot
+    // run the extensionless fixture executable after --import.
+    const preload = path.join(interrupted.dir, "mirror-fault.cjs");
+    fs.writeFileSync(preload, `const fs = require('node:fs');
 const rename = fs.renameSync, files = ${JSON.stringify([preference, interrupted.isolatedFile])};
 let commits = 0;
 fs.renameSync = (from, to) => {
@@ -137,7 +139,7 @@ fs.renameSync = (from, to) => {
   return rename(from, to);
 };\n`);
     const done = interrupted.json(run(process.execPath, [script, "task", "--json", "--report", "inspect"], {
-      cwd: interrupted.repo, env: { ...env, NODE_OPTIONS: `--import=${preload}` }
+      cwd: interrupted.repo, env: { ...env, NODE_OPTIONS: `--require=${preload}` }
     }));
     assert.equal(done.status, "completed");
     const seen = readTomlField(interrupted.state().lastTurnStart.computerUse.global, ["apps", "allowed"]);

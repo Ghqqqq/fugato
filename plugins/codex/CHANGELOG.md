@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.12.1
+
+- A stop that lands before a Codex turn is submitted, including during startup
+  or while the thread is still starting, is a confirmed interruption with
+  `turnStatus: "notStarted"`. Stopping such a job from a native agent no
+  longer consumes its report before Claude reads it.
+- The runtime test suite passes on Node 18.18, the minimum supported version,
+  as well as Node 22 and 24, and no longer depends on runner speed for broker
+  idle shutdown or fixture cleanup.
+
 ## 1.12.0
 
 - `/fugato:ultra` replaces `/fugato:ultra-codex` as the main orchestration

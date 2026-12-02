@@ -90,4 +90,5 @@ test("an owner stop recorded before submission sends no turn and confirms the in
   assert.equal(job.turnSubmission, null);
   assert.equal(state.nextTurnId, 1, "no turn/start reached the runtime");
   assert.equal(job.result.interruptionConfirmed, true);
+  assert.equal(job.result.turnStatus, "notStarted");
 });

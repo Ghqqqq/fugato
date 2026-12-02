@@ -24,7 +24,8 @@ function fixture(t) {
   const root = makeTempDir("duet-context-"), repo = path.join(root, "repo");
   fs.mkdirSync(repo); initGitRepo(repo); installFakeCodex(root);
   const env = { ...buildEnv(root), CODEX_COMPANION_HOME: path.join(root, "isolated") };
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // A killed wrapper's runtime can still be writing fixture state briefly.
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const call = (...args) => {
     const result = run(process.execPath, [script, ...args], { cwd: repo, env });
     assert.equal(result.status, 0, result.stderr + result.stdout);

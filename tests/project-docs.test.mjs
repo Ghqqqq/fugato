@@ -220,13 +220,17 @@ test("fallback scan bounds content reads and reports eligible omitted rules", t 
   put(path.join(rules, "zz-conditional.md"), `---\npaths: src/**\n# ${"x".repeat(ruleSize)}\n---\nCONDITIONAL_RULE`);
   fs.symlinkSync(path.join(rules, "0000.md"), path.join(rules, "zz-duplicate.md"));
   const readFile = fs.readFileSync, read = fs.readSync;
-  let fullReads = 0, fullCharacters = 0, prefixBytes = 0;
+  let fullReads = 0, fullCharacters = 0, prefixBytes = 0, inFullRead = false;
   t.mock.method(fs, "readFileSync", function(file, ...args) {
-    const content = readFile.call(this, file, ...args);
+    inFullRead = true;
+    let content;
+    try { content = readFile.call(this, file, ...args); } finally { inFullRead = false; }
     if (String(file).startsWith(rules + path.sep)) { fullReads++; fullCharacters += content.length; }
     return content;
   });
   t.mock.method(fs, "readSync", function(fd, buffer, offset, length, position) {
+    // Node 18's readFileSync reads through the public fs.readSync.
+    if (inFullRead) return read.call(this, fd, buffer, offset, length, position);
     assert.ok(length <= 4096, "omitted rules only need a small frontmatter prefix");
     const count = read.call(this, fd, buffer, offset, length, position);
     prefixBytes += count;

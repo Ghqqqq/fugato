@@ -155,13 +155,14 @@ test("CLI1-5: journal-linked foreground jobs retain their full dispatch request"
 test("MODES-1: the queued private linkage is readable when job_started is appended", () => {
   const f = setup();
   const { runId } = startRun(f.repo, f.env.CODEX_COMPANION_SESSION_ID, { goal: "Test ordering", criteria: [] }, f.env);
-  const observation = path.join(f.dir, "observed.json");
+  const observation = path.join(f.dir, "observed.json"), jobs = path.join(resolveStateDir(f.repo, f.env), "jobs");
+  // Resolve the record path here: a preload that imports state.mjs gets its
+  // own module instance on Node 18.18 and cannot share the held state lock.
   const result = withPreload(f, `
-    import { resolveJobFile } from '${lib("state")}';
     const write = fs.writeFileSync;
     fs.writeFileSync = function(file, data, ...rest) {
       if (typeof file === "number" && typeof data === "string" && data.includes('"job_started"')) {
-        const jobId = JSON.parse(data).jobId, record = resolveJobFile(process.cwd(), jobId);
+        const jobId = JSON.parse(data).jobId, record = path.join(${JSON.stringify(jobs)}, jobId + ".json");
         write(${JSON.stringify(observation)}, fs.existsSync(record) ? fs.readFileSync(record) : 'null');
       }
       return write.call(this, file, data, ...rest);

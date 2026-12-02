@@ -892,10 +892,12 @@ test("journal write failures never change direct task outcome, and terminal writ
   if (!await requireLocalSockets(t)) return;
   const f = fixture(), runId = f.start();
   const baseline = json(f.call(["task", "--direct", "--sandbox", "read-only"], "Check write failure."));
-  const preload = path.join(f.root, "deny-journal.mjs");
-  fs.writeFileSync(preload, `import fs from 'node:fs'; const open = fs.openSync; fs.openSync = function(file, flags, ...rest) { if (String(file).endsWith('/journal.jsonl') && typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR))) throw Object.assign(new Error('fixture journal write denied'), {code:'EACCES'}); return open.call(this,file,flags,...rest); };`);
+  // CommonJS preloads: Node 18.18 cannot run an extensionless fixture
+  // executable after --import, and children inherit NODE_OPTIONS.
+  const preload = path.join(f.root, "deny-journal.cjs");
+  fs.writeFileSync(preload, `const fs = require('node:fs'); const open = fs.openSync; fs.openSync = function(file, flags, ...rest) { if (String(file).endsWith('/journal.jsonl') && typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR))) throw Object.assign(new Error('fixture journal write denied'), {code:'EACCES'}); return open.call(this,file,flags,...rest); };`);
   const before = snapshot(f.runs);
-  const denied = f.call(["task", "--direct", "--sandbox", "read-only"], "Check write failure.", { NODE_OPTIONS: `--import=${preload}` });
+  const denied = f.call(["task", "--direct", "--sandbox", "read-only"], "Check write failure.", { NODE_OPTIONS: `--require=${preload}` });
   const report = json(denied); assert.equal(report.status, baseline.status); assert.equal(report.summary, baseline.summary); assert.deepEqual(snapshot(f.runs), before);
   const deniedJob = JSON.parse(fs.readFileSync(path.join(f.state, "jobs", `${report.jobId}.json`)));
   assert.equal(deniedJob.runId, undefined);
@@ -903,8 +905,8 @@ test("journal write failures never change direct task outcome, and terminal writ
   const diagnostics = fs.readFileSync(deniedJob.logFile, "utf8").split("\n").filter(line => line.includes("Automatic journal linkage failed"));
   assert.equal(diagnostics.length, 1, "automatic linkage failure is logged once across launcher and worker");
   assert.ok(diagnostics[0].endsWith(deniedJob.journalWarning));
-  fs.writeFileSync(preload, `import fs from 'node:fs'; const write = fs.writeFileSync; fs.writeFileSync = function(file, ...rest) { if (String(file).includes('.report.json.')) throw Object.assign(new Error('fixture report copy denied'), {code:'EACCES'}); return write.call(this,file,...rest); };`);
-  const terminalDenied = json(f.call(["task", "--direct", "--sandbox", "read-only"], "Check write failure.", { NODE_OPTIONS: `--import=${preload}` }));
+  fs.writeFileSync(preload, `const fs = require('node:fs'); const write = fs.writeFileSync; fs.writeFileSync = function(file, ...rest) { if (String(file).includes('.report.json.')) throw Object.assign(new Error('fixture report copy denied'), {code:'EACCES'}); return write.call(this,file,...rest); };`);
+  const terminalDenied = json(f.call(["task", "--direct", "--sandbox", "read-only"], "Check write failure.", { NODE_OPTIONS: `--require=${preload}` }));
   assert.equal(terminalDenied.status, baseline.status); assert.equal(terminalDenied.summary, baseline.summary);
   assert.equal(f.rows(runId).filter(row => row.type === "job_finished" && row.jobId === terminalDenied.jobId).length, 0);
   json(f.call(["result", terminalDenied.jobId, "--report", "--json"]));
@@ -918,7 +920,7 @@ test("journal write failures never change direct task outcome, and terminal writ
 
   const g = fixture(), failedRun = g.start("Reject an unrecorded terminal failure", []);
   installFakeCodex(g.root, `turn-error:${JSON.stringify({ status: "failed", error: { message: "Fixture worker failed" } })}`);
-  const failed = g.call(["task", "--fresh", "--direct", "--sandbox", "read-only"], "Check failed report copy.", { NODE_OPTIONS: `--import=${preload}` });
+  const failed = g.call(["task", "--fresh", "--direct", "--sandbox", "read-only"], "Check failed report copy.", { NODE_OPTIONS: `--require=${preload}` });
   assert.equal(failed.status, 1, failed.stderr);
   const failure = JSON.parse(failed.stdout.trimEnd().split("\n").filter(line => line.startsWith("{")).at(-1));
   const jobFile = path.join(g.state, "jobs", `${failure.jobId}.json`), savedJob = fs.readFileSync(jobFile, "utf8"), failedJob = JSON.parse(savedJob);

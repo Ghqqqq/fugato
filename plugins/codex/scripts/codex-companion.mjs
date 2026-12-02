@@ -1262,9 +1262,11 @@ async function executeTaskRun(request) {
   } catch (error) {
     if (!runtime.reason) throw error;
     const saved = readStoredJob(workspaceRoot, request.jobId);
-    // A stop observed before submission sent no turn: nothing is left running,
-    // so the interruption is confirmed rather than awaiting a turn outcome.
-    const notStarted = error?.code === "TURN_NOT_STARTED_STOPPED" && !saved.turnId && !saved.turnSubmission;
+    // The submission record is written before turn/start is sent. A stop that
+    // ends the job without one (before or during thread start) sent no turn:
+    // nothing is left running, so the interruption is confirmed rather than
+    // awaiting a turn outcome.
+    const notStarted = backend !== "antigravity" && !saved.turnId && !saved.turnSubmission;
     result = { status: 1, threadId: saved.threadId, turnId: saved.turnId, finalMessage: "Task interrupted.", touchedFiles: [],
       turnEnded: notStarted, ...(notStarted ? { turnResolution: "notStarted" } : {}) };
   } finally {
@@ -1339,6 +1341,8 @@ function buildTaskExecution(result, request, taskMetadata = { title: "Codex Task
     startupTimings: result.startupTimings ?? {}, startupWarning: result.startupWarning ?? null,
     turnEnded: Boolean(result.turnEnded),
     ...(result.inferredCompletion === true ? { inferredCompletion: true, turnStatus: result.turnStatus ?? null } : {}),
+    // Recovery and rescue treat a stop before submission as a known outcome.
+    ...(result.turnResolution === "notStarted" ? { turnStatus: "notStarted" } : {}),
     interruptionReason: result.interruptionReason ?? null, interruptionConfirmed: result.interruptionConfirmed ?? null
   };
   const trackedJob = readStoredJob(workspaceRoot, request.jobId);
