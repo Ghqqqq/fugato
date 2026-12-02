@@ -13,6 +13,7 @@ import { closeMemberWorkspaces } from "../plugins/codex/scripts/lib/roundtable-w
 import { resolveRoster } from "../plugins/codex/scripts/lib/roundtable-personas.mjs";
 import { stageApprovalArtifact } from "../plugins/codex/scripts/lib/approval-artifacts.mjs";
 import { planRetention, applyRetention, runAutomaticRetention } from "../plugins/codex/scripts/lib/retention.mjs";
+import { inertIndexlessWorkspace } from "../plugins/codex/scripts/lib/indexless-state.mjs";
 
 const DAY = 86400000;
 const DEAD_PID = 2147483647;
@@ -313,4 +314,32 @@ test("cleanup dry-run, apply CLI and automatic retention handle rooms, locks, ap
   assert.equal(auto.roomsDeleted, 1); assert.equal(auto.admissionLocksDeleted, 1);
   assert.equal(auto.approvalDirsDeleted, 1); assert.deepEqual(auto.errors, []);
   for (const gone of [roomDir(f, autoRoom.roomId), autoLock, path.dirname(autoArt.path)]) assert.equal(fs.existsSync(gone), false);
+});
+
+test("indexless workspaces with run journals are inert only when every journal is closed and settled", () => {
+  const workspace = path.join(makeTempDir("indexless-"), "repo-0123456789abcdef");
+  const run = path.join(workspace, "runs", "run-1"), artifacts = path.join(run, "jobs"), journal = path.join(run, "journal.jsonl");
+  fs.mkdirSync(path.join(workspace, "jobs"), { recursive: true });
+  fs.mkdirSync(artifacts, { recursive: true });
+  fs.writeFileSync(path.join(artifacts, "job-1.brief.md"), "Brief.");
+  fs.writeFileSync(path.join(artifacts, "job-1.completed.report.json"), "{}");
+  const rows = types => types.map(type => JSON.stringify({ type })).join("\n") + "\n";
+  const inspect = () => inertIndexlessWorkspace(workspace, { cutoffMs: Date.now() + 60000 }).reason;
+
+  fs.writeFileSync(journal, rows(["run_started", "run_closed"]));
+  assert.equal(inspect(), null, "a closed journal with settled artifacts is inert");
+  fs.writeFileSync(journal, rows(["run_started"]));
+  assert.equal(inspect(), "open-or-unknown-journal", "an open run keeps its workspace");
+  fs.writeFileSync(journal, "not json\n");
+  assert.equal(inspect(), "open-or-unknown-journal");
+  fs.rmSync(journal);
+  assert.equal(inspect(), "open-or-unknown-journal", "a run without its journal is never treated as closed");
+  fs.writeFileSync(journal, rows(["run_started", "run_closed"]));
+
+  const temporary = path.join(artifacts, `job-1.report.json.${randomUUID()}.tmp`);
+  fs.writeFileSync(temporary, "{}");
+  assert.equal(inspect(), "pending-write", "an in-flight journal artifact write keeps the workspace");
+  fs.rmSync(temporary);
+  fs.writeFileSync(path.join(run, "notes.txt"), "foreign");
+  assert.equal(inspect(), "unknown-content", "unrecognized files under a run are never exempted");
 });

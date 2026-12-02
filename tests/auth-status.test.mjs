@@ -68,6 +68,11 @@ test("setup and codexRuntimeDiagnostic identify broken pins and desktop-managed 
     assert.deepEqual(diagnostic.pathCodex, { path: path.join(bin, "codex"), available: true });
   }
   delete env.CODEX_COMPANION_BIN;
+  // Without a pin, an unavailable PATH runtime gets repair guidance for that executable.
+  const unpinned = { ...env, CODEX_COMPANION_HOME: path.join(bin, "unpinned-home") };
+  fs.mkdirSync(unpinned.CODEX_COMPANION_HOME);
+  assert.equal(codexRuntimeDiagnostic(bin, { available: false }, unpinned).guidance,
+    `Selected executable ${path.join(bin, "codex")} (source: PATH) is unavailable. Repair or replace ${path.join(bin, "codex")}, or change PATH to select a working Codex runtime.`);
   fs.rmSync(path.join(home, "runtime.json"));
   const restored = codexRuntimeDiagnostic(bin, { available: true }, env);
   assert.equal(restored.source, "PATH");

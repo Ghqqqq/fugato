@@ -1015,3 +1015,49 @@ test("review and adversarial review reuse one ready shared app-server", async t 
   assert.equal(run("node", [SCRIPT, "adversarial-review"], { cwd: repo, env }).status, 0);
   assert.equal(JSON.parse(fs.readFileSync(fixtureStatePath(binDir), "utf8")).appServerStarts, 1);
 });
+
+test("human setup and status reports render checks, roles, actions and the review gate", () => {
+  const roles = { roles: [{ id: "implement", backend: "codex", model: "model-a", effort: "high", source: "default" }],
+    highStakes: { backend: "codex", model: "model-b", effort: "xhigh", source: "saved" } };
+  const setup = render.renderSetupReport({ ready: false, node: { detail: "v22.0.0" }, npm: { detail: "10.0.0" },
+    codex: { detail: "codex-cli 0.146.0" }, auth: { detail: "not logged in" }, sessionRuntime: { label: "shared broker" },
+    tools: { browser: "on", computerUse: "off", nodeRepl: "on" }, reviewGateEnabled: true, defaultSandbox: "workspace-write",
+    browserOrigins: { approval: "ask", preference: "never-ask" }, roles, actionsTaken: ["Wrote config.toml"], nextSteps: ["Log in"] });
+  assert.match(setup, /^# Codex Setup\n\nStatus: needs attention\n/);
+  for (const line of ["- tools (configuration only): browser on, computer-use off, node_repl on", "- review gate: enabled",
+    "- default sandbox: workspace-write", "- browser policy for new tasks: never-ask (default; applied on first task)",
+    "implement | codex | model-a | high | default", "high-stakes | codex | model-b | xhigh | saved",
+    "Actions taken:\n- Wrote config.toml", "Next steps:\n- Log in"]) assert.ok(setup.includes(line), line);
+  assert.ok(render.renderSetupReport({ ready: true, node: { detail: "v" }, npm: { detail: "v" }, codex: { detail: "v" },
+    auth: { detail: "ok" }, sessionRuntime: { label: "direct" }, reviewGateEnabled: false,
+    browserOrigins: { approval: "allow", preference: "ask" }, actionsTaken: [], nextSteps: [] })
+    .includes("- browser policy for new tasks: allow (file; preserved); preference: ask"));
+
+  const status = render.renderStatusReport({ sessionRuntime: { label: "shared broker" }, config: { stopReviewGate: true },
+    running: [], latestFinished: null, recent: [], roles, needsReview: true }, { all: true });
+  for (const line of ["Review gate: enabled", "No jobs recorded for this workspace.", "implement | codex | model-a | high | default",
+    "The stop-time review gate is enabled."]) assert.ok(status.includes(line), line);
+});
+
+test("stop hook explains a missing runtime and a failed review instead of blocking", () => {
+  const failing = runtimeFixture(`turn-error:${JSON.stringify({ status: "failed", error: { message: "Fixture review failed" } })}`);
+  const stop = ({ repo, env }) => {
+    const result = run(process.execPath, [STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo, session_id: "sess-gate" }) });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  setConfig(failing.repo, "stopReviewGate", true);
+  fs.writeFileSync(path.join(failing.repo, "README.md"), "changed\n");
+  const failed = stop(failing);
+  assert.equal(failed.decision, undefined, "a failed review never blocks the session");
+  assert.match(failed.systemMessage, /^The stop-time Codex review task failed: /);
+
+  const missing = runtimeFixture();
+  setConfig(missing.repo, "stopReviewGate", true);
+  fs.writeFileSync(path.join(missing.repo, "README.md"), "changed\n");
+  fs.rmSync(path.join(missing.binDir, "codex"));
+  const note = stop(missing);
+  assert.equal(note.decision, undefined);
+  assert.match(note.systemMessage, /^Codex is not set up for the review gate\..* Run \/fugato:setup\.$/s);
+  assert.equal(fs.existsSync(path.join(missing.binDir, "fake-codex-state.json")), false, "no review starts without a runtime");
+});
