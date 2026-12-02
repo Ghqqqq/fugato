@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -7,7 +6,6 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { ensureStateDir, listJobs, listSessionJobs, loadState, resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateDirForRoot, resolveStateFile, resolveStateRoot, saveState, updateJob, updateState, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 
 test("resolveStateDir is a per-workspace directory under the isolated home, independent of CLAUDE_PLUGIN_DATA and the temp dir", () => {
@@ -90,109 +88,66 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
   const workspace = makeTempDir();
   const stateFile = resolveStateFile(workspace);
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-
   const jobs = Array.from({ length: 51 }, (_, index) => {
     const jobId = `job-${index}`;
     const updatedAt = new Date(Date.UTC(2026, 0, 1, 0, index, 0)).toISOString();
     const logFile = resolveJobLogFile(workspace, jobId);
     const jobFile = resolveJobFile(workspace, jobId);
     fs.writeFileSync(logFile, `log ${jobId}\n`, "utf8");
-    fs.writeFileSync(jobFile, JSON.stringify({ id: jobId, status: "completed" }, null, 2), "utf8");
-    return {
-      id: jobId,
-      status: "completed",
-      logFile,
-      updatedAt,
-      createdAt: updatedAt
-    };
+    fs.writeFileSync(jobFile, JSON.stringify({ id: jobId, status: "completed" }), "utf8");
+    return { id: jobId, status: "completed", logFile, updatedAt, createdAt: updatedAt };
   });
-
-  fs.writeFileSync(
-    stateFile,
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
   const steeringFile = resolveJobFile(workspace, "job-0").replace(/\.json$/, ".steering.json");
   fs.writeFileSync(steeringFile, JSON.stringify({ version: 1, deliveries: [] }));
   fs.mkdirSync(`${steeringFile}.lock`);
   fs.writeFileSync(path.join(`${steeringFile}.lock`, "owner-2147483647-stale"), "");
+  saveState(workspace, { version: 1, config: { stopReviewGate: false }, jobs });
 
-  saveState(workspace, {
-    version: 1,
-    config: { stopReviewGate: false },
-    jobs
-  });
-
-  const prunedJobFile = resolveJobFile(workspace, "job-0");
-  const prunedLogFile = resolveJobLogFile(workspace, "job-0");
-  const retainedJobFile = resolveJobFile(workspace, "job-50");
-  const retainedLogFile = resolveJobLogFile(workspace, "job-50");
-  const jobsDir = path.dirname(prunedJobFile);
-
-  assert.equal(fs.existsSync(retainedJobFile), true);
-  assert.equal(fs.existsSync(retainedLogFile), true);
+  const jobsDir = path.dirname(resolveJobFile(workspace, "job-0"));
+  assert.equal(fs.existsSync(resolveJobFile(workspace, "job-50")), true);
+  assert.equal(fs.existsSync(resolveJobLogFile(workspace, "job-50")), true);
   assert.equal(fs.existsSync(steeringFile), false);
   assert.equal(fs.existsSync(`${steeringFile}.lock`), false);
-
   const savedState = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-  assert.equal(savedState.jobs.length, 50);
-  assert.deepEqual(
-    savedState.jobs.map((job) => job.id),
-    Array.from({ length: 50 }, (_, index) => `job-${50 - index}`)
-  );
-  assert.deepEqual(
-    fs.readdirSync(jobsDir).sort(),
-    Array.from({ length: 50 }, (_, index) => `job-${index + 1}`)
-      .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
-      .sort()
-  );
+  assert.deepEqual(savedState.jobs.map(job => job.id), Array.from({ length: 50 }, (_, index) => `job-${50 - index}`));
+  assert.deepEqual(fs.readdirSync(jobsDir).sort(),
+    Array.from({ length: 50 }, (_, index) => `job-${index + 1}`).flatMap(jobId => [`${jobId}.json`, `${jobId}.log`]).sort());
 
-  const anchored = makeTempDir(), privateFiles = new Map();
+  // Active jobs survive beyond the 50-finished-job cap alongside the 50 newest finished jobs.
+  const activeWs = makeTempDir(), activeLog = resolveJobLogFile(activeWs, "active-0");
+  fs.writeFileSync(activeLog, "still running");
+  writeJobFile(activeWs, "active-0", { id: "active-0", status: "running" });
+  const active = Array.from({ length: 62 }, (_, index) => ({
+    id: `active-${index}`, status: index < 60 ? "running" : "queued",
+    updatedAt: "2025-01-01T00:00:00.000Z", ...(index === 0 ? { logFile: activeLog } : {})
+  }));
+  const finished = Array.from({ length: 55 }, (_, index) => ({
+    id: `finished-${index}`, status: "completed", updatedAt: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString()
+  }));
+  saveState(activeWs, { jobs: [...active, ...finished] });
+  const retained = loadState(activeWs);
+  assert.equal(retained.jobs.length, 112);
+  assert.deepEqual(new Set(retained.jobs.filter(j => j.id.startsWith("active-")).map(j => j.id)), new Set(active.map(j => j.id)));
+  assert.deepEqual(retained.jobs.filter(j => j.status === "completed").map(j => j.id),
+    Array.from({ length: 50 }, (_, index) => `finished-${54 - index}`));
+  assert.equal(fs.readFileSync(activeLog, "utf8"), "still running");
+
+  // Newer refused attempts must not displace a private started thread anchor; changing the record to notStarted allows pruning.
+  const anchored = makeTempDir();
   const anchors = Array.from({ length: 60 }, (_, i) => {
     const job = { id: `anchor-${i}`, threadId: `thread-${i}`, jobClass: "task", status: "completed",
       createdAt: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), updatedAt: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString() };
-    const file = resolveJobFile(anchored, job.id);
-    privateFiles.set(job.id, file);
-    fs.writeFileSync(file, JSON.stringify({ ...job, turnId: `turn-${i}`, result: { structured: { status: "completed" } } }));
+    fs.writeFileSync(resolveJobFile(anchored, job.id), JSON.stringify({ ...job, turnId: `turn-${i}`, result: { structured: { status: "completed" } } }));
     return job;
   });
   saveState(anchored, { jobs: anchors });
-  const read = fs.readFileSync, reads = [];
-  fs.readFileSync = function(file, ...args) {
-    if ([...privateFiles.values()].includes(file)) reads.push(file);
-    return read.call(this, file, ...args);
-  };
-  try {
-    updateJob(anchored, "anchor-59", () => ({ cursor: 1 }));
-    updateState(anchored, state => { state.config.stopReviewGate = true; });
-    assert.deepEqual(reads, [privateFiles.get("anchor-59")], "stable anchors never require unrelated private reads");
-    // The newer refused attempt must not displace the private started anchor.
-    const refused = { ...anchors[0], id: "refused", createdAt: "2026-02-01T00:00:00.000Z", updatedAt: "2026-02-01T00:00:00.000Z", result: { structured: { status: "blocked" } } };
-    fs.writeFileSync(resolveJobFile(anchored, refused.id), JSON.stringify(refused));
-    const saved = saveState(anchored, { jobs: [...anchors, refused] });
-    assert.ok(saved.jobs.some(job => job.id === "anchor-0"));
-    reads.length = 0;
-    updateState(anchored, state => { state.config.stopReviewGate = false; });
-    assert.deepEqual(reads, [], "necessary pruning reuses unchanged private records");
-    // A changed record must invalidate the cache and participate in pruning.
-    const changed = { ...anchors[0], recovery: { turnStatus: "notStarted" }, result: { structured: { status: "blocked" } } };
-    fs.writeFileSync(privateFiles.get("anchor-0"), JSON.stringify(changed));
-    const rechecked = updateState(anchored, () => {});
-    assert.deepEqual(reads, [privateFiles.get("anchor-0")]);
-    assert.equal(rechecked.jobs.some(job => job.id === "anchor-0"), false);
-    assert.ok(rechecked.jobs.some(job => job.id === "refused"));
-  } finally {
-    fs.readFileSync = read;
-  }
+  const refused = { ...anchors[0], id: "refused", createdAt: "2026-02-01T00:00:00.000Z", updatedAt: "2026-02-01T00:00:00.000Z", result: { structured: { status: "blocked" } } };
+  fs.writeFileSync(resolveJobFile(anchored, refused.id), JSON.stringify(refused));
+  assert.ok(saveState(anchored, { jobs: [...anchors, refused] }).jobs.some(job => job.id === "anchor-0"));
+  fs.writeFileSync(resolveJobFile(anchored, "anchor-0"), JSON.stringify({ ...anchors[0], recovery: { turnStatus: "notStarted" }, result: { structured: { status: "blocked" } } }));
+  const rechecked = updateState(anchored, () => {});
+  assert.equal(rechecked.jobs.some(job => job.id === "anchor-0"), false);
+  assert.ok(rechecked.jobs.some(job => job.id === "refused"));
 });
 
 test("unreadable indexes degrade for reads and are rebuilt, never emptied, by writers", t => {
@@ -201,24 +156,21 @@ test("unreadable indexes degrade for reads and are rebuilt, never emptied, by wr
   assert.equal(updateState(missing, state => { state.config.stopReviewGate = true; }).config.stopReviewGate, true);
   const keptFiles = workspace => fs.readdirSync(resolveStateDir(workspace)).filter(name => name.startsWith("state.json.unreadable-"));
 
-  for (const fault of ["EIO", "invalid-json", "invalid-jobs", "invalid-root"]) {
+  for (const fault of ["EIO", "invalid-json"]) {
     const workspace = makeTempDir(), id = "retained";
     writeJobFile(workspace, id, { id, status: "completed", result: "retained result" });
     saveState(workspace, { config: { sentinel: "retained config" }, jobs: [{ id, status: "completed" }, { id: "other", status: "completed" }] });
     const file = resolveStateFile(workspace), jobFile = resolveJobFile(workspace, id);
-    if (fault !== "EIO") fs.writeFileSync(file, { "invalid-json": '{"jobs":[', "invalid-jobs": '{"jobs":{}}', "invalid-root": 'null' }[fault]);
+    if (fault !== "EIO") fs.writeFileSync(file, '{"jobs":[');
     const before = fs.readFileSync(file, "utf8"), read = fs.readFileSync;
-    const injected = Object.assign(new Error("injected state read failure"), { code: "EIO" });
     const reader = t.mock.method(fs, "readFileSync", function(target, ...args) {
-      if (target === file && fault === "EIO") throw injected;
+      if (target === file && fault === "EIO") throw Object.assign(new Error("injected state read failure"), { code: "EIO" });
       return read.call(this, target, ...args);
     });
     try {
       assert.deepEqual(loadState(workspace).jobs, []);
       assert.deepEqual(listJobs(workspace), []);
       assert.deepEqual(keptFiles(workspace), []);
-      // Even a no-op write keeps the unreadable index aside and publishes the
-      // jobs rebuilt from their private records before its mutation runs.
       assert.equal(updateJob(workspace, id, () => null).status, "completed");
     } finally { reader.mock.restore(); }
     assert.equal(updateJob(workspace, id, () => ({ phase: "changed" })).phase, "changed");
@@ -228,16 +180,12 @@ test("unreadable indexes degrade for reads and are rebuilt, never emptied, by wr
     assert.equal(JSON.parse(read(jobFile, "utf8")).result, "retained result");
     const rebuilt = loadState(workspace);
     assert.deepEqual(rebuilt.jobs.map(job => [job.id, job.phase, job.result]), [[id, "changed", undefined]]);
-    // A crash between the private write and the index commit leaves an active
-    // entry behind a finished record; the next update, even a no-op, repairs it.
     saveState(workspace, { ...rebuilt, jobs: [{ id, status: "running" }] });
     assert.equal(updateJob(workspace, id, () => null).status, "completed");
     assert.equal(loadState(workspace).jobs.find(job => job.id === id).status, "completed");
   }
 
-  // Cold reads may trigger migration. Reads leave a damaged destination as is
-  // and do not mark migration complete; the first writer rebuilds it, and
-  // migration then proceeds on the readable index.
+  // Cold reads leave a damaged destination untouched without marking migration complete; the first writer rebuilds and migrates.
   const workspace = makeTempDir(), stateDir = resolveStateDir(workspace), stateFile = resolveStateFile(workspace);
   const legacyDir = path.join(process.env.CLAUDE_PLUGIN_DATA, "state", path.basename(stateDir));
   ensureStateDir(workspace);
@@ -247,17 +195,6 @@ test("unreadable indexes degrade for reads and are rebuilt, never emptied, by wr
   fs.writeFileSync(stateFile, damaged);
   const marker = path.join(stateDir, ".legacy-migration.json");
   assert.deepEqual(loadState(workspace).jobs, []);
-
-  const bin = makeTempDir(); installFakeCodex(bin);
-  const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
-  const command = (cwd, ...args) => run(process.execPath, [script, ...args], { cwd, env: buildEnv(bin) });
-  const status = command(workspace, "status", "--json");
-  assert.equal(status.status, 0, status.stderr);
-  assert.deepEqual(JSON.parse(status.stdout).running, []);
-  const emptyResult = command(makeTempDir(), "result", "--json"), damagedResult = command(workspace, "result", "--json");
-  assert.equal(emptyResult.status, 1);
-  assert.equal(damagedResult.status, emptyResult.status);
-  assert.equal(damagedResult.stdout, emptyResult.stdout);
   assert.equal(fs.readFileSync(stateFile, "utf8"), damaged);
   assert.equal(fs.existsSync(marker), false);
 

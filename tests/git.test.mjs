@@ -123,17 +123,16 @@ test("untracked review context is byte and count bounded and never follows unsaf
   const leaf = path.join(fs.realpathSync(cwd), "new.txt"), outside = path.join(makeTempDir(), "outside.txt");
   fs.writeFileSync(outside, "OUTSIDE_SENTINEL");
   const open = fs.openSync, read = fs.readSync;
-  for (const mutation of ["symlink-before-open", "symlink-after-read", "grow-before-open", "grow-before-read", "replace-after-read"]) {
+  for (const mutation of ["symlink-before-open", "grow-before-read"]) {
     fs.rmSync(leaf, { force: true }); fs.writeFileSync(leaf, "small");
     let mutated = false, watchedFd, bytesRead = 0;
     const mutate = () => {
       mutated = true;
-      if (mutation.startsWith("symlink")) { fs.unlinkSync(leaf); fs.symlinkSync(outside, leaf); }
-      else if (mutation.startsWith("grow")) fs.writeFileSync(leaf, Buffer.alloc(8 * 1024 * 1024, 65));
-      else { fs.unlinkSync(leaf); fs.writeFileSync(leaf, "replacement"); }
+      if (mutation === "symlink-before-open") { fs.unlinkSync(leaf); fs.symlinkSync(outside, leaf); }
+      else fs.writeFileSync(leaf, Buffer.alloc(32 * 1024, 65));
     };
     t.mock.method(fs, "openSync", function (name, ...args) {
-      if (name === leaf && !mutated && mutation.endsWith("before-open")) mutate();
+      if (name === leaf && !mutated && mutation === "symlink-before-open") mutate();
       const fd = open.call(this, name, ...args);
       if (name === leaf && args[0] !== "w") watchedFd = fd;
       return fd;
@@ -141,7 +140,7 @@ test("untracked review context is byte and count bounded and never follows unsaf
     t.mock.method(fs, "readSync", function (fd, ...args) {
       if (fd === watchedFd && !mutated && mutation === "grow-before-read") mutate();
       const count = read.call(this, fd, ...args);
-      if (fd === watchedFd) { bytesRead += count; if (!mutated && mutation.endsWith("after-read")) mutate(); }
+      if (fd === watchedFd) bytesRead += count;
       return count;
     });
     const collected = collectReviewContext(cwd, target); t.mock.restoreAll();

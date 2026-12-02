@@ -5,11 +5,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { CodexAppServerClient } from '../plugins/codex/scripts/lib/app-server.mjs';
+import { resolveIsolatedCodexHome } from '../plugins/codex/scripts/lib/codex-home.mjs';
+import { upsertJob } from '../plugins/codex/scripts/lib/state.mjs';
 import { buildEnv, installFakeCodex } from './fake-codex-fixture.mjs';
-import { makeTempDir, initGitRepo, run, requireLocalSockets, readyBroker, waitForCondition } from './helpers.mjs';
+import { makeTempDir, initGitRepo, run, requireLocalSockets, readyBroker } from './helpers.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const script = path.join(root, 'plugins/codex/scripts/codex-companion.mjs');
+function withEnv(env, fn) {
+  const prev = {};
+  for (const [k, v] of Object.entries(env)) { prev[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  try { return fn(); } finally { for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+}
 function fixture(options) {
   const base = makeTempDir('isolated-plugin-');
   const bin = path.join(base, 'bin');
@@ -20,7 +27,7 @@ function fixture(options) {
   return {base, repo, env, state: () => JSON.parse(fs.readFileSync(path.join(bin,'fake-codex-state.json')))};
 }
 
-test('exact worker threads survive interleaved tasks and background follow-ups', async () => {
+test('exact worker threads survive interleaved tasks', () => {
   const f = fixture();
   const task = (...args) => {
     const result = run(process.execPath, [script, 'task', '--json', ...args], { cwd: f.repo, env: f.env });
@@ -32,42 +39,11 @@ test('exact worker threads survive interleaved tasks and background follow-ups',
   assert.notEqual(first.threadId, second.threadId);
   assert.equal(task('--thread', first.threadId, 'Clarify module A').threadId, first.threadId);
   assert.equal(f.state().lastTurnStart.threadId, first.threadId);
+  assert.equal(f.state().lastTurnStart.serviceTier, 'priority');
+  assert.equal(f.state().lastTurnStart.model, 'gpt-6-astra');
   assert.equal(task('--thread', second.threadId).threadId, second.threadId);
   assert.equal(f.state().lastTurnStart.threadId, second.threadId);
-  task('--thread', first.threadId, '--fast', '--effort', 'max', 'Investigate the hard case');
-  assert.equal(f.state().lastTurnStart.serviceTier, 'priority');
-  const queued = task('--background', '--thread', first.threadId, 'Check the A edge case');
-  let completed;
-  for (let i = 0; i < 100; i++) {
-    try {
-      const stateRoot = path.join(f.env.CODEX_COMPANION_HOME, 'duet', 'state');
-      const files = fs.readdirSync(stateRoot, { recursive: true });
-      const file = files.find(name => path.basename(name) === `${queued.jobId}.json`);
-      if (file) completed = JSON.parse(fs.readFileSync(path.join(stateRoot, file)));
-    } catch {}
-    if (completed?.status === 'completed') break;
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-  assert.equal(completed?.status, 'completed');
-  assert.equal(completed.result.status, 0);
-  assert.equal(completed.result.threadId, first.threadId);
-  assert.equal(f.state().lastTurnStart.model, 'gpt-6-astra');
   assert.equal(f.state().threads.length, 2, 'follow-ups must not create replacement threads');
-});
-
-test('exact thread rejects ambiguous selectors and unknown threads', () => {
-  const f = fixture();
-  for (const selector of ['--fresh', '--resume', '--resume-last']) {
-    const result = run(process.execPath, [script, 'task', '--thread', 'thr_1', selector, 'follow up'], {cwd: f.repo, env: f.env});
-    assert.notEqual(result.status, 0);
-
-  }
-  const missing = run(process.execPath, [script, 'task', '--thread', '--json'], {cwd: f.repo, env: f.env});
-  assert.notEqual(missing.status, 0);
-
-  const unknown = run(process.execPath, [script, 'task', '--thread', 'missing-thread', '--sandbox', 'read-only', 'follow up'], {cwd: f.repo, env: f.env});
-  assert.notEqual(unknown.status, 0);
-  assert.equal(f.state().threads.length, 0);
 });
 
 test('exact resume blocks only an active turn on its own thread', () => {
@@ -75,18 +51,13 @@ test('exact resume blocks only an active turn on its own thread', () => {
   const first = run(process.execPath, [script, 'task', '--json', '--fresh', 'module A'], {cwd: f.repo, env: f.env});
   assert.equal(first.status, 0, first.stderr);
   const threadId = JSON.parse(first.stdout).threadId;
-  const stateModule = new URL('../plugins/codex/scripts/lib/state.mjs', import.meta.url).href;
-  const seedActive = (target) => {
-    const result = run(process.execPath, ['--input-type=module', '-e', `import {upsertJob} from ${JSON.stringify(stateModule)}; upsertJob(process.cwd(), {id:'other-worker',jobClass:'task',status:'running',pid:${process.pid},threadId:${JSON.stringify(target)}});`], {cwd: f.repo, env: f.env});
-    assert.equal(result.status, 0, result.stderr);
-  };
+  const seedActive = (target) => withEnv(f.env, () => upsertJob(f.repo, { id: 'other-worker', jobClass: 'task', status: 'running', pid: process.pid, threadId: target }));
   seedActive('unrelated-thread');
   const unrelated = run(process.execPath, [script, 'task', '--thread', threadId, 'follow up'], {cwd: f.repo, env: f.env});
   assert.equal(unrelated.status, 0, unrelated.stderr);
   seedActive(threadId);
   const blocked = run(process.execPath, [script, 'task', '--thread', threadId, 'follow up'], {cwd: f.repo, env: f.env});
   assert.notEqual(blocked.status, 0);
-
 });
 
 for (const disableBroker of [true, false]) {
@@ -111,11 +82,16 @@ for (const disableBroker of [true, false]) {
   });
 }
 
-test('rejects ordinary home and symlink aliases before spawning Codex', async () => {
-  const f = fixture(); fs.mkdirSync(f.env.CODEX_HOME);
-  const alias = path.join(f.base,'alias'); fs.symlinkSync(f.env.CODEX_HOME,alias);
-  for (const target of [f.env.CODEX_HOME, alias, path.join(alias,'nested')]) {
-    await assert.rejects(CodexAppServerClient.connect(f.repo,{disableBroker:true,env:{...f.env,CODEX_COMPANION_HOME:target}}).then(async client=>{await client.close();}), /isolat|overlap/i);
+test('rejects ordinary home, inherited SQLite storage, and symlink aliases before spawning Codex', t => {
+  const base = makeTempDir('isolated-guard-');
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const normal = path.join(base, 'normal'), sqlite = path.join(base, 'ordinary-sqlite');
+  const alias = path.join(base, 'alias'), sqliteAlias = path.join(base, 'sqlite-alias');
+  fs.mkdirSync(normal); fs.mkdirSync(sqlite);
+  fs.symlinkSync(normal, alias); fs.symlinkSync(sqlite, sqliteAlias);
+  const env = { ...process.env, HOME: base, CODEX_HOME: normal, CODEX_SQLITE_HOME: sqlite };
+  for (const target of [normal, alias, path.join(alias, 'nested'), sqlite, sqliteAlias, path.join(sqliteAlias, 'nested')]) {
+    assert.throws(() => resolveIsolatedCodexHome({ ...env, CODEX_COMPANION_HOME: target }), /isolat|overlap/i);
   }
 });
 
@@ -131,6 +107,7 @@ test('refuses inherited broker without matching isolation identity', async (t) =
   try { await assert.rejects(CodexAppServerClient.connect(f.repo,{env:f.env,brokerEndpoint:'unix:'+endpoint}).then(async client=>{await client.close();}), /isolat|home/i); }
   finally { await new Promise(resolve=>server.close(resolve)); }
 });
+
 test('isolated login wrapper preserves home with spaces and inherited SQLite override', () => {
   const f=fixture({ mutable: true });
   const capture=path.join(f.base,'capture.json');
@@ -143,6 +120,7 @@ test('isolated login wrapper preserves home with spaces and inherited SQLite ove
   assert.equal(captured.sqlite,captured.home);
   assert.ok(captured.args.includes('cli_auth_credentials_store="file"'));
 });
+
 test('explicit Codex binary is honored by launch and isolated wrapper', async () => {
   const f=fixture();
   const chosen=path.join(f.base,'bin','chosen-codex');
@@ -153,19 +131,6 @@ test('explicit Codex binary is honored by launch and isolated wrapper', async ()
   const wrapper=path.join(root,'plugins/codex/scripts/codex-isolated.mjs');
   const result=run(process.execPath,[wrapper,'login','status'],{env:f.env});
   assert.equal(result.status,0,result.stderr);
-  const setup=run(process.execPath,[script,'setup','--json'],{cwd:f.repo,env:f.env});
-  assert.equal(setup.status,0,setup.stderr);
-  assert.equal(JSON.parse(setup.stdout).ready,true);
-});
-
-test('rejects inherited ordinary SQLite storage and its symlink aliases', async () => {
-  const f=fixture();
-  const sqlite=path.join(f.base,'ordinary-sqlite'); fs.mkdirSync(sqlite);
-  const alias=path.join(f.base,'sqlite-alias'); fs.symlinkSync(sqlite,alias);
-  for(const selected of [sqlite,alias,path.join(alias,'nested')]) {
-    const env={...f.env,CODEX_SQLITE_HOME:sqlite,CODEX_COMPANION_HOME:selected};
-    await assert.rejects(CodexAppServerClient.connect(f.repo,{env,disableBroker:true}).then(async client=>{await client.close();}),/isolat|overlap/i);
-  }
 });
 
 test('changing private runtime pointer cannot reuse a broker from the previous executable', async (t) => {

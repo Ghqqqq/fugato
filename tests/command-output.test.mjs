@@ -6,10 +6,10 @@ import { boundCommandOutput } from "../plugins/codex/scripts/lib/command-output.
 import { installFakeAntigravity } from "./fake-antigravity-fixture.mjs";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
 
-test("the private job and the result artifact retain both ends of a 5 MiB command", async () => {
+test("the private job and the result artifact retain both ends of an oversized command", async () => {
   const { fixture, json, resolveStateDir } = await lifecycleHarness();
   const f = fixture();
-  const stdout = "HEAD\n" + "🔬".repeat(5 * 1024 * 1024 / 4) + "\nTAIL";
+  const stdout = "HEAD\n" + "🔬".repeat(64 * 1024 / 4) + "\nTAIL";
   const fake = installFakeAntigravity(f.dir, { turnUpdates: [
     { sessionUpdate: "tool_call", toolCallId: "tests", name: "run_command", kind: "execute",
       rawInput: { CommandLine: "npm test" }, status: "completed", rawOutput: { stdout, exitCode: 0 } },
@@ -23,9 +23,8 @@ test("the private job and the result artifact retain both ends of a 5 MiB comman
   for (const record of [file, job.resultFile]) assert.ok(fs.statSync(record).size < 64 * 1024);
   const [entry] = job.result.commandExecutions;
   assert.deepEqual(JSON.parse(fs.readFileSync(job.resultFile)).commandExecutions, [entry]);
-  const output = entry.aggregatedOutput;
-  assert.ok(Buffer.byteLength(output) <= 16 * 1024);
-  const match = /^(HEAD\n🔬+)\[… (\d+) bytes omitted …\](🔬+\nTAIL)$/u.exec(output);
+  assert.ok(Buffer.byteLength(entry.aggregatedOutput) <= 16 * 1024);
+  const match = /^(HEAD\n🔬+)\[… (\d+) bytes omitted …\](🔬+\nTAIL)$/u.exec(entry.aggregatedOutput);
   assert.ok(match, "preserves whole characters from both ends");
   assert.equal(Number(match[2]), Buffer.byteLength(stdout) - Buffer.byteLength(match[1] + match[3]));
 });

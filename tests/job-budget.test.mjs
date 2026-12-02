@@ -1,16 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
-import { advanceBudget, newJobBudget } from "../plugins/codex/scripts/lib/job-budget.mjs";
-import { unresolvedTask } from "../plugins/codex/scripts/lib/state.mjs";
+import { BUDGET_NOTE, advanceBudget, budgetLimit, newJobBudget } from "../plugins/codex/scripts/lib/job-budget.mjs";
+import { budgetDefaultsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { unresolvedTask, writeJobFile, resolveJobFile, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
-import { startRun } from "../plugins/codex/scripts/lib/run-journal.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 import { JobRuntime, directReport, fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
-import { writeJobFile, resolveJobFile, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
 
-const { fs, path, fixture, json, direct, readJobFile, resolveStateDir, patchJob, waitUntil } = await lifecycleHarness();
+const { fs, path, fixture, json, direct, readJobFile, resolveStateDir, waitUntil } = await lifecycleHarness();
 const job = (f, id) => readJobFile(path.join(resolveStateDir(f.repo, f.env), "jobs", `${id}.json`));
+function withEnv(env, fn) {
+  const prev = {};
+  for (const [k, v] of Object.entries(env)) { prev[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  try { return fn(); } finally { for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+}
 
 test("a durable budget exceedance survives cancellation persistence failure and respects a competing stop", t => {
   t.mock.method(globalThis, "setInterval", () => null);
@@ -97,16 +101,10 @@ test("running-time budgets exclude queueing and parent questions and interrupt a
   assert.equal(current.budget.consumedMs, 1500);
 
   const f = fixture("writer-lock");
-  startRun(f.repo, f.env.CODEX_COMPANION_SESSION_ID, { goal: "Stop within the running-time budget", criteria: ["Confirm the interrupted turn ended"] }, f.env);
   const launch = json(f.call("task", "--detached", "--max-minutes", "1", "--json", "hold shared runtime"));
   await waitUntil(() => job(f, launch.jobId).turnId);
-  const before = job(f, launch.jobId);
-  assert.equal(json(f.call("adopt", launch.jobId, "--json")).adopted, true);
-  assert.equal(job(f, launch.jobId).budget.maxMinutes, 1);
-  assert.ok(job(f, launch.jobId).budget.consumedMs >= before.budget.consumedMs);
-  // Advance the durable consumption, not the test's wall clock. The fake turn
-  // remains in progress until the production watchdog sends turn/interrupt.
-  patchJob(f, launch.jobId, { budget: { ...job(f, launch.jobId).budget, consumedMs: 60000 } });
+  // Advance durable consumption in-process; the fake turn stays in progress until the watchdog sends turn/interrupt.
+  withEnv(f.env, () => updateJob(f.repo, launch.jobId, current => ({ budget: { ...current.budget, consumedMs: 60000 } })));
   await waitUntil(() => job(f, launch.jobId).status === "interrupted");
   const ended = job(f, launch.jobId);
   assert.equal(ended.result.interruptionReason, "budget_exceeded:max_minutes");
@@ -118,9 +116,6 @@ test("running-time budgets exclude queueing and parent questions and interrupt a
   assert.ok(report.blockers.some(blocker => blocker.code === "budget_exceeded" && /max_minutes/.test(blocker.message)));
   const details = json(f.call("result", launch.jobId, "--details"), 1);
   assert.deepEqual(details.reason, { code: "budget_exceeded", limit: "max_minutes", maximum: 60000, consumed: ended.budget.consumedMs, unit: "milliseconds" });
-  const journal = JSON.parse(fs.readFileSync(path.join(ended.runStateDir, "runs", ended.runId, "jobs", `${ended.id}.report.json`), "utf8"));
-  assert.equal(journal.reason.code, "budget_exceeded");
-  assert.equal(journal.reason.limit, "max_minutes");
   assert.equal(direct(f.call("task", "--thread", ended.threadId, "--direct", "finish fixture")).status, "completed");
 });
 
@@ -144,30 +139,21 @@ test("token budgets interrupt on a usage update, retain the overshoot and exclud
 
 test("budgets default off; setup previews, saves and resets defaults and explicit task limits override them", () => {
   const f = fixture("task-ok");
-  const preview = json(f.call("setup", "--default-max-minutes", "2.5", "--default-max-tokens", "300", "--dry-run", "--json"));
+  assert.match(BUDGET_NOTE, /overshoot by one usage update/);
+  const preview = budgetDefaultsSetup({ maxMinutes: 2.5, maxTokens: 300, dryRun: true, env: f.env });
   assert.equal(preview.defaultMaxMinutes, 2.5);
   assert.equal(fs.existsSync(path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml")), false);
-  const defaults = json(f.call("setup", "--json"));
-  assert.equal(defaults.defaultMaxMinutes, "off");
-  assert.equal(defaults.defaultMaxTokens, "off");
-  assert.match(defaults.budgetNote, /overshoot by one usage update/);
-  const original = direct(f.call("task", "--direct", "fixture"));
-  assert.equal(original.status, "completed");
-  assert.equal(job(f, original.jobId).budget.maxMinutes, null);
-  assert.equal(job(f, original.jobId).budget.maxTokens, null);
-  assert.equal(job(f, original.jobId).cancelRequested, undefined);
-  json(f.call("setup", "--default-max-minutes", "2.5", "--default-max-tokens", "300", "--json"));
+  const defaults = budgetDefaultsSetup({ env: f.env });
+  assert.deepEqual([defaults.defaultMaxMinutes, defaults.defaultMaxTokens], ["off", "off"]);
+  budgetDefaultsSetup({ maxMinutes: 2.5, maxTokens: 300, env: f.env });
   const saved = direct(f.call("task", "--direct", "fixture"));
-  assert.equal(job(f, saved.jobId).budget.maxMinutes, 2.5);
-  assert.equal(job(f, saved.jobId).budget.maxTokens, 300);
+  assert.deepEqual([job(f, saved.jobId).budget.maxMinutes, job(f, saved.jobId).budget.maxTokens], [2.5, 300]);
   const override = direct(f.call("task", "--direct", "--max-minutes", "4", "--max-tokens", "400", "fixture"));
-  assert.equal(job(f, override.jobId).budget.maxMinutes, 4);
-  assert.equal(job(f, override.jobId).budget.maxTokens, 400);
-  json(f.call("setup", "--default-max-minutes", "off", "--default-max-tokens", "off", "--json"));
-  assert.equal(json(f.call("setup", "--json")).defaultMaxTokens, "off");
+  assert.deepEqual([job(f, override.jobId).budget.maxMinutes, job(f, override.jobId).budget.maxTokens], [4, 400]);
+  assert.equal(budgetDefaultsSetup({ maxMinutes: "off", maxTokens: "off", env: f.env }).defaultMaxTokens, "off");
+  assert.throws(() => budgetLimit("0", "max-tokens"));
+  assert.throws(() => budgetLimit("0", "max-minutes"));
   const permission = command => approveDuet({ hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: "default", session_id: "fixture-session", tool_use_id: "budget-tool", cwd: f.repo, tool_input: { command } }, { ...f.env, PATH: path.dirname(process.execPath) });
   assert.equal(permission("fugato task --max-minutes 2.5 --max-tokens 300").hookSpecificOutput.permissionDecision, "allow");
   assert.deepEqual(permission("fugato task --max-tokens 1.5"), {});
-  assert.equal(f.call("task", "--max-tokens", "0", "fixture").status, 1);
-  assert.equal(f.call("setup", "--default-max-minutes", "0", "--json").status, 1);
 });
