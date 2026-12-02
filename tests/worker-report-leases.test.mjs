@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readyBroker } from "./helpers.mjs";
+import { readyBroker, waitForCondition } from "./helpers.mjs";
 import { workerReportHarness } from "./fake-codex-fixture.mjs";
 import { parseStructuredReport } from "../plugins/codex/scripts/lib/worker-report.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
@@ -373,7 +373,11 @@ test("direct tasks preserve lease precedence, input forms, run settings and cont
 
   const lost = fixture("lost-turn:inProgress");
   const failed = direct(lost.call("task", "--fresh", "--direct", "--timeout-sec", "1", "--sandbox", "read-only", "fixture"));
-  const original = storedFixtureJob(lost, failed.jobId);
+  // The one-second observation can return before the runtime publishes its handles.
+  const original = await waitForCondition(() => {
+    const stored = storedFixtureJob(lost, failed.jobId);
+    return stored.threadId && stored.turnId && stored;
+  }, "lost-turn fixture to publish its thread and turn");
   storedFixtureJob(lost, failed.jobId, { completedAt: "2000-01-01T00:00:00.000Z" });
   assert.ok(mutate(lost, flood(210)).some(record => record.id === failed.jobId));
   const retentionModule = new URL("../plugins/codex/scripts/lib/retention.mjs", import.meta.url).href;

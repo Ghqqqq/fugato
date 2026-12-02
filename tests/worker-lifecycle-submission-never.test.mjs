@@ -21,7 +21,8 @@ test("submission records distinguish a dead wrapper's pending start from a never
   await t.test("explicit start rejection clears submission before failure or broker retry", async () => {
     const f = fixture("reject-turn-start"), gate = path.join(f.dir, "fake-codex-state.json.reject-start");
     fs.writeFileSync(gate, JSON.stringify({ code: -32602, message: "unsupported effort for selected model" }));
-    const first = f.call("task", "--fresh", "--sandbox", "read-only", "--direct", "--quiet", "--timeout-sec", "1", "invalid");
+    // The rejected job ends at once; the budget only bounds a slow runner.
+    const first = f.call("task", "--fresh", "--sandbox", "read-only", "--direct", "--quiet", "--timeout-sec", "15", "invalid");
     const rejected = storedJob(f, JSON.parse(first.stdout.trim().split("\n").at(-1)).jobId);
     fs.rmSync(gate);
     const corrected = JSON.parse(f.call("task", "--to", rejected.id, "--sandbox", "read-only", "--direct", "--quiet", "corrected").stdout.trim().split("\n").at(-1));
