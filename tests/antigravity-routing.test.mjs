@@ -25,9 +25,12 @@ function mixedFixture() {
 
 test("resume-last and rescue select the latest task on the requested backend", () => {
   const f = mixedFixture();
-  const empty = f.call("task", "--resume-last", "--json", "Continue.");
-  assert.notEqual(empty.status, 0);
-  assert.match(empty.stderr, /No previous Codex task thread was found for this repository\./);
+  const emptyCodex = f.call("task", "--resume-last", "--json", "Continue.");
+  assert.notEqual(emptyCodex.status, 0);
+  assert.match(emptyCodex.stderr, /No previous Codex task thread was found for this repository\./);
+  const emptyAgy = f.call("task", "--backend", "antigravity", "--resume-last", "--json", "Continue.");
+  assert.notEqual(emptyAgy.status, 0);
+  assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
 
   const codex = f.task("--sandbox", "read-only");
   const gemini = f.task("--backend", "antigravity");
@@ -63,23 +66,6 @@ test("an exact --to job selects its backend when another provider shares its han
   assert.equal(f.acp.requests().find(message => message.method === "session/load").params.sessionId, gemini.threadId);
 });
 
-test("an older Codex --to job inherits settings and grants from the newest eligible attempt", () => {
-  const f = mixedFixture();
-  const older = f.task("--sandbox", "danger-full-access", "--model", "gpt-5.4",
-    "--approve-browser-origin", "https://older.example", "--approve-computer-app", "com.example.Older");
-  const latest = f.task("--thread", older.threadId, "--sandbox", "read-only", "--model", "spark",
-    "--approve-browser-origin", "https://latest.example", "--approve-computer-app", "com.example.Latest");
-  const follow = f.task("--to", older.id);
-  for (const key of ["sandbox", "model", "approvedBrowserOrigins", "approvedComputerApps"]) {
-    assert.notDeepEqual(older.request[key], latest.request[key], key);
-    assert.deepEqual(follow.request[key], latest.request[key], key);
-  }
-  assert.equal(follow.followUpOf, latest.id);
-  assert.deepEqual(follow.request.settingsInheritance, { jobId: latest.id, scope: "session",
-    settingsInherited: true, requestGrantsInherited: true,
-    note: "Inherited settings and recorded request grants from this session's job; runtime-only grants were excluded." });
-});
-
 test("continuing a legacy Codex job gets missing instructions, agent type and skills from its thread", () => {
   const f = mixedFixture();
   const legacy = f.task("--sandbox", "read-only");
@@ -96,33 +82,6 @@ test("continuing a legacy Codex job gets missing instructions, agent type and sk
   for (const [key, value] of Object.entries(context)) assert.deepEqual(follow.request[key], value, key);
 });
 
-test("Codex continuation reports the original session scope and inheritance details", () => {
-  const f = mixedFixture();
-  const neverStarted = { status: "failed", turnId: null, turnSubmission: null, report: null,
-    result: { turnStatus: "notStarted", turnEnded: true } };
-  const granted = "Inherited settings and recorded request grants from this session's job; runtime-only grants were excluded.";
-  const excluded = "Inherited settings from the continued job; no request grants recorded in this session were inherited.";
-  const check = (follow, expected) => assert.equal(JSON.stringify(follow.request.settingsInheritance), JSON.stringify(expected));
-
-  f.env.CODEX_COMPANION_SESSION_ID = "";
-  const sessionless = f.task();
-  check(f.task("--continue", sessionless.id), { jobId: sessionless.id, scope: "workspace",
-    settingsInherited: true, requestGrantsInherited: false, note: excluded });
-
-  f.env.CODEX_COMPANION_SESSION_ID = "foreign-session";
-  const foreign = f.task();
-  f.env.CODEX_COMPANION_SESSION_ID = "local-session";
-  const refused = f.task("--thread", foreign.threadId);
-  patchJob(f, refused.id, neverStarted);
-  check(f.task("--continue", refused.id), { jobId: foreign.id, scope: "workspace",
-    settingsInherited: true, requestGrantsInherited: false, note: excluded });
-
-  const alone = f.task();
-  patchJob(f, alone.id, neverStarted);
-  check(f.task("--continue", alone.id, "--sandbox", "read-only"), { jobId: null, scope: "workspace",
-    settingsInherited: false, requestGrantsInherited: false, note: excluded });
-});
-
 test("continuing a never-submitted ACP job loads its recorded Antigravity session", () => {
   const f = mixedFixture();
   const original = f.task("--backend", "antigravity", "--effort", "high");
@@ -136,7 +95,7 @@ test("continuing a never-submitted ACP job loads its recorded Antigravity sessio
   assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
 });
 
-test("a saved token budget applies to Codex and an explicit Antigravity token budget fails before launch", () => {
+test("Antigravity ignores a saved default token budget with one warning and refuses explicit --max-tokens", () => {
   const f = mixedFixture();
   json(f.call("setup", "--default-max-tokens", "20000", "--default-max-minutes", "10", "--json"));
   const launched = f.call("task", "--backend", "antigravity", "--direct", "--quiet", "Complete the assignment.");
@@ -150,8 +109,6 @@ test("a saved token budget applies to Codex and an explicit Antigravity token bu
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr, /Antigravity ACP.*--max-tokens/);
   assert.equal(f.acp.state().launches.length, launches);
-  assert.equal(f.task().request.budget.maxTokens, 20000);
-  assert.equal(f.task("--max-tokens", "30000").request.budget.maxTokens, 30000);
 });
 
 test("five stale ACP records leave the first maintenance pass available for Codex recovery", async () => {

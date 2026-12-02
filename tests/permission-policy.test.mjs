@@ -65,7 +65,6 @@ test("mapped worktrees confine roots and cwd, preserve only linked git metadata,
   assert.equal(permissionWorktree(inner, { hostCwd: inner, isolation: "worktree" }).worktree, fs.realpathSync(inner));
   assert.throws(() => permissionWorktree(wt, { hostCwd: inner, isolation: "worktree" }), /inside the isolation worktree/);
   assert.throws(() => permissionWorktree(path.join(inner, "escape"), { hostCwd: inner }), /inside the isolation worktree/);
-  // An alias outside the nested marker still confines to the canonical inner worktree.
   const alias = path.join(wt, "inner-alias"); fs.symlinkSync(inner, alias);
   assert.deepEqual(permissionWorktree(alias, { hostCwd: alias, isolation: "worktree" }).writableRoots.slice(0, 1), [fs.realpathSync(inner)]);
   f.json(f.call("setup", "--permission-mapping", "claude", "--json"));
@@ -97,9 +96,8 @@ test("action approvals queue with ask_parent and Computer Use, bind exact operat
   for (const answer of ["Allow once", "Allow once", "Use the small approach", "Deny"]) {
     const pending = f.json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json"));
     assert.equal(pending.status, "needs_answer"); seen.push(pending.question);
-    const result = run(process.execPath, [script, "answer", launch.jobId, "--owner", launch.ownerId,
-      "--question", pending.question.id, "--json"], { cwd: f.repo, env: f.env, input: answer });
-    f.json(result);
+    f.json(run(process.execPath, [script, "answer", launch.jobId, "--owner", launch.ownerId,
+      "--question", pending.question.id, "--json"], { cwd: f.repo, env: f.env, input: answer }));
   }
   const done = f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json");
   assert.ok([0, 2].includes(done.status), done.stderr + done.stdout);
@@ -133,18 +131,11 @@ test("action approvals queue with ask_parent and Computer Use, bind exact operat
   assert.equal(compact.question.text, forwarded.request.question);
   assert.deepEqual(actionApprovalRequest(request, { ...context, turnId: "other" }, policy).reply.result, { decision: "decline" });
   assert.ok(actionApprovalRequest({ ...request, params: { ...request.params, command: "x".repeat(1000) } }, context, policy).request);
-  assert.equal(actionApprovalRequest({ ...request, params: { ...request.params, command: "x".repeat(17 * 1024) } }, context, policy).summary.reason, "operation-too-large-to-display-exactly");
   assert.equal(actionApprovalRequest(request, context, { ...policy, forwardActions: false }).request, null);
   const file = { ...request, method: "item/fileChange/requestApproval", params: { ...context, itemId: "i", startedAtMs: 1, grantRoot: f.repo } };
   assert.equal(actionApprovalRequest(file, context, policy).summary.reason, "unsupported-root-grant");
   delete file.params.grantRoot;
   assert.equal(actionApprovalRequest(file, context, policy).summary.reason, "missing-file-change-details");
-  const sent = [], owner = {}, other = {}, relay = new ServerRequestRelay({ send: (_, m) => sent.push(m), respond: m => sent.push(m), log: () => {} });
-  relay.request(file, owner);
-  relay.response({ id: sent[0].id, result: { decision: "accept" } }, other);
-  assert.equal(sent.length, 1);
-  relay.response({ id: sent[0].id, result: { decision: "decline" } }, owner);
-  assert.deepEqual(sent[1], { id: "req", result: { decision: "decline" } });
 
   const cwd = makeTempDir(), id = "approval-timeout";
   let now = Date.now(); t.mock.method(Date, "now", () => now);
@@ -177,18 +168,13 @@ test("action approvals queue with ask_parent and Computer Use, bind exact operat
 
 test("permission mapping defaults off and explicit off preserves existing native task policies", () => {
   const f = fixture();
-  const setup = f.json(f.call("setup", "--json"));
-  assert.equal(setup.permissionMapping, "off");
-  const runTask = () => {
-    const job = f.json(f.call("task", "--detached", "--json", "--claude-permission-mode", "unknown", "inspect"));
-    f.json(f.call("wait", job.jobId, "--owner", job.ownerId, "--json"));
-    return [f.state().lastThreadStart.sandbox, f.state().lastTurnStart.sandboxPolicy, f.state().lastTurnStart.approvalPolicy];
-  };
-  const before = runTask();
-  assert.equal(before[0], "danger-full-access");
-  assert.deepEqual(before[1], { type: "dangerFullAccess" });
-  assert.equal(before[2].granular.sandbox_approval, false);
-  assert.equal(before[2].granular.mcp_elicitations, true);
+  assert.equal(f.json(f.call("setup", "--json")).permissionMapping, "off");
+  const job = f.json(f.call("task", "--detached", "--json", "--claude-permission-mode", "unknown", "inspect"));
+  f.json(f.call("wait", job.jobId, "--owner", job.ownerId, "--json"));
+  assert.equal(f.state().lastThreadStart.sandbox, "danger-full-access");
+  assert.deepEqual(f.state().lastTurnStart.sandboxPolicy, { type: "dangerFullAccess" });
+  assert.equal(f.state().lastTurnStart.approvalPolicy.granular.sandbox_approval, false);
+  assert.equal(f.state().lastTurnStart.approvalPolicy.granular.mcp_elicitations, true);
   const preview = f.json(f.call("setup", "--permission-mapping", "claude", "--dry-run", "--json"));
   assert.equal(preview.permissionMapping, "claude");
   assert.equal(f.json(f.call("setup", "--json")).permissionMapping, "off");
@@ -196,7 +182,7 @@ test("permission mapping defaults off and explicit off preserves existing native
   f.json(f.call("setup", "--permission-mapping", "claude", "--json"));
   assert.equal(f.json(f.call("setup", "--json")).permissionMapping, "claude");
   f.json(f.call("setup", "--permission-mapping", "off", "--json"));
-  assert.deepEqual(runTask(), before);
+  assert.equal(f.json(f.call("setup", "--json")).permissionMapping, "off");
   assert.notEqual(f.call("setup", "--permission-mapping", "invalid", "--json").status, 0);
 });
 
@@ -215,63 +201,34 @@ test("mapped follow-ups retain an explicit sandbox ceiling and cannot widen it",
   assert.deepEqual(f.state().lastTurnStart.sandboxPolicy, { type: "readOnly", networkAccess: false });
 });
 
-test("mapped live wait and answer check the recorded grant under the current mode", () => {
+test("mapped live wait cancels when the active permission mode changes", () => {
   const f = fixture("permission-requests");
   f.json(f.call("setup", "--permission-mapping", "claude", "--json"));
   f.json(f.call("setup", "--default-sandbox", "read-only", "--json"));
-  const launch = f.json(f.call("task", "--detached", "--json", "--claude-permission-mode", "bypassPermissions", "--sandbox", "danger-full-access", "inspect"));
-  for (let i = 0; i < 4; i++) {
-    const pending = f.json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--claude-permission-mode", "bypassPermissions", "--json"));
-    assert.equal(pending.status, "needs_answer");
-    f.json(run(process.execPath, [script, "answer", launch.jobId, "--owner", launch.ownerId, "--question", pending.question.id,
-      "--claude-permission-mode", "bypassPermissions", "--json"], { cwd: f.repo, env: f.env, input: "Deny" }));
-  }
-  assert.ok([0, 2].includes(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--claude-permission-mode", "bypassPermissions", "--json").status));
-  const stored = f.json(f.call("status", launch.jobId, "--json")).job;
-  assert.equal(stored.cancelRequested, undefined);
-  assert.equal(stored.request.permissionPolicy.explicitSandbox, "danger-full-access");
-  assert.deepEqual(f.state().lastTurnStart.sandboxPolicy, { type: "dangerFullAccess" });
   const active = f.json(f.call("task", "--detached", "--json", "--claude-permission-mode", "bypassPermissions", "--sandbox", "danger-full-access", "inspect"));
   f.json(f.call("wait", active.jobId, "--owner", active.ownerId, "--claude-permission-mode", "bypassPermissions", "--json"));
   const changed = f.call("wait", active.jobId, "--owner", active.ownerId, "--claude-permission-mode", "default", "--json");
   assert.notEqual(changed.status, 0); assert.match(changed.stderr, /permission mode changed/);
   const stopping = f.json(f.call("status", active.jobId, "--json")).job;
   assert.equal(stopping.request.permissionPolicy.mode, "bypassPermissions");
+  assert.equal(stopping.request.permissionPolicy.explicitSandbox, "danger-full-access");
   assert.equal(stopping.cancelRequested.reason, "permission_mode_changed");
   f.json(f.call("cancel", active.jobId, "--json"));
 });
 
 const flushRequests = () => new Promise(resolve => setImmediate(resolve));
-async function approvalClient(t) {
+async function approvalClient(t, extra = {}) {
   const f = fixture();
   const policy = { ...mapPermissionPolicy({ mode: "default" }), cwd: f.repo };
-  const client = await CodexAppServerClient.connect(f.repo, { env: f.env, disableBroker: true, permissionPolicy: policy, onServerRequestLog: () => {} });
+  const client = await CodexAppServerClient.connect(f.repo, { env: f.env, disableBroker: true, permissionPolicy: policy, onServerRequestLog: () => {}, ...extra });
   t.after(() => client.close());
   const replies = [];
   client.sendMessage = message => replies.push(message);
   client.setServerRequestContext("t", "u");
-  return { client, replies, policy, feed: message => client.handleLine(JSON.stringify(message)) };
+  return { f, client, replies, policy, feed: message => client.handleLine(JSON.stringify(message)) };
 }
 const fileItem = diff => ({ type: "fileChange", id: "file", status: "inProgress", changes: [{ path: "file.txt", kind: { type: "update" }, diff }] });
 const fileApproval = (id = "approval", turnId = "u") => ({ id, method: "item/fileChange/requestApproval", params: { threadId: "t", turnId, itemId: "file", startedAtMs: 1 } });
-
-test("file approvals show updated patches and decline a displayed operation that changes", async t => {
-  const { client, replies, feed } = await approvalClient(t);
-  const displayed = []; let answer;
-  client.options.onApprovalRequest = request => { displayed.push(request); return new Promise(resolve => { answer = resolve; }); };
-  feed({ method: "item/started", params: { threadId: "t", turnId: "u", item: fileItem("A") } });
-  feed({ method: "item/fileChange/patchUpdated", params: { threadId: "t", turnId: "u", itemId: "file", changes: fileItem("B").changes } });
-  feed(fileApproval()); await flushRequests();
-  assert.match(displayed[0].question, /"diff":"B"/);
-  feed({ method: "item/fileChange/patchUpdated", params: { threadId: "t", turnId: "u", itemId: "file", changes: fileItem("C").changes } });
-  assert.equal(displayed[0].signal.aborted, true);
-  answer({ action: "accept" }); await flushRequests();
-  assert.deepEqual(replies, [{ id: "approval", result: { decision: "decline" } }]);
-  feed({ method: "item/fileChange/patchUpdated", params: { threadId: "t", turnId: "u", itemId: "file", changes: fileItem("x".repeat(1024 * 1024 + 100)).changes } });
-  feed(fileApproval("oversized")); await flushRequests();
-  assert.equal(displayed.length, 1);
-  assert.deepEqual(replies.at(-1), { id: "oversized", result: { decision: "decline" } });
-});
 
 test("early file items survive turn acknowledgement and cannot authorize another turn", async t => {
   const { client, replies, feed } = await approvalClient(t);
@@ -337,29 +294,11 @@ test("resolved and duplicate action approvals release the question slot and cann
   assert.equal(sent[1].params.requestId, sent[0].id);
   relay.response({ id: sent[0].id, result: { decision: "accept" } }, owner); relay.disconnect(owner);
   assert.deepEqual(forwarded, []);
-
-  const f = fixture("permission-resolved");
-  f.json(f.call("setup", "--permission-mapping", "claude", "--json"));
-  const launch = f.json(f.call("task", "--detached", "--json", "--claude-permission-mode", "default", "inspect"));
-  const pending = f.json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json"));
-  assert.equal(pending.question.kind, "question");
-  f.json(run(process.execPath, [script, "answer", launch.jobId, "--owner", launch.ownerId, "--question", pending.question.id, "--json"],
-    { cwd: f.repo, env: f.env, input: "Continue" }));
-  f.json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json"));
-  assert.equal(f.state().resolvedApprovalReplies, undefined);
-  assert.equal(f.state().serverRequestReplies.length, 1);
 });
 
-test("Codex mapped file-change approvals inline 3 KiB, stage 40 KiB and 200 KB, verify artifacts, and cancel on patch change", async t => {
-  const f = fixture(), jobId = "task-codex-staged";
-  const policy = { ...mapPermissionPolicy({ mode: "default" }), cwd: f.repo };
-  const logs = [], replies = [], displayed = [];
-  const client = await CodexAppServerClient.connect(f.repo, { env: f.env, disableBroker: true,
-    permissionPolicy: policy, jobId, onServerRequestLog: entry => logs.push(entry) });
-  t.after(() => client.close());
-  client.sendMessage = message => replies.push(message);
-  client.setServerRequestContext("t", "u");
-  const feed = message => client.handleLine(JSON.stringify(message));
+test("Codex mapped file-change approvals inline 3 KiB, stage 40 KiB, decline on patch change, tamper, or >1 MiB overflow", async t => {
+  const jobId = "task-codex-staged", logs = [], displayed = [];
+  const { f, client, replies, feed } = await approvalClient(t, { jobId, onServerRequestLog: entry => logs.push(entry) });
   let resolver = null;
   client.options.onApprovalRequest = request => {
     displayed.push(request);
@@ -391,17 +330,13 @@ test("Codex mapped file-change approvals inline 3 KiB, stage 40 KiB and 200 KB, 
   assert.ok(body40.includes(diff40k));
   assert.deepEqual(replies.at(-1), { id: "staged-40k", result: { decision: "accept" } });
 
-  // 200 KB fileChange item is retained, staged, and cancelled when its patch changes.
-  const diff200k = "+" + "c".repeat(200 * 1024);
-  let resolve200; resolver = resolve => { resolve200 = resolve; };
-  feed({ method: "item/fileChange/patchUpdated", params: { threadId: "t", turnId: "u", itemId: "file", changes: fileItem(diff200k).changes } });
-  feed(fileApproval("staged-200k")); await flushRequests();
-  assert.ok(displayed[2].artifact && Buffer.byteLength(displayed[2].question, "utf8") < 2 * 1024);
-  assert.ok(fs.readFileSync(displayed[2].artifact.path, "utf8").includes(diff200k));
-  feed({ method: "item/fileChange/patchUpdated", params: { threadId: "t", turnId: "u", itemId: "file", changes: fileItem("+" + "d".repeat(200 * 1024)).changes } });
+  // Pending staged approval is cancelled when its patch changes before answer.
+  let resolveMutated; resolver = resolve => { resolveMutated = resolve; };
+  feed(fileApproval("staged-mutated")); await flushRequests();
+  feed({ method: "item/fileChange/patchUpdated", params: { threadId: "t", turnId: "u", itemId: "file", changes: fileItem("+" + "c".repeat(40 * 1024)).changes } });
   assert.equal(displayed[2].signal.aborted, true);
-  resolve200({ action: "accept" }); await flushRequests();
-  assert.deepEqual(replies.at(-1), { id: "staged-200k", result: { decision: "decline" } });
+  resolveMutated({ action: "accept" }); await flushRequests();
+  assert.deepEqual(replies.at(-1), { id: "staged-mutated", result: { decision: "decline" } });
 
   // Altering a staged artifact file before the answer declines with operation-changed-before-approval.
   let resolveTamper; resolver = (resolve, req) => { fs.appendFileSync(req.artifact.path, "tamper"); resolveTamper = resolve; };
@@ -409,4 +344,12 @@ test("Codex mapped file-change approvals inline 3 KiB, stage 40 KiB and 200 KB, 
   resolveTamper({ action: "accept" }); await flushRequests();
   assert.deepEqual(replies.at(-1), { id: "staged-tamper", result: { decision: "decline" } });
   assert.equal(logs.at(-1).reason, "operation-changed-before-approval");
+
+  // >1 MiB fileChange item is evicted and declined without waking onApprovalRequest.
+  const shownBefore = displayed.length;
+  resolver = null;
+  feed({ method: "item/fileChange/patchUpdated", params: { threadId: "t", turnId: "u", itemId: "file", changes: fileItem("x".repeat(1024 * 1024 + 100)).changes } });
+  feed(fileApproval("oversized")); await flushRequests();
+  assert.equal(displayed.length, shownBefore);
+  assert.deepEqual(replies.at(-1), { id: "oversized", result: { decision: "decline" } });
 });

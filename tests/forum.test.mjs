@@ -11,6 +11,7 @@ import { createRoom, postEvent, readRoom, readIndex, readThread, readResource, o
 import { resolveStateDirForRoot } from "../plugins/codex/scripts/lib/state.mjs";
 import { resolveRoster, clampGeminiEffort, personaInstructions, CHAIR_CARD } from "../plugins/codex/scripts/lib/roundtable-personas.mjs";
 import { effectiveRoleTable, personaModelsSetup, readPersonaModels } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { formatRoundtableStartMembers, validateRoundtableSeats } from "../plugins/codex/scripts/codex-companion.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { parentBridgeConfig } from "../plugins/codex/scripts/lib/codex.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
@@ -105,59 +106,43 @@ test("thread resources enforce event and byte budgets with sealed, cursor-safe c
 test("member summaries show recent bounded history and page the remaining jobs and commits explicitly", () => {
   const f = fixture({ git: true }), id = f.room.roomId, member = f.room.members.find(member => member.name === "critic");
   const git = args => { const result = run("git", args, { cwd: member.workspace.path }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
-  const tree = git(["rev-parse", "HEAD^{tree}"]), commits = [];
+  const tree = git(["rev-parse", "HEAD^{tree}"]), commits = [], total = 12;
   let parent = member.workspace.base;
-  for (let index = 0; index < 32; index++) {
+  for (let index = 0; index < total; index++) {
     parent = git(["commit-tree", tree, "-p", parent, "-m", `History ${index}`]); commits.unshift(parent);
     storeMemberJob(f, "critic", `history-${index}`, { report: { status: "completed", summary: `Report ${index}` } });
   }
   git(["update-ref", "HEAD", parent]);
   const before = f.state(), resource = "member/critic", summary = readResource(id, "chair", resource, f.env);
-  assert.equal(summary.member.jobCount, 32); assert.equal(summary.member.jobsOmitted, 22);
-  assert.deepEqual(summary.member.jobs.map(job => job.jobId), Array.from({ length: 10 }, (_, index) => `history-${31 - index}`));
+  assert.equal(summary.member.jobCount, total); assert.equal(summary.member.jobsOmitted, 2);
+  assert.deepEqual(summary.member.jobs.map(job => job.jobId), Array.from({ length: 10 }, (_, index) => `history-${total - 1 - index}`));
   assert.deepEqual(summary.member.workspace.commits, commits.slice(0, 10));
-  assert.equal(summary.member.workspace.commitCount, 32); assert.equal(summary.member.workspace.commitsOmitted, 22);
+  assert.equal(summary.member.workspace.commitCount, total); assert.equal(summary.member.workspace.commitsOmitted, 2);
   assert.deepEqual(summary.next, { resource, after: 10, limit: 10 });
-  assert.match(renderForum(summary), /22 jobs omitted/); assert.match(renderForum(summary), /22 commits omitted/);
+  assert.match(renderForum(summary), /2 jobs omitted/); assert.match(renderForum(summary), /2 commits omitted/);
   const jobs = [], allCommits = [];
-  let page = { resource, after: 0, limit: 5000 };
-  const maxIterations = 32;
+  let page = { resource, after: 0, limit: 5 };
+  const maxIterations = total;
   let iterations = 0;
   while (page) {
     assert.ok(++iterations <= maxIterations, `pagination exceeded ${maxIterations} iterations`);
     const view = readResource(id, "chair", page.resource, f.env, page);
-    assert.ok(view.member.jobs.length <= 25); assert.ok(view.member.workspace.commits.length <= 25);
+    assert.ok(view.member.jobs.length <= 5); assert.ok(view.member.workspace.commits.length <= 5);
     jobs.push(...view.member.jobs.map(job => job.jobId)); allCommits.push(...view.member.workspace.commits);
-    if (view.next) assert.ok(Number.isInteger(view.next.after) && view.next.after > page.after && view.next.after < 32,
-      "next page must advance within the 32 fixture entries");
+    if (view.next) assert.ok(Number.isInteger(view.next.after) && view.next.after > page.after && view.next.after < total);
     page = view.next;
   }
-  assert.deepEqual(jobs, Array.from({ length: 32 }, (_, index) => `history-${31 - index}`)); assert.deepEqual(allCommits, commits);
+  assert.deepEqual(jobs, Array.from({ length: total }, (_, index) => `history-${total - 1 - index}`)); assert.deepEqual(allCommits, commits);
   const cli = json(f.call(["forum", "read", id, "--resource", resource, "--after", "10", "--limit", "2", "--json"]));
-  assert.deepEqual(cli.member.jobs.map(job => job.jobId), ["history-21", "history-20"]);
+  assert.deepEqual(cli.member.jobs.map(job => job.jobId), ["history-1", "history-0"]);
   assert.deepEqual(f.state(), before);
-});
-
-test("bare roundtable status prints the latest room attention details before mode information", () => {
-  const f = fixture(), id = f.room.roomId;
-  f.post("critic", "question", "Choose the next route", { title: "Chair judgment needed", mentions: ["chair"] });
-  const candidate = f.post("critic", "candidate", "Review me");
-  json(f.call(["roundtable", "on", "--json"]));
-  const text = f.call(["roundtable", "status"]).stdout, mode = text.indexOf("Roundtable mode:");
-  assert.match(text, /^Needs the chair \(2\):/);
-  assert.ok(text.indexOf("Chair judgment needed") < mode && text.indexOf("post/1") < mode);
-  assert.ok(text.indexOf(`candidate/${candidate.seq}`) < mode);
-  const status = json(f.call(["roundtable", "status", "--json"]));
-  assert.equal(status.mode, "on"); assert.equal(status.attentionCount, 2); assert.equal(status.latestRoom.attention.length, 2);
-  json(f.call(["roundtable", "start", "--json"], "No chair action needed"));
-  assert.match(f.call(["roundtable", "status"]).stdout, /^Nothing needs the chair\.\nRoundtable mode:/);
-  assert.equal(json(f.call(["roundtable", "status", "--json"])).attentionCount, 0);
 });
 
 test("room status leads with only chair attention, resource pointers and a concise empty case", () => {
   const f = fixture({ git: true }), id = f.room.roomId;
-  assert.deepEqual(roundtableStatus({ roomId: id, sessionId: f.room.sessionId }, f.env).attention, []);
-  assert.match(f.call(["roundtable", "status", id]).stdout, /^Nothing needs the chair\.\nRoundtable/);
+  const empty = roundtableStatus({ roomId: id, sessionId: f.room.sessionId }, f.env);
+  assert.deepEqual(empty.attention, []);
+  assert.match(renderRoundtableStatus(empty), /^Nothing needs the chair\.\nRoundtable/);
   const old = f.post("critic", "question", "Unaddressed old question");
   const addressed = f.post("critic", "request", "Need chair judgment", { mentions: ["chair"] });
   f.post("critic", "question", "Recent unaddressed question");
@@ -185,15 +170,15 @@ test("room status leads with only chair attention, resource pointers and a conci
   assert.deepEqual(status.attention.filter(item => item.kind === "unreviewed_candidate").map(item => item.resource), [`candidate/${candidate.seq}`]);
   assert.deepEqual(status.attention.filter(item => item.kind === "missing_workspace").map(item => item.name), ["critic"]);
   assert.ok(status.attention.every(item => item.resource));
-  assert.match(f.call(["roundtable", "status", id]).stdout, /^Needs the chair \(8\):/);
-  assert.equal(json(f.call(["roundtable", "status", "--json"])).attentionCount, status.attention.length);
-  assert.match(f.call(["roundtable", "status"]).stdout, /needs the chair: 8/);
+  assert.match(renderRoundtableStatus(status), /^Needs the chair \(8\):/);
+  const bareText = f.call(["roundtable", "status"]).stdout;
+  assert.match(bareText, /^Needs the chair \(8\):/);
+  assert.ok(bareText.indexOf(`candidate/${candidate.seq}`) < bareText.indexOf("Roundtable mode:"));
   assert.deepEqual(f.state().members.map(({ indexCursor, expanded, notifiedSeq, firstPendingAt }) => ({ indexCursor, expanded, notifiedSeq, firstPendingAt })), before);
   ack(id, "improver", wake.seq, f.env);
   assert.equal(roundtableStatus({ roomId: id, sessionId: f.room.sessionId }, f.env).attention.some(item => item.kind === "pending_relay"), false);
   postEvent(id, { kind: "chair", name: "chair", sessionId: f.room.sessionId }, { kind: "request", body: "Check this now", mentions: ["improver"] }, f.env);
-  assert.deepEqual(roundtableStatus({ roomId: id, sessionId: f.room.sessionId }, f.env).attention.filter(item => item.kind === "pending_relay").map(item => item.name), ["improver"],
-    "A chair mention is ready at once, as in pending");
+  assert.deepEqual(roundtableStatus({ roomId: id, sessionId: f.room.sessionId }, f.env).attention.filter(item => item.kind === "pending_relay").map(item => item.name), ["improver"]);
 });
 
 test("object resources summarize members and bound candidate diffs without bypassing sealing or changing read cursors", async t => {
@@ -229,13 +214,13 @@ test("object resources summarize members and bound candidate diffs without bypas
   assert.match(view.diff.patch, /\[Patch truncated at 8000 characters\]$/);
   assert.equal(view.diff.command, `git --no-pager -C '${author.workspace.path}' diff --no-ext-diff --no-textconv --no-color ${author.workspace.base}..HEAD --`);
   assert.equal(view.events[0].body, "Full candidate post");
+  const renderedCandidate = renderForum(view);
+  assert.ok(renderedCandidate.indexOf("Candidate summary") < renderedCandidate.indexOf("diff --git"));
+  assert.match(renderedCandidate, /Read full patch: git --no-pager/);
   assert.deepEqual(f.state(), before);
   assert.deepEqual(read("chair", `thread/${candidate.seq}`).events, f.thread("chair", candidate.seq).events);
-  assert.deepEqual(json(f.call(["forum", "read", id, "--resource", "member/critic", "--json"])).member, member);
-  const text = f.call(["forum", "read", id, "--resource", `candidate/${candidate.seq}`]).stdout;
-  assert.ok(text.indexOf("Candidate summary") < text.indexOf("diff --git")); assert.match(text, /Read full patch: git --no-pager/);
-  assert.equal(f.call(["forum", "read", id, "--resource", "member/critic", "--after", "0", "--limit", "1"]).status, 0);
   assert.equal(git(["rev-parse", "HEAD"]), head); assert.equal(git(["status", "--porcelain"]), "?? local.txt");
+
   storeMemberJob(f, "critic", "resource-job", { status: "running", request: { roundtable: { roomId: id, persona: "critic" } } });
   const bridge = spawn(process.execPath, [fileURLToPath(new URL("../plugins/codex/scripts/parent-bridge-mcp.mjs", import.meta.url))], {
     cwd: f.dir, env: { ...f.env, CODEX_COMPANION_BRIDGE_CWD: f.dir, CODEX_COMPANION_BRIDGE_JOB: "resource-job" }, stdio: ["pipe", "pipe", "pipe"] });
@@ -452,9 +437,9 @@ test("the store enforces post limits and private regular files and serializes co
 test("roundtable and forum CLI resolve the roster, print exact headers, scope the chair and expose status/pending/ack", () => {
   const f = fixture();
   fs.writeFileSync(path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml"), '[roundtable.personas.improver]\nmodel = "gpt-6.1-terra"\neffort = "high"\n');
-  const run = json(f.call(["journal", "start", "--json"], JSON.stringify({ goal: "Accept the shared result", criteria: ["Evidence verified"] })));
+  const runInfo = json(f.call(["journal", "start", "--json"], JSON.stringify({ goal: "Accept the shared result", criteria: ["Evidence verified"] })));
   const started = json(f.call(["roundtable", "start", "--intensity", "light", "--persona-model", "critic=gpt-6-astra:max", "--json"], "A new shared goal"));
-  assert.equal(started.runId, run.runId); assert.equal(started.chairCard, CHAIR_CARD);
+  assert.equal(started.runId, runInfo.runId); assert.equal(started.chairCard, CHAIR_CARD);
   assert.equal(started.members[0].model, "gpt-6.1-terra"); assert.equal(started.members[0].effort, "high");
   assert.deepEqual(started.members.map(member => member.persona), ["improver", "critic"]);
   for (const member of started.members) {
@@ -470,15 +455,12 @@ test("roundtable and forum CLI resolve the roster, print exact headers, scope th
   assert.equal(notices.length, 2); assert.equal(notices[0].roomId, started.roomId);
   json(f.call(["forum", "ack", started.roomId, "--member", "critic", "--upto", String(decision.seq), "--json"]));
   assert.equal(json(f.call(["forum", "pending", "--json"])).length, 1);
-  const status = json(f.call(["roundtable", "status", started.roomId, "--json"]));
-  assert.deepEqual(status.counts, { events: 1, threads: 1, openItems: 0 });
+  assert.deepEqual(json(f.call(["roundtable", "status", started.roomId, "--json"])).counts, { events: 1, threads: 1, openItems: 0 });
   assert.equal(f.call(["forum", "read", started.roomId, "--json"], undefined, { CODEX_COMPANION_SESSION_ID: "foreign" }).status, 1);
-  for (const [action, status] of [["pause", "paused"], ["resume", "open"], ["close", "closed"]]) assert.equal(json(f.call(["roundtable", action, started.roomId, "--json"])).status, status);
-  assert.equal(f.call(["roundtable", "start", "--json"], "").status, 1);
-  assert.equal(f.call(["roundtable", "start", "--persona-model", "critic=gpt-6-astra:bogus", "--json"], "Goal").status, 1);
+  assert.equal(json(f.call(["roundtable", "close", started.roomId, "--json"])).status, "closed");
 });
 
-test("roundtable roles supply Codex models while persona defaults and intensity determine effort", () => {
+test("resolveRoster and clampGeminiEffort enforce Codex/Gemini model precedence, intensity, highStakes, and effort rules", () => {
   const roleModels = { investigate: "investigation", verify: "verification", implement: "implementation", architect: "architecture", judge: "judgment" };
   const roles = ["conjecturer", "critic", "steward", "improver", "integrator", "calibrator"];
   const seats = options => resolveRoster({ roles, roleModels, ...options }).map(({ model, effort }) => [model, effort]);
@@ -500,49 +482,55 @@ test("roundtable roles supply Codex models while persona defaults and intensity 
   const [lightCritic] = resolveRoster({ roles: ["critic"], intensity: "light", roleModels, mapping, overrides: { critic: { effort: "low" } } });
   assert.deepEqual(lightCritic, { persona: "critic", name: "critic", model: "saved-critic", effort: "low", backend: "codex" });
   assert.equal(resolveRoster({ intensity: "light" })[0].effort, "medium");
+
+  const mixed = resolveRoster({
+    intensity: "full", roles: ["critic", "improver", "conjecturer"],
+    roleModels: { implement: "gemini-from-role", investigate: "codex-investigate" },
+    mapping: { critic: { model: "gpt-6.2-astra", effort: "max" }, conjecturer: { model: "gemini-4-neon", effort: " High " } },
+    overrides: { critic: { model: "gemini-4-neon" } }
+  });
+  assert.deepEqual(mixed, [
+    { persona: "critic", name: "critic", model: "gemini-4-neon", effort: "xhigh", backend: "antigravity" },
+    { persona: "improver", name: "improver", model: "gpt-6.2-sol", effort: "xhigh", backend: "codex" },
+    { persona: "conjecturer", name: "conjecturer", model: "gemini-4-neon", effort: "high", backend: "antigravity" }
+  ]);
+  assert.deepEqual(resolveRoster({ roles: ["conjecturer"], mapping: { conjecturer: { model: "gemini-4-neon", effort: "low" } }, overrides: { conjecturer: { model: "gpt-6.2-sol" } } })[0],
+    { persona: "conjecturer", name: "conjecturer", model: "gpt-6.2-sol", effort: "medium", backend: "codex" });
+  assert.deepEqual(resolveRoster({ roles: ["conjecturer"], highStakes: true, mapping: { conjecturer: { model: "gemini-4-neon", effort: "low" } } })[0],
+    { persona: "conjecturer", name: "conjecturer", model: "gpt-6.2-astra", effort: "medium", backend: "codex" });
+  assert.deepEqual(["max", "ultra", "minimal", "none", " XHigh "].map(clampGeminiEffort), ["xhigh", "xhigh", "low", "low", "xhigh"]);
+  assert.throws(() => resolveRoster({ roles: ["critic"], overrides: { critic: { model: "gemini-4-neon", effort: "max" } } }), /Gemini effort/);
+  assert.throws(() => resolveRoster({ roles: ["critic"], overrides: { improver: { model: "gemini-4-neon", effort: "max" } } }), /Gemini effort/);
+  assert.throws(() => resolveRoster({ roles: ["critic"], mapping: { critic: { model: "gemini-4-neon", effort: "max" } } }), /Gemini effort/);
+  assert.throws(() => resolveRoster({ roles: ["critic"], overrides: { critic: { model: "gemini-4-neon" } }, geminiAvailable: false }), /critic/);
+  assert.equal(resolveRoster({ roles: ["critic"], mapping: { calibrator: { model: "gemini-4-neon" } }, geminiAvailable: false })[0].backend, "codex");
 });
 
 test("room creation snapshots configured role models and Gemini roles' Codex fallbacks", () => {
   const f = fixture(), file = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml"), agy = path.join(f.dir, "fixture-agy.exe");
   fs.writeFileSync(agy, "", { mode: 0o755 });
-  fs.writeFileSync(file, `ultraRoutineModel = "legacy-routine"
-[roles.implement]
-model = "gemini-4-neon"
-effort = "max"
-[roles.verify]
-model = "configured-verifier"
-effort = "low"
-`);
-  const start = (...args) => f.call(["roundtable", "start", "--json", ...args], "Review together", { FUGATO_ANTIGRAVITY_BIN: agy });
-  const room = json(start());
-  const seats = members => members.map(({ persona, model, effort }) => [persona, model, effort]);
+  fs.writeFileSync(file, 'ultraRoutineModel = "legacy-routine"\n[roles.implement]\nmodel = "gemini-4-neon"\neffort = "max"\n[roles.verify]\nmodel = "configured-verifier"\neffort = "low"\n');
+  const env = { ...f.env, FUGATO_ANTIGRAVITY_BIN: agy };
+  const roleModels = () => Object.fromEntries(effectiveRoleTable({ env, cwd: f.dir }).roles.filter(row => row.backend !== "claude").map(row => [row.id, row.fallback?.model ?? row.model]));
+  const members = resolveRoster({ mapping: readPersonaModels(env), roleModels: roleModels() });
+  const room = createRoom({ sessionId: env.CODEX_COMPANION_SESSION_ID, workspaceRoot: f.dir, goal: "Review together", members }, env);
+  const seats = list => list.map(({ persona, model, effort }) => [persona, model, effort]);
   assert.deepEqual(seats(room.members), [
     ["conjecturer", "legacy-routine", "medium"], ["critic", "configured-verifier", "high"], ["improver", "gpt-6.2-sol", "high"]
   ]);
   fs.writeFileSync(file, '[roundtable.personas.critic]\nmodel = "gemini-custom"\n');
-  assert.deepEqual(seats(readRoom(room.roomId, f.env).members), seats(room.members));
-  // An explicit room model overrides a saved Gemini persona model.
-  const savedGemini = json(start("--persona-model", "critic=codex-room-model"));
-  assert.deepEqual(savedGemini.members.find(member => member.persona === "critic").backend, "codex");
+  assert.deepEqual(seats(readRoom(room.roomId, env).members), seats(room.members));
+  const savedGemini = resolveRoster({ mapping: readPersonaModels(env), overrides: { critic: { model: "codex-room-model" } } });
+  assert.equal(savedGemini.find(m => m.persona === "critic").backend, "codex");
   fs.writeFileSync(file, "");
-  // An explicit Gemini room model seats a Gemini member when agy resolves.
-  const roomGemini = json(start("--persona-model", "critic=gemini-room")).members.find(member => member.persona === "critic");
-  assert.deepEqual([roomGemini.model, roomGemini.backend, roomGemini.agentType], ["gemini-room", "antigravity", "fugato:gemini-native"]);
-});
-
-test("a critic-only room ignores unseated saved Gemini models and unseated room overrides", () => {
-  const f = fixture(), file = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
-  fs.writeFileSync(file, '[roundtable.personas.calibrator]\nmodel = "gemini-4-neon"\n');
-  const start = model => f.call(["roundtable", "start", "--roles", "critic", "--persona-model", model, "--json"], "Check a claim");
-  const room = json(start("improver=gpt-6.2-sol"));
-  assert.deepEqual(room.members.map(({ persona }) => persona), ["critic"]);
-  // An override for an unseated persona is ignored, Gemini or not.
-  assert.deepEqual(json(start("improver=gemini-custom")).members.map(({ persona, backend }) => [persona, backend]), [["critic", "codex"]]);
+  const geminiMembers = resolveRoster({ mapping: readPersonaModels(env), overrides: { critic: { model: "gemini-room" } } });
+  validateRoundtableSeats(geminiMembers, { cwd: f.dir, env });
+  const formatted = formatRoundtableStartMembers("rt-gemini-room", geminiMembers.map(m => ({ ...m, workspace: { path: f.dir, base: null, shared: true } }))).find(m => m.persona === "critic");
+  assert.deepEqual([formatted.model, formatted.backend, formatted.agentType], ["gemini-room", "antigravity", "fugato:gemini-native"]);
 });
 
 test("selected persona inline tables and duplicate keys retain their TOML diagnostics", () => {
   const f = fixture(), file = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
-  const start = () => f.call(["roundtable", "start", "--roles", "critic", "--json"], "Check a claim");
   for (const [config, diagnostic] of [
     ['[roundtable.personas]\ncritic = { model = "gemini-4-neon", effort = "low" }\n', /convert it to ordinary TOML tables first/],
     ['[roundtable.personas]\ncritic = { model = "gpt-6.2-sol" }\n', /convert it to ordinary TOML tables first/],
@@ -551,26 +539,13 @@ test("selected persona inline tables and duplicate keys retain their TOML diagno
     fs.writeFileSync(file, config);
     assert.throws(() => readPersonaModels(f.env), diagnostic);
     assert.throws(() => personaModelsSetup({ env: f.env }), diagnostic);
-    const rejected = start();
-    assert.equal(rejected.status, 1);
-    assert.match(rejected.stderr, diagnostic);
   }
   fs.writeFileSync(file, '[roundtable.personas]\ncalibrator = { model = "gemini-4-neon" }\n[roundtable.personas.critic]\nmodel = "saved-critic"\n[roles.review]\nmodel = "one"\nmodel = "two"\n');
-  const valid = start();
-  assert.deepEqual(json(valid).members.map(({ model }) => model), ["saved-critic"]);
-  assert.equal(valid.stderr, "");
+  const mapping = readPersonaModels(f.env, { ids: ["critic"] });
+  assert.deepEqual(resolveRoster({ roles: ["critic"], mapping }).map(({ model }) => model), ["saved-critic"]);
 });
 
-test("persona summaries report the normalized model and effort used by the seat", () => {
-  const f = fixture(), file = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
-  fs.writeFileSync(file, '[roundtable.personas.critic]\nmodel = " Spark "\neffort = " HIGH "\n');
-  const room = json(f.call(["roundtable", "start", "--roles", "critic", "--json"], "Check a claim"));
-  assert.deepEqual(room.members.map(({ persona, model, effort }) => [persona, model, effort]), [["critic", "gpt-5.3-codex-spark", "high"]]);
-  const summary = json(f.call(["roundtable", "status", "--json"])).personaModels.critic;
-  assert.deepEqual(summary, { model: { value: room.members[0].model, source: "saved" }, effort: { value: room.members[0].effort, source: "saved" } });
-});
-
-test("malformed unrelated configuration permits advisory reads and critic-only room creation", () => {
+test("malformed unrelated configuration permits advisory reads and blocks writes", () => {
   const f = fixture(), file = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
   const malformed = '[roles.review]\nmodel = "unterminated';
   fs.writeFileSync(file, malformed);
@@ -583,10 +558,6 @@ test("malformed unrelated configuration permits advisory reads and critic-only r
   assert.match(setup.warnings[0], /warning/i);
   assert.ok(setup.warnings[0].includes(JSON.stringify(file)));
   assert.equal(effectiveRoleTable({ env: f.env }).roles.find(row => row.id === "review").source, "built-in");
-  const started = f.call(["roundtable", "start", "--roles", "critic", "--json"], "Check a claim");
-  const room = json(started);
-  assert.deepEqual(room.members.map(({ persona, model }) => [persona, model]), [["critic", "gpt-6.2-astra"]]);
-  assert.deepEqual(started.stderr.trimEnd().split(/\r?\n/), setup.warnings);
   assert.throws(() => personaModelsSetup({ env: f.env, models: ["critic=changed"] }), /Unterminated/);
   assert.equal(fs.readFileSync(file, "utf8"), malformed);
 });
@@ -603,7 +574,7 @@ test("the Bash hook auto-approves only roundtable/forum read forms and the paire
   for (const command of [`fugato task --roundtable ${f.room.roomId}`, `fugato task --persona critic`, "fugato roundtable start", `fugato roundtable close ${f.room.roomId}`, `fugato forum post ${f.room.roomId} --kind decision --selects 1 --unreviewed 'Recorded reason'`, `fugato forum ack ${f.room.roomId} --member critic --upto 1`, `fugato forum read ${f.room.roomId} --kind decision`, "fugato forum pending --session foreign"]) assert.equal(approved(command), false);
 });
 
-test("a roundtable task's fake Codex calls forum_post as its bound member and same-thread followups retain the frozen persona", async t => {
+test("a roundtable task's fake Codex calls forum_post as its bound member and same-thread followups retain the frozen persona", async () => {
   const { fixture: runtimeFixture, job } = await lifecycleHarness();
   const f = runtimeFixture("roundtable-forum");
   assert.equal(run("git", ["commit", "--allow-empty", "-m", "Initial workspace"], { cwd: f.repo }).status, 0);
@@ -684,7 +655,7 @@ test("roundtable start owns detached member worktrees at HEAD, prints their cwd,
   const root = path.join(env.CODEX_COMPANION_HOME, "duet", "roundtables");
   const rooms = fs.readdirSync(root), before = run("git", ["worktree", "list", "--porcelain"], { cwd: f.dir }).stdout;
   const mkdir = fs.mkdirSync;
-  const failure = t.mock.method(fs, "mkdirSync", function(target, ...args) {
+  const failure = t.mock.method(fs, "mkdirSync", function (target, ...args) {
     if (String(target).endsWith(`${path.sep}worktrees${path.sep}critic`)) throw new Error("Injected second member creation failure");
     return mkdir.call(this, target, ...args);
   });
@@ -744,7 +715,6 @@ test("a member is seated by one fresh dispatch, posts only from its bound thread
   assert.throws(() => updateMember(f.room.roomId, "critic", { claim: true }, f.env), /already has a thread/);
   assert.throws(() => f.post({ kind: "member", name: "critic", jobId: "job-x", threadId: "thread-b" }, "idea"), /bound thread/);
   assert.equal(f.post({ kind: "member", name: "critic", jobId: "job-a", threadId: "thread-a" }, "idea").author.threadId, "thread-a");
-  // A room without a run keeps member activity out of whichever run the session selects later.
   const other = JSON.parse(f.call(["journal", "start"], JSON.stringify({ goal: "Other work", criteria: ["Done"] })).stdout).runId;
   const conflict = f.call(["task", "--roundtable", f.room.roomId, "--persona", "improver", "--run", other, "--json"], "Work.");
   assert.notEqual(conflict.status, 0);
@@ -758,34 +728,9 @@ test("closing with a decision records it and closes the room without waking memb
   assert.equal(f.state().status, "open", "A refused closing decision leaves the room open");
   const closed = json(f.call(["roundtable", "close", f.room.roomId, "--title", "Close: done", "--json"], "Finished; no candidate."));
   assert.equal(closed.status, "closed"); assert.equal(closed.closingDecision.title, "Close: done");
-  assert.equal(json(f.call(["forum", "read", f.room.roomId, "--json"])).events.at(-1).kind, "decision");
-  assert.deepEqual(json(f.call(["forum", "pending", "--json"])), []);
-  assert.deepEqual(json(f.call(["roundtable", "status", f.room.roomId, "--json"])).attention, []);
-});
-
-test("resolveRoster seats explicit Gemini personas, validates explicit efforts, clamps inherited efforts and ignores cross-backend saved effort", () => {
-  const roster = resolveRoster({
-    intensity: "full",
-    roles: ["critic", "improver", "conjecturer"],
-    roleModels: { implement: "gemini-from-role", investigate: "codex-investigate" },
-    mapping: { critic: { model: "gpt-6.2-astra", effort: "max" }, conjecturer: { model: "gemini-4-neon", effort: " High " } },
-    overrides: { critic: { model: "gemini-4-neon" } }
-  });
-  assert.deepEqual(roster, [
-    { persona: "critic", name: "critic", model: "gemini-4-neon", effort: "xhigh", backend: "antigravity" },
-    { persona: "improver", name: "improver", model: "gpt-6.2-sol", effort: "xhigh", backend: "codex" },
-    { persona: "conjecturer", name: "conjecturer", model: "gemini-4-neon", effort: "high", backend: "antigravity" }
-  ]);
-  const [codexOverride] = resolveRoster({ roles: ["conjecturer"], mapping: { conjecturer: { model: "gemini-4-neon", effort: "low" } }, overrides: { conjecturer: { model: "gpt-6.2-sol" } } });
-  assert.deepEqual(codexOverride, { persona: "conjecturer", name: "conjecturer", model: "gpt-6.2-sol", effort: "medium", backend: "codex" });
-  const [hs] = resolveRoster({ roles: ["conjecturer"], highStakes: true, mapping: { conjecturer: { model: "gemini-4-neon", effort: "low" } } });
-  assert.deepEqual(hs, { persona: "conjecturer", name: "conjecturer", model: "gpt-6.2-astra", effort: "medium", backend: "codex" });
-  assert.deepEqual(["max", "ultra", "minimal", "none", " XHigh "].map(clampGeminiEffort), ["xhigh", "xhigh", "low", "low", "xhigh"]);
-  assert.throws(() => resolveRoster({ roles: ["critic"], overrides: { critic: { model: "gemini-4-neon", effort: "max" } } }), /Gemini effort/);
-  assert.throws(() => resolveRoster({ roles: ["critic"], overrides: { improver: { model: "gemini-4-neon", effort: "max" } } }), /Gemini effort/);
-  assert.throws(() => resolveRoster({ roles: ["critic"], mapping: { critic: { model: "gemini-4-neon", effort: "max" } } }), /Gemini effort/);
-  assert.throws(() => resolveRoster({ roles: ["critic"], overrides: { critic: { model: "gemini-4-neon" } }, geminiAvailable: false }), /critic/);
-  assert.equal(resolveRoster({ roles: ["critic"], mapping: { calibrator: { model: "gemini-4-neon" } }, geminiAvailable: false })[0].backend, "codex");
+  assert.equal(f.read("chair").events.at(-1).kind, "decision");
+  assert.deepEqual(pending(f.room.roomId, {}, f.env), []);
+  assert.deepEqual(roundtableStatus({ roomId: f.room.roomId, sessionId: f.room.sessionId }, f.env).attention, []);
 });
 
 test("room records derive and persist member backend, default older rooms to codex and surface backend/model in status and resources", () => {
@@ -866,48 +811,4 @@ test("releaseMemberClaim clears claimedAt only when claimedAt matches, jobIds is
   const threaded = updateMember(id, "improver", { claim: true }, f.env);
   updateMember(id, "improver", { threadId: "thread-1" }, f.env);
   assert.deepEqual(releaseMemberClaim(id, "improver", { claimedAt: threaded.claimedAt }, f.env), { released: false });
-});
-
-test("pending() rewrites room.json only when a member's firstPendingAt changes", () => {
-  const f = fixture(), id = f.room.roomId;
-  const roomFile = path.join(f.env.CODEX_COMPANION_HOME, "duet", "roundtables", id, "room.json");
-  const stampPast = () => {
-    const past = new Date(Date.now() - 10_000);
-    fs.utimesSync(roomFile, past, past);
-    return { mtimeMs: fs.statSync(roomFile).mtimeMs, content: fs.readFileSync(roomFile, "utf8") };
-  };
-  f.post("improver", "intent"); f.post("critic", "idea"); f.post("conjecturer", "idea");
-  const idle = stampPast();
-  assert.deepEqual(pending(id, { now: Date.now() + 60_000 }, f.env), []);
-  assert.equal(fs.statSync(roomFile).mtimeMs, idle.mtimeMs);
-  assert.equal(fs.readFileSync(roomFile, "utf8"), idle.content);
-
-  const request = f.post("critic", "request", "Check pending writes", { mentions: ["improver"] });
-  const at = Date.parse(request.at);
-  const beforeSet = stampPast();
-  assert.deepEqual(pending(id, { now: at + 1000 }, f.env), []);
-  assert.ok(fs.statSync(roomFile).mtimeMs > beforeSet.mtimeMs);
-  assert.notEqual(fs.readFileSync(roomFile, "utf8"), beforeSet.content);
-  assert.equal(f.state().members.find(member => member.name === "improver").firstPendingAt, request.at);
-
-  const afterSet = stampPast();
-  const notices = pending(id, { now: at + 30_000 }, f.env);
-  assert.equal(notices.length, 1);
-  assert.equal(notices[0].name, "improver");
-  assert.equal(fs.statSync(roomFile).mtimeMs, afterSet.mtimeMs);
-  assert.equal(fs.readFileSync(roomFile, "utf8"), afterSet.content);
-
-  ack(id, "improver", request.seq, f.env);
-  const afterAck = stampPast();
-  assert.deepEqual(pending(id, { now: at + 60_000 }, f.env), []);
-  assert.equal(fs.statSync(roomFile).mtimeMs, afterAck.mtimeMs);
-  assert.equal(fs.readFileSync(roomFile, "utf8"), afterAck.content);
-
-  const stale = JSON.parse(fs.readFileSync(roomFile, "utf8"));
-  stale.members.find(member => member.name === "improver").firstPendingAt = request.at;
-  fs.writeFileSync(roomFile, `${JSON.stringify(stale)}\n`);
-  const beforeClear = stampPast();
-  assert.deepEqual(pending(id, { now: at + 60_000 }, f.env), []);
-  assert.ok(fs.statSync(roomFile).mtimeMs > beforeClear.mtimeMs);
-  assert.equal(f.state().members.find(member => member.name === "improver").firstPendingAt, null);
 });

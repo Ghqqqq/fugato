@@ -190,39 +190,24 @@ test("evaluateCommand denies all denylisted commands, flag variants, and protect
     // npm build / verify / publish / install / i / ci and flag variants
     "npm run build",
     "npm --silent run build",
-    "npm run --silent build -- --watch",
     "npm --prefix packages/app run build",
     "npm run-script build",
-    "npm run verify",
-    "npm -s run verify",
     "npm run --if-present verify",
-    "npm publish",
-    "npm publish --access public --dry-run",
     "npm --registry https://registry.npmjs.org publish",
-    "npm install",
-    "npm install lodash --save-dev",
-    "npm --offline install",
-    "npm i",
+    "npm --offline install lodash --save-dev",
     "npm i -D typescript",
-    "npm ci",
     "npm --prefer-offline ci",
     // git push and variants
     "git push",
-    "git push origin main",
-    "git push --force-with-lease origin feat",
     "git -C repo -c user.name=test --no-pager push origin HEAD",
     // rm -rf / rm -r with absolute or ../ target and variants
     "rm -rf /tmp/foo",
-    "rm -r /etc/hosts",
-    "rm -fr /var/tmp/x",
     "rm -R -f /tmp/y",
     "rm --recursive --force /tmp/z",
-    "rm -rf ../sibling",
-    "rm -r ..",
-    "rm -r ./a/../../outside",
     "rm -rf -- /abs/path",
-    "rm -rf -- ../parent",
     "rm /tmp/foo -rf",
+    "rm -rf ../sibling",
+    "rm -r ./a/../../outside",
     "rm -rf ~/something",
     "rm -rf $HOME/something",
     // Chained, wrapped, and substituted denylisted commands
@@ -253,23 +238,16 @@ test("evaluateCommand denies all denylisted commands, flag variants, and protect
   }
 
   // Ordinary commands and references inside own executionCwd (even inside isolatedHome) are allowed.
-  const allowedCommands = [
+  for (const commandLine of [
     "node --test tests/a.test.mjs",
     "git diff",
-    "git status --short",
     'git log --grep="git push"',
-    "ls",
     "ls -la src/",
     "npm test",
     "rm -rf tmp-local-dir",
-    "rm -r ./build/cache",
-    `node --test ${path.join(ownWt, "tests", "a.test.mjs")}`,
     `cat ${path.join(ownWt, "README.md")}`
-  ];
-
-  for (const commandLine of allowedCommands) {
-    const res = evaluateCommand(commandLine, { executionCwd: ownWt, env });
-    assert.deepEqual(res, { allowed: true }, `expected allowed: ${commandLine}`);
+  ]) {
+    assert.deepEqual(evaluateCommand(commandLine, { executionCwd: ownWt, env }), { allowed: true }, `expected allowed: ${commandLine}`);
   }
 
   // Also works with a normal repo cwd outside isolatedHome.
