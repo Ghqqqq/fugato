@@ -166,7 +166,7 @@ export function eventItem(event: CodexLiveEvent, job: CodexLiveJob, now: number)
     case 'dynamicToolCall': {
       const name = [event.server, event.tool || 'unknown'].filter(Boolean).join('.');
       return { ...base, rowKind: event.tool === 'ask_parent' ? 'question' : 'action', title: event.tool === 'ask_parent'
-        ? `? asks Claude · ${event.questionText?.split('\n')[0] ?? 'Waiting for a question record'}` : name,
+        ? `? asks Claude · ${event.questionText ?? 'Waiting for a question record'}` : name,
         action: { verb: 'call', args: name }, results: [result,
           ...(event.questionText === undefined ? [] : [{ text: event.questionText, color: 'warning' as const },
             ...(event.answer === undefined ? [] : [{ text: event.answer, color: 'subtle' as const }])])] };
@@ -234,11 +234,11 @@ export function feedItems(job: CodexLiveJob | CodexLiveSession, now: number): Fe
     const projected = activity.map(event => ({ ...eventItem(event, turn, now),
       ...(closing.has(event.seq) ? { final: [turn.status, turn.finalStatus].some(status => ['failed', 'blocked'].includes(status)) ? 'error' as const : 'success' as const } : {}) }));
     const items = [headerItem(turn, now), ...prompt, ...exploredItems(projected)];
-    if (turn.id === ownerId && jobLifecycle(turn).active && turn.question) items.push({ key: 'pending-question', title: `? asks Claude · ${turn.question.text.split('\n')[0]}`, rowKind: 'question', color: 'warning',
+    if (turn.id === ownerId && jobLifecycle(turn).active && turn.question) items.push({ key: 'pending-question', title: `? asks Claude · ${turn.question.text}`, rowKind: 'question', color: 'warning',
       results: [{ text: turn.question.text, color: 'subtle' },
         ...turn.question.options.map((option, i): ResultLine => ({ text: `${i + 1}. ${option}`, color: 'subtle' }))] });
     if (jobLifecycle(turn).finished && turn.status === 'needs_input' && turn.terminalQuestion) items.push({
-      key: 'terminal-question', title: `? asks Claude · ${turn.terminalQuestion.split('\n')[0]}`, rowKind: 'question', color: 'warning', results: [{ text: turn.terminalQuestion, color: 'subtle' }] });
+      key: 'terminal-question', title: `? asks Claude · ${turn.terminalQuestion}`, rowKind: 'question', color: 'warning', results: [{ text: turn.terminalQuestion, color: 'subtle' }] });
     if (detailed && turn.detailsLoaded === false && !turn.detailsUnavailable) items.push({ key: 'loading', title: 'Loading transcript…', color: 'subtle', results: [] });
     return turn.threadId?.trim() ? items.map(item => ({ ...item, key: turnKey(item.key, turn.id) })) : items;
   })];
@@ -246,7 +246,7 @@ export function feedItems(job: CodexLiveJob | CodexLiveSession, now: number): Fe
 
 export type Span = { text: string; color?: ThemeKey; bold?: boolean; italic?: boolean; dim?: boolean; start?: number; end?: number };
 export type FeedLine = { key: string; spans: Span[]; source?: string; start?: number; end?: number; togglePromptId?: string; togglePostId?: string };
-export type FeedLines = FeedLine[] & { sources?: Record<string, string> };
+export type FeedLines = FeedLine[] & { sources?: Record<string, string>; lastPostSeq?: number };
 
 function clipLines(lines: FeedLines, columns: number): FeedLines {
   for (const line of lines) line.spans = clipSpans(line.spans, columns);
@@ -579,10 +579,15 @@ export function feedLines(job: CodexLiveJob | ForumRoom, now: number, columns: n
       continue;
     }
     sources[source] = item.title;
-    const spans: Span[] = item.action && action ? actionSpans(item, columns) : item.header
-      ? clipSpans([{ text: item.header.name, bold: true }, { text: item.header.detail, color: 'subtle' }], columns)
-      : [{ text: fit(item.title, columns), color: kind === 'question' ? 'warning' : item.color }];
-    lines.push({ key: `${item.key}-body-0`, source, start: 0, end: item.title.length, spans });
+    if (kind === 'question') {
+      laid(wrapSpans([{ text: item.title, color: 'warning' }], columns)).forEach((row, i) =>
+        lines.push({ key: `${item.key}-body-${i}`, source, ...row }));
+    } else {
+      const spans: Span[] = item.action && action ? actionSpans(item, columns) : item.header
+        ? clipSpans([{ text: item.header.name, bold: true }, { text: item.header.detail, color: 'subtle' }], columns)
+        : [{ text: fit(item.title, columns), color: item.color }];
+      lines.push({ key: `${item.key}-body-0`, source, start: 0, end: item.title.length, spans });
+    }
     // Questions and notices may carry content; tool completion rows never do.
     const results = kind === 'question' ? item.action ? item.results.slice(2).map(result => ({ ...result, text: `↳ answered · ${result.text}`, color: 'subtle' as const })) : item.results.slice(1)
       : action ? [] : item.results;
@@ -748,7 +753,8 @@ function hash(text: string): number {
   return n >>> 0;
 }
 function snapshot(lines: FeedLines): NonNullable<CodexLiveFeedView['seenItems']> {
-  return Object.fromEntries(Object.entries(lines.sources ?? {}).filter(([key]) => !key.startsWith('job-header'))
+  return Object.fromEntries(Object.entries(lines.sources ?? {}).filter(([key]) =>
+    !key.startsWith('job-header') && !(lines.lastPostSeq !== undefined && key.startsWith('post:')))
     .map(([key, text]) => [key, { length: text.length, hash: hash(text) }]));
 }
 export function normalizeFeed(lines: FeedLines, rows: number, view?: CodexLiveFeedView): CodexLiveFeedView {
@@ -764,6 +770,7 @@ export function normalizeFeed(lines: FeedLines, rows: number, view?: CodexLiveFe
   return { ...view, feedOffset, following, keepStopped: following ? undefined : view?.keepStopped,
     rows, seenLines: following ? lines.length : view?.seenLines ?? lines.length,
     seenItems: following ? undefined : view?.seenItems ?? snapshot(lines),
+    seenPostSeq: following ? undefined : view?.seenPostSeq ?? (view?.seenItems ? undefined : lines.lastPostSeq),
     anchor: line?.source ? { source: line.source, offset: line.start ?? 0 } : undefined };
 }
 export function feedWindow(lines: FeedLines, rows: number, view?: CodexLiveFeedView) {
@@ -774,6 +781,9 @@ export function feedWindow(lines: FeedLines, rows: number, view?: CodexLiveFeedV
     hash((sources[key] ?? '').slice(0, item.length)) === item.hash]));
   const newLines = normalized.following ? 0 : lines.filter(line => {
     if (!line.source || line.source.startsWith('job-header')) return false;
+    if (normalized.seenPostSeq !== undefined && line.source.startsWith('post:')) {
+      return Number(line.source.slice(5, line.source.indexOf('-'))) > normalized.seenPostSeq;
+    }
     const previous = seen[line.source];
     return !previous || !known.get(line.source) || (line.end ?? 0) > previous.length;
   }).length;
@@ -788,7 +798,7 @@ export function scrollFeed(lines: FeedLines, rows: number, view: CodexLiveFeedVi
   const delta = !wheel && Math.abs(by) === bodyRows ? Math.sign(by) * rows : by;
   const feedOffset = end ? (by < 0 ? 0 : bottom) : Math.max(0, Math.min(bottom, current.feedOffset + delta));
   return normalizeFeed(lines, rows, { ...current, anchor: undefined, keepStopped: undefined, feedOffset, following: feedOffset === bottom,
-    seenItems: current.following ? snapshot(lines) : current.seenItems, seenLines: current.following ? lines.length : current.seenLines });
+    seenItems: current.following ? undefined : current.seenItems, seenLines: current.following ? lines.length : current.seenLines });
 }
 export function reconcileFeed(previous: CodexLiveJob, job: CodexLiveJob, view: CodexLiveFeedView, now: number): CodexLiveFeedView {
   const columns = view.columns ?? 60;
@@ -823,7 +833,8 @@ function expandFeed(job: CodexLiveJob | ForumRoom, now: number, columns: number,
   // Freeze the current top source/character offset even when following the end.
   // normalizeFeed resolves that same anchor after reflow, like scrolling/polls.
   const next = { ...before, expandedPromptIds: expandedPromptIds.slice(-EXPANDED_ID_LIMIT), following: false,
-    keepStopped: keepStopped || undefined, seenItems: before.seenItems ?? snapshot(lines), columns };
+    keepStopped: keepStopped || undefined, seenItems: before.seenItems ?? snapshot(lines),
+    seenPostSeq: before.seenPostSeq ?? (before.seenItems ? undefined : lines.lastPostSeq), columns };
   // A collapsed body's anchor moves to that post's stable title row.
   const post = 'roomId' in job && next.anchor?.source.match(/^(post:\d+)-(?:body|refs|gap)$/)?.[1];
   if (post && !next.expandedPromptIds.includes(post)) next.anchor = { source: `${post}-title`, offset: 0 };
@@ -968,6 +979,7 @@ export function forumRow(room: ForumRoom, selected: boolean, columns: number) {
 
 function forumFeedLines(room: ForumRoom, now: number, columns: number, view?: CodexLiveFeedView): FeedLines {
   const lines: FeedLines = [];
+  lines.lastPostSeq = room.posts?.at(-1)?.seq ?? 0;
   const sources: Record<string, string> = {};
   const notice = (key: string, text: string) => {
     sources[key] = text;

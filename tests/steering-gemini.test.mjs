@@ -702,10 +702,19 @@ test("end-to-end Gemini turn drains mid-turn steer at bridge boundary and report
   assert.ok(launchA.jobId);
   await waitForCondition(() => fA.stored(launchA.jobId).turnId && fA.stored(launchA.jobId).turnSubmission, "Gemini turn A submitted", 15_000);
 
-  const steerStart = Date.now();
-  const steerCli = fA.call(["steer", launchA.jobId, "--delivery-id", "e2e-bridge-1", "--owner", launchA.ownerId], "Focus on edge cases now.");
+  const readLog = path.join(fA.dir, "inbox-reads"), probe = path.join(fA.dir, "count-reads.cjs");
+  fs.writeFileSync(probe, `
+    const fs = require("node:fs"), read = fs.readFileSync;
+    fs.readFileSync = function(file, ...args) {
+      if (String(file).endsWith(".steering.json")) fs.appendFileSync(${JSON.stringify(readLog)}, "read\\n");
+      return read.call(this, file, ...args);
+    };
+  `);
+  const steerCli = spawnSync(process.execPath, ["--require", probe, companionScript, "steer", launchA.jobId,
+    "--delivery-id", "e2e-bridge-1", "--owner", launchA.ownerId], { cwd: fA.repo, env: fA.env,
+    input: "Focus on edge cases now.", encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
   assert.equal(steerCli.status, 0, steerCli.stderr + steerCli.stdout);
-  assert.ok(Date.now() - steerStart < 3000, "CLI steer on running Gemini job must return immediately without 6s poll");
+  assert.equal(fs.readFileSync(readLog, "utf8"), "read\n", "CLI steer reads the inbox once to enqueue and returns without polling");
   assert.deepEqual(JSON.parse(steerCli.stdout), {
     jobId: launchA.jobId, deliveryId: "e2e-bridge-1", status: "queued", fallback: false, reason: null
   });

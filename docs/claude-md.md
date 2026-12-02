@@ -29,13 +29,13 @@ keep Codex discovery enabled. See
 ## Optional policy
 
 For orchestration in every fresh session without a CLAUDE.md, use
-`fugato setup --default-mode pair` (or `ultra` / `duel`). See
+`fugato setup --default-mode pair` (or `ultra`, `duel`, `roundtable`). See
 [Default orchestration mode](configuration.md#default-orchestration-mode).
 
 ```markdown
 ## Codex-Claude collaboration
 
-- Explicit user instructions and active ultra, pair or duel reminders and
+- Explicit user instructions and active ultra, pair, duel or roundtable reminders and
   protocols take precedence over this policy.
 - Outside an orchestration mode, use Fugato naturally for substantive tasks that
   benefit from independent investigation, implementation or review. Handle simple

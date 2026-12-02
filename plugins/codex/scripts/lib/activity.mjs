@@ -4,6 +4,22 @@ import { cleanDisplayText } from "./display-text.mjs";
 
 export const ACTIVITY_RETAINED_MAX = 500;
 export const ACTIVITY_PENDING_MAX = 100;
+const LATEST_PLAN_STEPS = 512;
+
+// Keep full small plans. Large historical snapshots only need their progress
+// counts and current step; the newest snapshot keeps a bounded list of labels.
+function limitPlan(event, limit) {
+  if (event.type !== "plan" || !Array.isArray(event.steps) || event.steps.length <= limit) return event;
+  const statuses = event.statuses ?? [];
+  const completedSteps = event.completedSteps ?? statuses.filter(status => status === "completed").length;
+  let current = statuses.indexOf("inProgress");
+  if (current < 0) current = statuses.findIndex(status => status !== "completed");
+  const indices = limit === 1 ? [current < 0 ? event.steps.length - 1 : current]
+    : Array.from({ length: limit }, (_, i) => i);
+  if (current >= limit) indices[indices.length - 1] = current;
+  return { ...event, totalSteps: event.totalSteps ?? event.steps.length, completedSteps,
+    steps: indices.map(i => event.steps[i]), statuses: indices.map(i => statuses[i]) };
+}
 
 function countToolUses(events, pending) {
   let count = 0;
@@ -101,8 +117,16 @@ export function appendActivity(stored, events, at = new Date().toISOString()) {
         return { ...current, autoAllowed: current.autoAllowed + autoAllowedDelta, autoDenied: current.autoDenied + autoDeniedDelta };
       })() }
     : {};
+  const activity = [...retained, ...appended].slice(-ACTIVITY_RETAINED_MAX);
+  let latestPlan = true;
+  for (let i = activity.length - 1; i >= 0; i--) {
+    const event = activity[i];
+    if (event.type !== "plan") continue;
+    if (latestPlan || event.steps?.length > 16) activity[i] = limitPlan(event, latestPlan ? LATEST_PLAN_STEPS : 1);
+    latestPlan = false;
+  }
   return {
-    activity: [...retained, ...appended].slice(-ACTIVITY_RETAINED_MAX),
+    activity,
     activitySeq: seq + appended.length,
     activityTotals: { events: totals.events + appended.length, toolUses: totals.toolUses + countToolUses(appended, pending) },
     activityPendingTools: pending,
@@ -320,10 +344,10 @@ export function formatActivity(event, options = {}) {
     }
     case "plan": {
       const steps = event.steps ?? [], statuses = event.statuses ?? [];
-      const done = steps.filter((_, i) => statuses[i] === "completed").length;
+      const done = event.completedSteps ?? steps.filter((_, i) => statuses[i] === "completed").length;
       const active = steps.findIndex((_, i) => statuses[i] === "inProgress");
       const current = active < 0 ? steps.findIndex((_, i) => statuses[i] !== "completed") : active;
-      detail = `Update Todos · ${done}/${steps.length}${current < 0 ? "" : ` · ${steps[current]}`}`;
+      detail = `Update Todos · ${done}/${event.totalSteps ?? steps.length}${current < 0 ? "" : ` · ${steps[current]}`}`;
       break;
     }
     default: detail = "Activity";

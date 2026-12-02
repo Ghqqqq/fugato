@@ -35,11 +35,9 @@ function emitDecision(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
-function logNote(message) {
-  if (!message) {
-    return;
-  }
-  process.stderr.write(`${message}\n`);
+function emitNotes(...notes) {
+  const systemMessage = notes.filter(Boolean).join("\n");
+  if (systemMessage) emitDecision({ systemMessage });
 }
 
 function filterJobsForCurrentSession(jobs, input = {}) {
@@ -123,7 +121,7 @@ function parseStopReviewOutput(rawOutput, jobId) {
   }
 
   const firstLine = text.split(/\r?\n/, 1)[0].trim();
-  if (firstLine.startsWith("ALLOW:")) {
+  if (firstLine.startsWith("ALLOW:") && firstLine.slice("ALLOW:".length).trim()) {
     return { ok: true, reason: null };
   }
   if (firstLine.startsWith("BLOCK:") && firstLine.slice("BLOCK:".length).trim()) {
@@ -208,13 +206,12 @@ async function main() {
     : null;
 
   if (!config.stopReviewGate) {
-    logNote(runningTaskNote);
+    emitNotes(runningTaskNote);
     return;
   }
 
   if (input.stop_hook_active === true) {
-    logNote("A Codex stop-time review already ran for this turn. Changes made afterwards are not re-reviewed automatically. Run /fugato:review --wait to review them.");
-    logNote(runningTaskNote);
+    emitNotes("A Codex stop-time review already ran for this turn. Changes made afterwards are not re-reviewed automatically. Run /fugato:review --wait to review them.", runningTaskNote);
     return;
   }
 
@@ -230,20 +227,18 @@ async function main() {
     return isRunningWriter({ ...job, ...stored });
   });
   if (writer) {
-    logNote(`Skipping Codex stop-time review: writable task ${writer.id} is still running in this workspace.`);
+    emitNotes(`Skipping Codex stop-time review: writable task ${writer.id} is still running in this workspace.`);
     return;
   }
 
   if (isCleanWorkspace(workspaceRoot)) {
-    logNote("Skipping Codex stop-time review: no workspace changes.");
-    logNote(runningTaskNote);
+    emitNotes("Skipping Codex stop-time review: no workspace changes.", runningTaskNote);
     return;
   }
 
   const setupNote = buildSetupNote(cwd);
   if (setupNote) {
-    logNote(setupNote);
-    logNote(runningTaskNote);
+    emitNotes(setupNote, runningTaskNote);
     return;
   }
 
@@ -256,10 +251,7 @@ async function main() {
     return;
   }
 
-  if (!review.ok) {
-    logNote(review.reason);
-  }
-  logNote(runningTaskNote);
+  emitNotes(review.ok ? null : review.reason, runningTaskNote);
 }
 
 try {

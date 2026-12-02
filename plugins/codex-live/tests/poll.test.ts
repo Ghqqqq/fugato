@@ -1,9 +1,9 @@
 import { test, expect, mock } from 'claude-code/testing';
 import type { EngineInterface, On, PaneOpenArgs, UiScrollArgs } from 'claude-code';
 import { ATTENTION_SESSION_LIMIT, attention, attentionCounts, boundState, clearFinished, elapsed, usageLines, validView, visibleJobs, visibleSessions } from '../hooks/model';
-import { feedItems, feedLines, feedWindow, jobRow, jobRowColor, normalizeFeed, scrollFeed, selectedJob, footerLayout, tableRow, width } from '../hooks/layout';
+import { feedItems, feedLines, feedWindow, jobRow, jobRowColor, normalizeFeed, scrollFeed, selectedJob, footerLayout, tableRow, timelineAxis, timelineSpans, width } from '../hooks/layout';
 import { createPoller } from '../hooks/poll';
-import { writeView } from '../hooks/runtime';
+import { viewports, writeView } from '../hooks/runtime';
 import type { CodexLiveState } from '../types';
 
 const epoch = Date.parse('2026-10-18T00:00:00.000Z');
@@ -22,6 +22,7 @@ function fixture(on: On, failure: () => string | undefined = () => undefined) {
   const writes: CodexLiveState[] = [];
   let open = false;
   let session = 'session-a';
+  let observeRead: ((path: string) => void) | undefined;
   on('session.start', ($, e) => ({ cwd: e.cwd }));
   on('session.id', () => ({ value: session }));
   on('command.register', ($, e) => ({ value: { command: e.name } }));
@@ -50,6 +51,7 @@ function fixture(on: On, failure: () => string | undefined = () => undefined) {
   });
   on('fs.read', ($, e) => {
     reads.push(e.path);
+    observeRead?.(e.path);
     if (errors.has(e.path)) return { deny: errors.get(e.path)! };
     const file = files.get(e.path);
     return file ? { value: file.text } : { deny: 'File unreadable' };
@@ -72,6 +74,7 @@ function fixture(on: On, failure: () => string | undefined = () => undefined) {
     }) });
   }
   return { clock, files, errors, reads, stats, lists, opens, statuses, writes, add,
+    onRead: (observer: (path: string) => void) => { observeRead = observer; },
     close: () => { open = false; }, switchSession: () => { session = 'session-b'; },
     latest: () => writes[writes.length - 1],
   };
@@ -221,21 +224,23 @@ test('Codex usage replaces per-job snapshots across polls, follow-ups, retention
   expect(f.forbidden).toEqual([]);
 });
 
-test('a person can focus a named native agent through the shared job mapping', async ($, on) => {
+test('LIVE-2 a person can focus a cleared native conversation through the original job mapping', async ($, on) => {
   const f = fixture(on);
   f.add('old', 'completed', -2); f.add('follow-up', 'completed', -1); f.add('other', 'running');
   for (const id of ['old', 'follow-up']) patchJob(f.files, id, { threadId: 'codex-thread', completedAt: created(epoch - 1000) });
   on('state.get', { plugin: 'fugato', key: 'nativeAgents' }, () => ({ value: { value: {
-    'agent-1': { name: 'Ada', jobId: 'follow-up', threadId: 'codex-thread', workspace: '/workspace', model: 'gpt-6-astra' },
+    'agent-1': { name: 'Ada', jobId: 'old', threadId: 'codex-thread', workspace: '/workspace', model: 'gpt-6-astra' },
+    'agent-2': { name: 'Unavailable', jobId: 'gone', threadId: 'irrelevant', workspace: '/workspace', model: 'gpt-6-astra' },
+    'agent-3': { name: 'Owner', jobId: 'follow-up', threadId: 'codex-thread', workspace: '/workspace', model: 'gpt-6-astra' },
   }, version: 1 } }));
   await $.session.start(start);
   await f.clock.advance(1000);
   await writeView($, state => clearFinished(state, epoch));
   const command = { command: 'fugato-live', args: 'Ada', origin: { kind: 'composer' as const },
     presentation: { isFullscreen: false, columns: 56 } };
-  await $.command.run(command);
+  expect((await $.command.run(command)).text).toBe('Fugato pane opened.');
   expect(f.opens.at(-1)).toMatchObject({ id: 'fugato-live', focus: true });
-  expect(f.latest()?.selectedId).toBe('thread:codex-thread');
+  expect(f.latest()?.selectedId).toBe('codex:thread:codex-thread');
   expect(selectedJob(f.latest()!)?.turns.map(job => job.id)).toEqual(['old', 'follow-up']);
   const ui = await $.ui.mount({ plugin: 'fugato-live', surface: 'terminal', component: 'Pane', requestId: 'fugato-live', props: historyPane });
   expect((await ui.find({ key: 'transcript' }))?.text).toContain('Working');
@@ -248,6 +253,9 @@ test('a person can focus a named native agent through the shared job mapping', a
   // Calls made by a plugin have a host-stamped plugin origin.
   await $.command.run({ ...command, origin: { kind: 'plugin', name: 'example' } });
   expect(f.opens.length).toBe(count + 1);
+  expect((await $.command.run({ ...command, args: 'Unavailable' })).text).toBe('Fugato activity could not be selected.');
+  expect((await $.command.run({ ...command, args: 'Owner' })).text).toBe('Fugato pane opened.');
+  expect(f.latest()?.selectedId).toBe('codex:thread:codex-thread');
 });
 
 test('first-discovered unresolved jobs initialize and advance their elapsed clock', async () => {
@@ -441,25 +449,25 @@ test('an unrelated worker preserves the following conversation and stays new acr
   await f.poll(true);
   const lines = feedLines(selectedJob(f.latest())!, epoch, 60);
   const view = { ...normalizeFeed(lines, 8, { feedOffset: 0, following: true, seenLines: lines.length }), columns: 60 };
-  f.latest().feeds = { 'thread:ada': view };
+  f.latest().feeds = { 'codex:thread:ada': view };
   f.add('grace', 1);
   patchJob(f.files, 'grace', { threadId: 'grace' });
   await f.poll(true);
-  expect(f.latest().selectedId).toBe('thread:ada');
-  expect(f.latest().feeds?.['thread:ada']).toEqual(view);
-  expect(f.latest().newSessionIds).toEqual(['thread:grace']);
+  expect(f.latest().selectedId).toBe('codex:thread:ada');
+  expect(f.latest().feeds?.['codex:thread:ada']).toEqual(view);
+  expect(f.latest().newSessionIds).toEqual(['codex:thread:grace']);
   await f.reload()(true);
-  expect(f.latest().selectedId).toBe('thread:ada');
-  expect(f.latest().feeds?.['thread:ada']).toEqual(view);
-  expect(f.latest().newSessionIds).toEqual(['thread:grace']);
-  f.latest().selectedId = 'thread:grace';
+  expect(f.latest().selectedId).toBe('codex:thread:ada');
+  expect(f.latest().feeds?.['codex:thread:ada']).toEqual(view);
+  expect(f.latest().newSessionIds).toEqual(['codex:thread:grace']);
+  f.latest().selectedId = 'codex:thread:grace';
   await f.poll(true);
   expect(f.latest().newSessionIds).toEqual([]);
-  f.latest().selectedId = 'thread:ada';
+  f.latest().selectedId = 'codex:thread:ada';
   f.add('grace-again', 2);
   patchJob(f.files, 'grace-again', { threadId: 'grace' });
   await f.poll(true);
-  expect(f.latest().selectedId).toBe('thread:ada');
+  expect(f.latest().selectedId).toBe('codex:thread:ada');
   expect(f.latest().newSessionIds).toEqual([]);
   expect(f.logs).toEqual([]);
 });
@@ -587,7 +595,7 @@ test('malformed markers and missing jobs recover while preserving the last trans
   for (const id of ['active', 'sibling']) { pruning.add(id); patchJob(pruning.files, id, { threadId: 'shared' }); }
   await pruning.poll(true);
   Object.assign(pruning.latest(), { hiddenJobIds: ['active'], firstEndedAtMs: { active: epoch },
-    feeds: { 'thread:shared': { feedOffset: 0, following: false, seenLines: 1,
+    feeds: { 'codex:thread:shared': { feedOffset: 0, following: false, seenLines: 1,
       anchor: { source: 'job:active:event-1-body', offset: 0 },
       seenItems: { 'job:active:event-1-body': { length: 1, hash: 1 } } } } });
   pruning.files.delete('/jobs/active.json');
@@ -600,7 +608,7 @@ test('malformed markers and missing jobs recover while preserving the last trans
   expect(pruning.latest().autoOpenedJobIds).not.toContain('active');
   expect(pruning.latest().hiddenJobIds).not.toContain('active');
   expect(pruning.latest().firstEndedAtMs?.active).toBe(undefined);
-  expect(pruning.latest().feeds?.['thread:shared']).toBe(undefined);
+  expect(pruning.latest().feeds?.['codex:thread:shared']).toBe(undefined);
   const opens = pruning.opens.length;
   pruning.advance(10000); await pruning.poll(true);
   expect(pruning.latest().jobs.some(job => job.id === 'active')).toBe(false);
@@ -974,8 +982,8 @@ test('a selected following session stays selected and follows a newly auto-opene
   f.add('first');
   patchJob(f.files, 'first', { threadId: 'shared', status: 'completed', completedAt: created(epoch) });
   await f.poll(true);
-  expect(f.latest().selectedId).toBe('thread:shared');
-  f.latest().feeds = { 'thread:shared': { feedOffset: 0, following: true, seenLines: 0, columns: 60, rows: 8 } };
+  expect(f.latest().selectedId).toBe('codex:thread:shared');
+  f.latest().feeds = { 'codex:thread:shared': { feedOffset: 0, following: true, seenLines: 0, columns: 60, rows: 8 } };
   f.close();
   f.advance(1000);
   f.add('second', 1);
@@ -983,10 +991,10 @@ test('a selected following session stays selected and follows a newly auto-opene
   f.add('other-worker', 2);
   await f.poll(true);
   const state = f.latest();
-  expect(state.selectedId).toBe('thread:shared');
+  expect(state.selectedId).toBe('codex:thread:shared');
   expect(visibleSessions(state).length).toBe(2);
   expect(state.jobs.filter(job => job.threadId === 'shared').every(job => job.detailsLoaded && job.events.length === 1)).toBe(true);
-  const feed = state.feeds?.['thread:shared'];
+  const feed = state.feeds?.['codex:thread:shared'];
   expect(feed?.following).toBe(true);
   const lines = feedLines(selectedJob(state)!, state.nowMs, feed!.columns!);
   expect(feedWindow(lines, feed!.rows!, feed).lines.at(-1)?.spans.map(span => span.text).join('')).toContain('Follow-up result');
@@ -1011,7 +1019,7 @@ test('a follow-up restores all turns of a cleared session after reload', async (
   f.add('follow-up', 1);
   patchJob(f.files, 'follow-up', { threadId: 'shared' });
   await poll(true);
-  expect(f.latest().selectedId).toBe('thread:shared');
+  expect(f.latest().selectedId).toBe('codex:thread:shared');
   expect(visibleSessions(f.latest()).length).toBe(1);
   expect(selectedJob(f.latest())?.turns.map(job => job.id)).toEqual(['first', 'second', 'follow-up']);
   expect(f.latest().jobs.every(job => job.detailsLoaded && job.events[0]?.text === 'Working')).toBe(true);
@@ -1037,8 +1045,8 @@ test('thread discovery migrates selection and preserves a stopped content anchor
   const firstLine = feedWindow(lines, 8, stopped).lines[0]?.spans.map(span => span.text).join('');
   patchJob(f.files, 'selected', { threadId: 'shared' });
   await f.poll(true);
-  const feed = f.latest().feeds?.['thread:shared'];
-  expect(f.latest().selectedId).toBe('thread:shared');
+  const feed = f.latest().feeds?.['codex:thread:shared'];
+  expect(f.latest().selectedId).toBe('codex:thread:shared');
   expect(feed?.following).toBe(false);
   expect(feed?.anchor?.offset).toBe(stopped.anchor?.offset);
   expect(feed?.anchor?.source).toBe('job:selected:event-1-body');
@@ -1055,14 +1063,14 @@ test('polling hydrates every selected turn, strips other sessions, and adopts le
     patchJob(f.files, id, { threadId: id[0], status: 'completed', completedAt: created(epoch + n * 1000) });
   }
   await f.poll(true);
-  expect(f.latest().selectedId).toBe('thread:b');
+  expect(f.latest().selectedId).toBe('codex:thread:b');
   expect(f.latest().jobs.filter(job => job.threadId === 'b').every(job => job.detailsLoaded && job.events.length === 1)).toBe(true);
   expect(f.latest().jobs.filter(job => job.threadId === 'a').every(job => !job.detailsLoaded && !job.events.length)).toBe(true);
   f.latest().selectedId = 'a0';
   f.latest().feeds = { a0: { feedOffset: 0, following: true, seenLines: 0 } };
   await f.reload()(true);
-  expect(f.latest().selectedId).toBe('thread:a');
-  expect(f.latest().feeds?.['thread:a']?.following).toBe(true);
+  expect(f.latest().selectedId).toBe('codex:thread:a');
+  expect(f.latest().feeds?.['codex:thread:a']?.following).toBe(true);
   expect(f.latest().jobs.filter(job => job.threadId === 'a').every(job => job.detailsLoaded && job.events.length === 1)).toBe(true);
   expect(f.latest().jobs.filter(job => job.threadId === 'b').every(job => !job.detailsLoaded && !job.events.length)).toBe(true);
 
@@ -1134,7 +1142,7 @@ test('retention counts twenty sessions, protects active and selected sessions an
   addTurn('selected-0', 'selected', -99);
   addTurn('selected-1', 'selected', -98);
   await f.poll(true);
-  f.latest().selectedId = 'thread:selected';
+  f.latest().selectedId = 'codex:thread:selected';
   for (let n = 0; n < 21; n++) {
     // Every active member protects the session, even with a later completion.
     addTurn(`turn-${n}-0`, `session-${n}`, n * 2, n === 0 ? 'running' : 'completed');
@@ -1145,17 +1153,17 @@ test('retention counts twenty sessions, protects active and selected sessions an
   await f.poll(true);
   expect(visibleSessions(f.latest()).length).toBe(23);
   expect(f.latest().jobs.length).toBe(45);
-  expect(f.latest().selectedId).toBe('thread:selected');
+  expect(f.latest().selectedId).toBe('codex:thread:selected');
   expect(f.latest().jobs.some(job => job.threadId === 'session-0')).toBe(true);
   expect(f.latest().jobs.some(job => job.id === 'active-old')).toBe(true);
   expect(f.latest().jobs.filter(job => job.threadId === 'selected').every(job => job.detailsLoaded)).toBe(true);
   addTurn('follow-up', 'session-0', 50, 'running');
   await f.poll(true); // Still before the evicted marker retry deadline.
-  expect(f.latest().selectedId).toBe('thread:selected');
-  expect(visibleSessions(f.latest()).find(session => session.id === 'thread:session-0')?.turnCount).toBe(3);
-  f.latest().selectedId = 'thread:session-0'; // Explicitly open the restored conversation.
+  expect(f.latest().selectedId).toBe('codex:thread:selected');
+  expect(visibleSessions(f.latest()).find(session => session.id === 'codex:thread:session-0')?.turnCount).toBe(3);
+  f.latest().selectedId = 'codex:thread:session-0'; // Explicitly open the restored conversation.
   await f.poll(true);
-  expect(f.latest().selectedId).toBe('thread:session-0');
+  expect(f.latest().selectedId).toBe('codex:thread:session-0');
   expect(selectedJob(f.latest())?.turns.map(job => job.id)).toEqual(['turn-0-0', 'turn-0-1', 'follow-up']);
   expect(selectedJob(f.latest())?.turns.every(job => job.detailsLoaded && job.events.length === 1)).toBe(true);
 
@@ -1169,7 +1177,7 @@ test('retention counts twenty sessions, protects active and selected sessions an
   f.latest().seenJobIds!.push(pruned);
   f.latest().autoOpenedJobIds!.push(pruned);
   f.latest().firstEndedAtMs![pruned] = epoch;
-  f.latest().turnCounts![`thread:${pruned}`] = 1;
+  f.latest().turnCounts![`codex:thread:${pruned}`] = 1;
   addTurn('after-prune', 'after-prune', 200, 'running');
   const previous = f.latest();
   f.rejectNextWrite();
@@ -1187,10 +1195,10 @@ test('retention counts twenty sessions, protects active and selected sessions an
   expect(Object.keys(f.latest().turnCounts ?? {}).every(id => retainedSessions.includes(id))).toBe(true);
   expect(f.latest().seenJobIds).not.toContain(pruned);
   expect(f.latest().firstEndedAtMs?.[pruned]).toBe(undefined);
-  expect(f.latest().turnCounts?.[`thread:${pruned}`]).toBe(undefined);
-  expect(visibleSessions(f.latest()).find(session => session.id === 'thread:session-0')?.turnCount).toBe(3);
+  expect(f.latest().turnCounts?.[`codex:thread:${pruned}`]).toBe(undefined);
+  expect(visibleSessions(f.latest()).find(session => session.id === 'codex:thread:session-0')?.turnCount).toBe(3);
   await f.reload()(true);
-  expect(visibleSessions(f.latest()).find(session => session.id === 'thread:session-0')?.turnCount).toBe(3);
+  expect(visibleSessions(f.latest()).find(session => session.id === 'codex:thread:session-0')?.turnCount).toBe(3);
 });
 
 test('twenty long-summary conversations stay below budget and publish an active follow-up with its full turn count', async () => {
@@ -1217,12 +1225,12 @@ test('twenty long-summary conversations stay below budget and publish an active 
   f.add('follow-up', 1);
   patchJob(f.files, 'follow-up', { threadId: 'session-0', activity });
   await reloaded(true);
-  expect(f.latest().selectedId).toBe('thread:session-19');
-  f.latest().selectedId = 'thread:session-0'; // Hydrate it only after explicit selection.
+  expect(f.latest().selectedId).toBe('codex:thread:session-19');
+  f.latest().selectedId = 'codex:thread:session-0'; // Hydrate it only after explicit selection.
   await reloaded(true);
   const selected = selectedJob(f.latest())!;
   expect(f.logs).toEqual([]);
-  expect(f.latest().selectedId).toBe('thread:session-0');
+  expect(f.latest().selectedId).toBe('codex:thread:session-0');
   expect(selected.turns.at(-1)?.id).toBe('follow-up');
   expect(selected.active).toBe(true);
   expect(selected.turnCount).toBe(24);
@@ -1245,7 +1253,7 @@ test("unchanged large conversations reread no jobs and retain bounded details", 
   patchJob(f.files, 'turn-23', { pendingQuestion: { text: 'Continue?', expiresAt: epoch + 1500 } });
   await f.poll(true);
   expect(attentionCounts(f.latest().jobs).question).toBe(1);
-  f.latest().feeds = { 'thread:shared': { feedOffset: 0, following: true, seenLines: 0, columns: 60, rows: 8 } };
+  f.latest().feeds = { 'codex:thread:shared': { feedOffset: 0, following: true, seenLines: 0, columns: 60, rows: 8 } };
   f.reads.length = 0;
   f.advance(1000);
   await f.poll(true);
@@ -1253,7 +1261,7 @@ test("unchanged large conversations reread no jobs and retain bounded details", 
   expect(f.latest().jobs.length).toBe(20);
   expect(selectedJob(f.latest())?.turnCount).toBe(24);
   expect(f.latest().jobs.filter(job => job.detailsLoaded).length).toBe(5);
-  const feed = f.latest().feeds!['thread:shared'];
+  const feed = f.latest().feeds!['codex:thread:shared'];
   f.close();
   await f.poll(true); // Establish the closed projection after the open feed update.
   await f.poll(true);
@@ -1261,7 +1269,7 @@ test("unchanged large conversations reread no jobs and retain bounded details", 
   await f.poll(true);
   expect(f.latest().jobs.find(job => job.id === 'turn-23')?.question).toBe(null);
   expect(attentionCounts(f.latest().jobs).question).toBe(0);
-  expect(f.latest().feeds!['thread:shared']).toEqual(feed);
+  expect(f.latest().feeds!['codex:thread:shared']).toEqual(feed);
   expect(f.reads.filter(path => path.startsWith('/jobs/'))).toEqual([]);
   patchJob(f.files, 'turn-23', { activity: [{ seq: 201, type: 'agentMessage', body: 'Updated' }] });
   await f.poll(true);
@@ -1312,8 +1320,8 @@ test('a follow-up preserves the selected stopped transcript', async () => {
     patchJob(f.files, 'follow-up', { threadId: 'shared' });
   }
   await f.poll(true);
-  const feed = f.latest().feeds?.['thread:shared'];
-  expect(f.latest().selectedId).toBe('thread:shared');
+  const feed = f.latest().feeds?.['codex:thread:shared'];
+  expect(f.latest().selectedId).toBe('codex:thread:shared');
   expect(feed?.following).toBe(false);
   expect(feed?.anchor?.offset).toBe(stopped.anchor?.offset);
   expect(feed?.anchor?.source).toBe('job:selected:event-1-body');
@@ -1336,7 +1344,7 @@ test("unavailable evicted details recover without blocking a follow-up", async (
   const reads = f.reads.filter(path => path === '/jobs/earlier.json').length;
   await f.poll(true);
   expect(f.reads.filter(path => path === '/jobs/earlier.json').length).toBe(reads + 1);
-  expect(f.latest().selectedId).toBe('thread:shared');
+  expect(f.latest().selectedId).toBe('codex:thread:shared');
   expect(f.latest().jobs.find(job => job.id === 'earlier')).toMatchObject({ detailsUnavailable: true, detailsLoaded: false });
   expect(f.opens.length).toBe(1);
   f.unreadable.clear();
@@ -1381,7 +1389,7 @@ test('scroll conflicts on six consecutive polls never starve a waiting follow-up
   patchJob(f.files, 'earlier', { threadId: 'shared', status: 'completed', completedAt: created(epoch),
     activity: [{ seq: 1, type: 'agentMessage', body }] });
   await f.poll(true);
-  f.latest().feeds = { 'thread:shared': { feedOffset: 0, following: true, seenLines: 0,
+  f.latest().feeds = { 'codex:thread:shared': { feedOffset: 0, following: true, seenLines: 0,
     columns: 60, rows: 8, surface: 'conflict-test' } };
   f.add('follow-up', 1);
   for (let tick = 0; tick < 6; tick++) {
@@ -1404,9 +1412,9 @@ test('scroll conflicts on six consecutive polls never starve a waiting follow-up
     f.onStateGet(undefined);
     expect(gets >= 2).toBe(true);
     expect(scrolled?.following).toBe(false);
-    expect(f.latest().selectedId).toBe('thread:shared');
-    expect(f.latest().feeds?.['thread:shared']?.following).toBe(false);
-    expect(f.latest().feeds?.['thread:shared']?.anchor).toEqual(scrolled?.anchor);
+    expect(f.latest().selectedId).toBe('codex:thread:shared');
+    expect(f.latest().feeds?.['codex:thread:shared']?.following).toBe(false);
+    expect(f.latest().feeds?.['codex:thread:shared']?.anchor).toEqual(scrolled?.anchor);
     expect(f.latest().historyPage).toBe(tick + 1);
     expect(f.latest().jobsExpanded).toBe(true);
     expect(f.latest().jobs.find(job => job.id === 'follow-up')?.question?.text).toBe(question);
@@ -1777,4 +1785,192 @@ test('partial Gemini usage is retained across polls without fabricating zero cou
   expect(footerLayout(partialJob, f.latest(), 100, true, 0).right).toBe('460 tokens');
   expect(validView(f.latest())).toBe(true);
   expect(f.forbidden).toEqual([]);
+});
+
+const forumCommand = { command: 'fugato-live', args: 'forum', origin: { kind: 'composer' as const },
+  presentation: { isFullscreen: false, columns: 80 } };
+
+test('LIVE-1 an incomplete index preserves an observed unresolved turn until positive resolution', async ($, on) => {
+  const f = fixture(on);
+  f.add('lost');
+  patchJob(f.files, 'lost', { jobClass: 'task', status: 'interrupted', turnId: 't', completedAt: created(epoch),
+    result: { turnEnded: false, interruptionConfirmed: false } });
+  await $.session.start(start);
+  await f.clock.advance(1000); // First discovery by the session's registered poller.
+  expect(f.reads).toContain('/jobs/lost.json');
+  expect(f.latest()?.jobs.map(job => job.id)).toEqual(['lost']);
+  expect(f.latest()?.jobs[0]?.unresolved).toBe(true);
+  const index = { id: 'lost', jobClass: 'task', status: 'interrupted', turnId: 't', completedAt: created(epoch) };
+  f.files.set('/state.json', { mtime: 1, text: JSON.stringify({ jobs: [index] }) });
+  f.errors.set('/jobs/lost.json', 'Private job is unreadable');
+  await f.clock.advance(5000); // Closed pane with no active worker polls every five ticks.
+  expect(f.reads.filter(path => path === '/state.json').length).toBe(1);
+  const fallback = f.latest()!;
+  expect(fallback.jobs[0]).toMatchObject({ unresolved: true, finished: false, detailsUnavailable: true });
+  expect(visibleSessions(clearFinished(fallback, epoch + 6000)).map(job => job.id)).toEqual(['lost']);
+  f.files.set('/state.json', { mtime: 2, text: JSON.stringify({ jobs: [{ ...index, interruptionConfirmed: true }] }) });
+  await f.clock.advance(5000);
+  expect(f.latest()?.jobs[0]).toMatchObject({ unresolved: false, finished: true });
+  // The existing flat index fields can also carry explicit evidence on a cold read.
+  f.add('cold');
+  f.errors.set('/jobs/cold.json', 'Private job is unreadable');
+  f.files.set('/state.json', { mtime: 3, text: JSON.stringify({ jobs: [{ ...index, id: 'cold', interruptionConfirmed: false }] }) });
+  await f.clock.advance(5000);
+  expect(f.latest()?.jobs.find(job => job.id === 'cold')).toMatchObject({ unresolved: true, finished: false });
+});
+
+test('LIVE-5 closed forums keep unread posts and use idle discovery until shown again', async ($, on) => {
+  const f = forumFixture(on);
+  f.room('rt-a-local');
+  f.log('rt-a-local', [f.post(1)]);
+  await $.session.start(start);
+  await $.command.run(forumCommand);
+  expect(f.latest()?.forumRooms?.[0]?.viewedPosts).toBe(1);
+  f.close();
+  f.log('rt-a-local', [f.post(1), f.post(2)], 3);
+  f.stats.length = 0;
+  f.lists.length = 0;
+  const before = f.writes.length;
+  await f.clock.advance(3000);
+  expect({ viewed: f.latest()?.forumRooms?.[0]?.viewedPosts, logStats: f.stats.filter(path => path.endsWith('/events.jsonl')).length,
+    markerLists: f.lists.filter(path => path.endsWith('/sessions/session-a')).length, writes: f.writes.length - before })
+    .toEqual({ viewed: 1, logStats: 0, markerLists: 0, writes: 0 });
+  await f.clock.advance(7000);
+  expect(f.latest()?.selectedId).toBe('forum:rt-a-local');
+  expect(f.latest()?.forumRooms?.[0]).toMatchObject({ postCount: 2, viewedPosts: 1 });
+  expect(f.latest()?.forumRooms?.[0]?.posts).toBe(undefined);
+  expect(f.lists.filter(path => path.endsWith('/sessions/session-a')).length).toBe(2);
+  await $.command.run({ ...forumCommand, args: '' });
+  expect(f.latest()?.forumRooms?.[0]).toMatchObject({ postCount: 2, viewedPosts: 2 });
+  f.onRead(path => { if (path.endsWith('/events.jsonl')) f.close(); });
+  f.log('rt-a-local', [f.post(1), f.post(2), f.post(3)], 4);
+  await f.clock.advance(1000);
+  expect(f.latest()?.forumRooms?.[0]).toMatchObject({ postCount: 3, viewedPosts: 2 });
+});
+
+test('LIVE-6 a short pane pages through all workers while a forum stays selected', async ($, on) => {
+  const f = forumFixture(on);
+  f.room('rt-a-local');
+  const ids = Array.from({ length: 18 }, (_, i) => `job-${i}`);
+  ids.forEach((id, i) => f.add(id, 'running', -i));
+  await $.session.start(start);
+  await $.command.run(forumCommand);
+  const ui = await $.ui.mount({ plugin: 'fugato-live', surface: 'terminal', component: 'Pane', requestId: 'fugato-live',
+    props: { ...forumPane, bodyColumns: 80, scroll: { offset: 0, bodyRows: 12 } } });
+  const seen = new Set<string>();
+  await ui.press({ key: 'toggle-jobs' });
+  for (let page = 0; page < 6; page++) {
+    expect(f.latest()?.historyPage).toBe(page);
+    for (const button of await ui.findAll({ type: 'Button' })) if (button.key && ids.includes(button.key)) seen.add(button.key);
+    await ui.press({ key: 'toggle-jobs' });
+  }
+  expect([...seen].sort()).toEqual([...ids].sort());
+  expect(f.latest()?.jobsExpanded).toBe(false);
+  await ui.unmount();
+});
+
+test('LIVE-7 a bounded cold scan reports discovery until the newest eligible room is known', async ($, on) => {
+  const f = forumFixture(on);
+  for (let i = 0; i < 17; i++) f.room(`rt-a-${i}`, 'session-b');
+  f.room('rt-z-local');
+  await $.session.start(start);
+  expect((await $.command.run(forumCommand)).text).toContain('discovery is still in progress');
+  expect((await $.command.run(forumCommand)).text).toContain('discovery is still in progress');
+  expect(f.reads.filter(path => path.endsWith('/room.json')).length).toBe(16);
+  await f.clock.advance(10_000);
+  expect((await $.command.run(forumCommand)).text).toBe('Fugato pane opened.');
+  expect(f.latest()?.selectedId).toBe('forum:rt-z-local');
+});
+
+test('LIVE-9 and PERF-18 same-mtime rewrites invalidate by size and active records revalidate periodically', async () => {
+  const f = scrollFixture();
+  f.add('changed'); f.add('equal');
+  await f.poll(true);
+  const changed = f.files.get('/jobs/changed.json')!;
+  changed.text = JSON.stringify({ id: 'changed', status: 'completed', completedAt: created(epoch) });
+  const equal = f.files.get('/jobs/equal.json')!;
+  const length = equal.text.length;
+  equal.text = equal.text.replace('"running"', '"waiting"');
+  expect(equal.text.length).toBe(length);
+  f.reads.length = 0;
+  await f.poll(true);
+  expect(f.latest().jobs.find(job => job.id === 'changed')?.finished).toBe(true);
+  expect(f.reads.filter(path => path.startsWith('/jobs/'))).toEqual(['/jobs/changed.json']);
+  f.advance(60_000);
+  await f.poll(true);
+  expect(f.latest().jobs.find(job => job.id === 'equal')?.status).toBe('waiting');
+  expect(f.reads.filter(path => path.startsWith('/jobs/'))).toEqual(['/jobs/changed.json', '/jobs/equal.json']);
+  const stat = f.engine.fs.stat;
+  f.engine.fs.stat = async path => ({ ...await stat(path), ...(path === '/jobs/equal.json' ? { ino: 2 } : {}) });
+  equal.text = equal.text.replace('"waiting"', '"running"');
+  await f.poll(true);
+  expect(f.latest().jobs.find(job => job.id === 'equal')?.status).toBe('running');
+  changed.text = changed.text.replace('"completed"', '"cancelled"');
+  f.advance(300_000);
+  await f.poll(true);
+  expect(f.latest().jobs.find(job => job.id === 'changed')?.status).toBe('cancelled');
+});
+
+test('LIVE-12 a failed listing keeps the selected room and confirmed removal clears it', async ($, on) => {
+  const f = forumFixture(on);
+  const dir = '/canonical/duet/roundtables';
+  f.room('rt-a-local', 'session-a', 'closed');
+  await $.session.start(start);
+  await $.command.run(forumCommand);
+  f.errors.set(dir, 'EACCES');
+  f.files.delete(dir + '/rt-a-local/room.json');
+  f.files.delete(dir + '/rt-a-local/events.jsonl');
+  await f.clock.advance(5000);
+  expect(f.latest()?.selectedId).toBe('forum:rt-a-local');
+  f.errors.clear();
+  await f.clock.advance(5000);
+  expect(f.latest()?.forumRooms).toEqual([]);
+  expect(f.latest()?.selectedId).toBe(null);
+  await f.clock.advance(5000);
+  expect(f.latest()?.forumRooms).toEqual([]);
+});
+
+test('LIVE-13 large metadata is projected within bounds and unreadable metadata has a distinct result', async ($, on) => {
+  const f = forumFixture(on);
+  f.room('rt-a-local');
+  const file = f.files.get('/canonical/duet/roundtables/rt-a-local/room.json')!;
+  file.text = JSON.stringify({ ...JSON.parse(file.text), goal: 'x'.repeat(66_000) });
+  await $.session.start(start);
+  for (const args of ['forum', 'forum rt-a-local']) {
+    expect((await $.command.run({ ...forumCommand, args })).text).toBe('Fugato pane opened.');
+    expect(f.latest()?.forumRooms?.[0]?.goal.length).toBe(10_000);
+  }
+  file.text = 'x'.repeat(4 * 1024 * 1024 + 1); file.mtime++;
+  await f.clock.advance(5000);
+  expect((await $.command.run({ ...forumCommand, args: 'forum rt-a-local' })).text).toContain('exceeds the 4 MiB read limit');
+  expect((await $.command.run(forumCommand)).text).toContain('metadata is unreadable');
+  file.text = '{'; file.mtime++;
+  expect((await $.command.run({ ...forumCommand, args: 'forum rt-a-local' })).text).toContain('metadata is unreadable');
+  expect((await $.command.run({ ...forumCommand, args: 'forum rt-z-absent' })).text).toContain('was not found');
+});
+
+test('LIVE-16 cold completed timelines start at the poll clock and advance on a visible bucket change', async () => {
+  const f = scrollFixture();
+  for (const [id, start, end] of [['earlier', -120, -90], ['later', -60, -30]] as const) {
+    f.add(id, start);
+    patchJob(f.files, id, { status: 'completed', completedAt: created(epoch + end * 1000) });
+  }
+  await f.poll(true);
+  const bars = () => {
+    const { jobs, nowMs } = f.latest();
+    const axis = timelineAxis(jobs, nowMs);
+    return jobs.map(job => timelineSpans(job, axis).map(span => span.text).join(''));
+  };
+  expect({ nowMs: f.latest().nowMs, bars: bars() }).toEqual({ nowMs: epoch, bars: ['      ━━━━╌╌╌╌', '━━━━╌╌╌╌╌╌╌╌╌╌'] });
+  f.advance(1000);
+  await f.poll(true);
+  expect(f.latest().nowMs).toBe(epoch);
+  await f.engine.ui.open({ id: 'fugato-live', title: 'Fugato' });
+  viewports.set('history-clock', { bodyRows: 20, columns: 80 });
+  try {
+    f.advance(10_000);
+    await f.poll(true);
+    expect(f.latest().nowMs).toBe(epoch + 11_000);
+    expect(bars()[0]).toBe('     ━━━━╌╌╌╌╌');
+  } finally { viewports.delete('history-clock'); }
 });

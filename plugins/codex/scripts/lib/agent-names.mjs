@@ -67,7 +67,7 @@ export function reserveAgentName(usedNames, options, random = Math.random) {
   return withJournalLock(root, () => reserveSessionName(used, { ...options, preferredName }, jobs, root, random));
 }
 function reserveSessionName(used, { sessionId, preferredName = null, threadId = null,
-  reserveForSpawn = false, claimOwner = null, onReserved = undefined }, jobs, root, random) {
+  reserveForSpawn = false, releaseToken = null, claimOwner = null, onReserved = undefined }, jobs, root, random) {
   const directory = path.join(root, hash(sessionId));
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (!fs.lstatSync(directory).isDirectory()) throw new Error("Unsafe name reservation directory.");
@@ -77,7 +77,7 @@ function reserveSessionName(used, { sessionId, preferredName = null, threadId = 
   const reservationFile = name => path.join(directory, hash(name.toLowerCase()));
   const reserve = (name, forSpawn = false) => {
     try {
-      fs.writeFileSync(reservationFile(name), forSpawn ? "native-spawn\n" : "", { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(reservationFile(name), forSpawn ? `native-spawn\n${releaseToken ?? ""}` : "", { flag: "wx", mode: 0o600 });
       return true;
     } catch (error) {
       if (error.code === "EEXIST") return false;
@@ -99,7 +99,7 @@ function reserveSessionName(used, { sessionId, preferredName = null, threadId = 
       if (claimOwner) {
         const file = reservationFile(preferredName), claim = `${file}.claim`;
         let pending = false;
-        try { pending = fs.readFileSync(file, "utf8") === "native-spawn\n"; }
+        try { pending = fs.readFileSync(file, "utf8").startsWith("native-spawn\n"); }
         catch (error) { if (error.code !== "ENOENT") throw error; }
         if (pending) {
           let claimed = false;
@@ -145,6 +145,27 @@ export function releaseAgentName(sessionId, name) {
       if (!fs.lstatSync(directory).isDirectory()) throw new Error("Unsafe name reservation directory.");
       fs.unlinkSync(path.join(directory, hash(name.toLowerCase())));
       return true;
+    });
+  } catch (error) { if (error.code === "ENOENT") return false; throw error; }
+}
+
+// Tokens identify a single pre-spawn reservation in this session. A claim or
+// a subsequent reservation of the same name takes precedence over stale release.
+export function releaseSpawnReservation(sessionId, token) {
+  if (!sessionId || !/^[0-9a-f-]{36}$/.test(token)) return false;
+  try {
+    const root = namesRoot();
+    return withJournalLock(root, () => {
+      const directory = path.join(root, hash(sessionId));
+      if (!fs.lstatSync(directory).isDirectory()) throw new Error("Unsafe name reservation directory.");
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        if (!entry.isFile() || !HASH.test(entry.name)) continue;
+        const file = path.join(directory, entry.name);
+        if (fs.existsSync(file + ".claim") || fs.readFileSync(file, "utf8") !== `native-spawn\n${token}`) continue;
+        fs.unlinkSync(file);
+        return true;
+      }
+      return false;
     });
   } catch (error) { if (error.code === "ENOENT") return false; throw error; }
 }

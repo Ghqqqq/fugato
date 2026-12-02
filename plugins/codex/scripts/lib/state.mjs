@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { acpProcessGone, isAntigravityJob, processStartIdentity } from "./acp-process.mjs";
 
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
+import { readBookkeeping } from "./fs.mjs";
 import { nearestGitBoundary, resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
@@ -86,7 +87,17 @@ export function resolveJobsDir(cwd) {
 }
 
 function createStateDir(stateDir) {
-  fs.mkdirSync(path.join(stateDir, JOBS_DIR_NAME), { recursive: true, mode: 0o700 });
+  const directory = path.join(stateDir, JOBS_DIR_NAME);
+  let existing = directory, stat = fs.lstatSync(existing, { throwIfNoEntry: false });
+  while (!stat) {
+    existing = path.dirname(existing);
+    stat = fs.lstatSync(existing, { throwIfNoEntry: false });
+  }
+  if (!stat.isDirectory() || fs.realpathSync.native(existing) !== existing) throw new Error(`Unsafe job-state directory: ${existing}`);
+  if (existing !== directory) {
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (fs.realpathSync.native(directory) !== directory) throw new Error(`Unsafe job-state directory: ${directory}`);
+  }
 }
 
 export function ensureStateDir(cwd) {
@@ -98,20 +109,23 @@ function isDirectory(candidate) {
 }
 // POSIX imports must be owned by this uid and never world-writable or symlinked.
 // Home-based state also supports umask 002; shared temp state forbids group write.
-function trustedLegacyPath(candidate, kind, rule = "strict") {
+export function trustedLegacyPath(candidate, kind, rule = "strict", strictRead = false) {
   if (process.platform === "win32") return kind === "directory" ? isDirectory(candidate) : fs.existsSync(candidate);
   try {
     const stat = fs.lstatSync(candidate);
     return stat.uid === process.getuid() && (stat.mode & (rule === "home" ? 0o002 : 0o022)) === 0 &&
       (kind === "directory" ? stat.isDirectory() : stat.isFile());
-  } catch { return false; }
+  } catch (error) {
+    if (strictRead && error.code !== "ENOENT") throw error;
+    return false;
+  }
 }
-function legacyWorkspaceRule(dir) {
+function legacyWorkspaceRule(dir, env = process.env) {
   if (typeof dir !== "string") return null;
-  return legacyStateSources().find(source => source.root === path.dirname(dir))?.rule ?? null;
+  return legacyStateSources(env).find(source => source.root === path.dirname(dir))?.rule ?? null;
 }
-function trustedLegacyWorkspace(dir) {
-  const rule = legacyWorkspaceRule(dir);
+export function trustedLegacyWorkspace(dir, env = process.env) {
+  const rule = legacyWorkspaceRule(dir, env);
   return rule !== null && trustedLegacyPath(dir, "directory", rule);
 }
 
@@ -142,7 +156,7 @@ function processAlive(pid) {
 
 // Preserve the source's permission rule for every descendant read, including
 // pending jobs and later imports. A home source inside the temp root stays strict.
-function legacyStateSources(env = process.env) {
+export function legacyStateSources(env = process.env, strictRead = false) {
   const home = env.HOME || env.USERPROFILE || os.homedir();
   const pluginData = path.join(home, ".claude", "plugins", "data");
   const tempRoot = path.join(env.TMPDIR ? path.resolve(env.TMPDIR) : os.tmpdir(), "codex-companion-isolated");
@@ -159,7 +173,7 @@ function legacyStateSources(env = process.env) {
   for (const candidate of candidates) {
     const resolved = canonical(candidate);
     const rule = within(canonicalTempRoot, resolved) ? "strict" : "home";
-    if (!trustedLegacyPath(candidate, "directory", rule)) continue;
+    if (!trustedLegacyPath(candidate, "directory", rule, strictRead)) continue;
     if (roots.some(source => source.root === resolved) || within(current, resolved) || within(resolved, current)) continue;
     if (testRoot && !within(testRoot, resolved)) continue;
     roots.push({ root: resolved, rule });
@@ -283,6 +297,7 @@ export function tryAcquirePidLock(lockDir, { deadOwnerGraceMs = 0 } = {}) {
 // The lock protocol is shared with earlier releases, so a legacy directory can
 // be locked the same way while an older session may still be writing to it.
 const HELD_LOCKS = new Set();
+const HELD_JOURNAL_LOCKS = new Set();
 function lockStateDir(stateDir, action, { lockTimeoutMs = LOCK_TIMEOUT_MS, create = true } = {}) {
   if (HELD_LOCKS.has(stateDir)) throw new Error(`Re-entrant Codex job-state lock: ${stateDir}`);
   if (create) createStateDir(stateDir);
@@ -303,7 +318,7 @@ function lockStateDir(stateDir, action, { lockTimeoutMs = LOCK_TIMEOUT_MS, creat
       } catch (error) {
         if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(error.code)) throw error;
         reclaimDeadLock(lockDir);
-        if (Date.now() >= deadline) throw new Error(`Timed out waiting for the Codex job-state lock: ${lockDir}`);
+        if (Date.now() >= deadline) throw Object.assign(new Error(`Timed out waiting for the Codex job-state lock: ${lockDir}`), { code: "ERR_CODEX_STATE_BUSY" });
         Atomics.wait(LOCK_WAIT, 0, 0, 10);
       }
     }
@@ -330,17 +345,31 @@ function withStateLock(cwd, action, options = {}) {
   }, options);
 }
 
+// Lock ordering: journal lock (sessionsDir -> run stateDir) -> workspace state lock.
+// Never acquire a journal lock while holding a workspace state lock.
 // Journal callers validate/create their private directory first. Reuse the
 // state lock without migration, index writes or job-count pruning.
 export function withJournalLock(stateDir, action, options = {}) {
-  return lockStateDir(stateDir, action, { ...options, create: false });
+  return lockStateDir(stateDir, lockedDir => {
+    HELD_JOURNAL_LOCKS.add(lockedDir);
+    try { return action(lockedDir); }
+    finally { HELD_JOURNAL_LOCKS.delete(lockedDir); }
+  }, { ...options, create: false });
 }
 
-function writeJsonAtomically(filePath, value) {
+function writeJsonAtomically(filePath, value, durable = false) {
   const temporary = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    const bytes = `${JSON.stringify(value, null, 2)}\n`;
+    if (durable) {
+      const fd = fs.openSync(temporary, "wx", 0o600);
+      try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    } else fs.writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 });
     fs.renameSync(temporary, filePath);
+    if (durable && process.platform !== "win32") {
+      const directory = fs.openSync(path.dirname(filePath), "r");
+      try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+    }
   } finally {
     removeFileIfExists(temporary);
   }
@@ -366,8 +395,8 @@ export function unresolvedTask(current) {
     return Boolean(current.turnId || current.turnSubmission) && current.result.turnEnded === false && current.result.interruptionConfirmed !== true;
   }
   const result = current.result;
-  if (current.status === "completed" && result.inferredCompletion === true) {
-    return Boolean(current.turnId) && result.turnEnded === false;
+  if (["completed", "needs_input", "blocked"].includes(current.status) && result.inferredCompletion === true) {
+    return result.turnEnded === false;
   }
   if (current.status !== "failed" || result.turnEnded || result.structured) return false;
   if (result.failureSource === "transport") return true;
@@ -389,32 +418,47 @@ export function startedThreadSettings(job) {
   });
 }
 
-// The visible history retains its old count limit; extra thread anchors are
-// available to inheritance and admission, not added to status listings.
+export function journalFinishPending(job) {
+  return Boolean(job?.runId && job.journalFinishedStatus !== job.status);
+}
+
+// The visible history retains its old count limit. Extra thread anchors and
+// undelivered results can survive pruning beyond the status listing.
 export function visibleJobs(jobs, recordForJob = job => job, protectedId = null) {
   let historyCount = 0;
   return [...jobs]
     .sort((left, right) => Number(right.id === protectedId) - Number(left.id === protectedId) || String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
-    .filter(job => isActiveStatus(job.status) || unresolvedTask(recordForJob(job)) || historyCount++ < MAX_JOBS);
+    .filter(job => {
+      const record = recordForJob(job);
+      return isActiveStatus(job.status) || record?.privateRecordInvalid || unresolvedTask(record) || historyCount++ < MAX_JOBS;
+    });
 }
 
 const PRUNE_RECORDS = new Map();
 const MAX_PRUNE_RECORDS = MAX_JOBS + MAX_THREAD_ANCHORS;
 const sameRecord = (left, right) => left.ino === right.ino && left.mtimeMs === right.mtimeMs && left.size === right.size && left.ctimeMs === right.ctimeMs;
-function readPruneRecord(file) {
+function readPruneRecord(file, expectedId) {
   try {
-    const before = fs.statSync(file), cached = PRUNE_RECORDS.get(file);
+    const before = fs.lstatSync(file);
+    if (!before.isFile()) {
+      PRUNE_RECORDS.delete(file);
+      return { privateRecordInvalid: true };
+    }
+    const cached = PRUNE_RECORDS.get(file);
     if (cached && sameRecord(cached.stat, before)) return cached.value;
     PRUNE_RECORDS.delete(file);
-    const value = JSON.parse(fs.readFileSync(file, "utf8")), after = fs.statSync(file);
+    const value = JSON.parse(fs.readFileSync(file, "utf8")), after = fs.lstatSync(file);
+    if (!after.isFile() || !value || typeof value !== "object" || Array.isArray(value) ||
+        (value.id !== undefined && value.id !== expectedId)) return { privateRecordInvalid: true };
     if (sameRecord(before, after)) {
       if (PRUNE_RECORDS.size >= MAX_PRUNE_RECORDS) PRUNE_RECORDS.delete(PRUNE_RECORDS.keys().next().value);
       PRUNE_RECORDS.set(file, { stat: after, value });
     }
     return value;
-  } catch {
+  } catch (error) {
     PRUNE_RECORDS.delete(file);
-    return null;
+    if (error.code === "ENOENT") return null;
+    return { privateRecordInvalid: true };
   }
 }
 
@@ -444,8 +488,13 @@ function pruneJobs(jobs, stateDir, imports = new Map(), protectedId = null) {
   // predicate without publishing their output in the index or status views.
   const records = new Map();
   const recordFor = job => {
-    if (job.jobClass !== "task") return job;
-    if (!records.has(job.id)) records.set(job.id, { ...job, ...(imports.get(job.id)?.file ?? readPruneRecord(jobPath(stateDir, job.id))) });
+    if (!records.has(job.id)) {
+      const imported = imports.get(job.id)?.file;
+      const privateRecord = imported ?? readPruneRecord(jobPath(stateDir, job.id), job.id);
+      if (privateRecord?.privateRecordInvalid || privateRecord?.id !== undefined && privateRecord.id !== job.id) {
+        records.set(job.id, { ...job, privateRecordInvalid: true });
+      } else records.set(job.id, { ...job, ...(privateRecord ?? {}) });
+    }
     return records.get(job.id);
   };
   const visible = new Set(visibleJobs(ordered, recordFor, protectedId).map(job => job.id));
@@ -462,7 +511,11 @@ function pruneJobs(jobs, stateDir, imports = new Map(), protectedId = null) {
   }
   const anchors = new Set([...threads.values()].map(anchor => anchor.id));
   return ordered
-    .filter(job => visible.has(job.id) || anchors.has(job.id));
+    .filter(job => {
+      if (visible.has(job.id) || anchors.has(job.id) || job.ownerAttached || journalFinishPending(job)) return true;
+      const record = recordFor(job);
+      return record.ownerAttached || journalFinishPending(record);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -486,22 +539,62 @@ function markerFileOf(stateDir) { return path.join(stateDir, LEGACY_MIGRATION_FI
 function markerMtime(stateDir) {
   try { return fs.statSync(markerFileOf(stateDir)).mtimeMs; } catch { return 0; }
 }
-function readMarker(stateDir) {
-  const marker = readJsonOrNull(markerFileOf(stateDir));
-  if (!marker || marker.version !== 1 || typeof marker.sources !== "object" || !Array.isArray(marker.pending)) {
-    return { version: 1, migratedAt: null, sources: {}, pending: [] };
-  }
-  return marker;
+const emptyMarker = () => ({ version: 1, migratedAt: null, sources: {}, pending: [] });
+export function validMigrationMarker(stateDir, marker) {
+  const sourcePath = dir => typeof dir === "string" && path.isAbsolute(dir) && path.basename(dir) === path.basename(stateDir);
+  return marker?.version === 1 &&
+    marker.sources && typeof marker.sources === "object" && !Array.isArray(marker.sources) &&
+    Object.entries(marker.sources).every(([dir, value]) => sourcePath(dir) && value && typeof value === "object" && !Array.isArray(value) &&
+      Number.isSafeInteger(value.imported) && value.imported >= 0 &&
+      (value.count === undefined || Number.isSafeInteger(value.count) && value.count >= 0) &&
+      (value.mtimeMs === undefined || Number.isFinite(value.mtimeMs) && value.mtimeMs >= 0) &&
+      (value.ids === undefined || Array.isArray(value.ids) && value.ids.every(legacyJobId) &&
+        value.ids.every((id, index, ids) => index === 0 || ids[index - 1] < id) &&
+        (value.count === undefined || value.ids.length === value.count)) &&
+      (value.digest === undefined || (typeof value.digest === "string" && /^[0-9a-f]{64}$/.test(value.digest)))) &&
+    Array.isArray(marker.pending) && marker.pending.every(item => legacyJobId(item?.id) && sourcePath(item.stateDir));
+}
+function readMarker(stateDir, preserve = false) {
+  return readBookkeeping(markerFileOf(stateDir), marker => validMigrationMarker(stateDir, marker), { preserve });
 }
 function writeMarker(stateDir, marker) {
   writeJsonAtomically(markerFileOf(stateDir), { ...marker, migratedAt: nowIso() });
 }
-// Index entries never carry raw results or the activity journal (see updateJob).
-function indexEntryOf(record) {
-  const { result, report, rendered, activity, ...entry } = record;
-  const interruptionReason = result?.interruptionReason ?? report?.interruptionReason;
-  if (interruptionReason) Object.assign(entry, { interruptionReason, interruptionConfirmed: result?.interruptionConfirmed ?? report?.interruptionConfirmed });
+// Extract compact outcome evidence from result/report/record so the workspace
+// index retains enough information for fallback readers (e.g. fugato-live)
+// when a private job file is unreadable.
+function compactOutcomeEvidence(record) {
+  const result = record?.result && typeof record.result === "object" && !Array.isArray(record.result) ? record.result : null;
+  const report = record?.report && typeof record.report === "object" && !Array.isArray(record.report) ? record.report : null;
+  const pickBoolean = key => typeof result?.[key] === "boolean" ? result[key]
+    : typeof report?.[key] === "boolean" ? report[key]
+    : typeof record?.[key] === "boolean" ? record[key] : undefined;
+  const turnEnded = pickBoolean("turnEnded");
+  const interruptionConfirmed = pickBoolean("interruptionConfirmed");
+  const interruptionReason = [result?.interruptionReason, report?.interruptionReason, record?.interruptionReason]
+    .find(value => typeof value === "string" && value.length > 0);
+  const inferredCompletion = pickBoolean("inferredCompletion");
+  return { turnEnded, interruptionConfirmed, interruptionReason, inferredCompletion };
+}
+
+function applyOutcomeEvidence(entry, source = entry) {
+  const { turnEnded, interruptionConfirmed, interruptionReason, inferredCompletion } = compactOutcomeEvidence(source);
+  if (turnEnded !== undefined) entry.turnEnded = turnEnded;
+  else delete entry.turnEnded;
+  if (interruptionConfirmed !== undefined) entry.interruptionConfirmed = interruptionConfirmed;
+  else delete entry.interruptionConfirmed;
+  if (interruptionReason !== undefined) entry.interruptionReason = interruptionReason;
+  else delete entry.interruptionReason;
+  if (inferredCompletion === true) entry.inferredCompletion = true;
+  else delete entry.inferredCompletion;
   return entry;
+}
+
+// Index entries never carry raw results or the activity journal (see updateJob),
+// but retain compact outcome evidence for fallback/cold-start readers.
+function indexEntryOf(record) {
+  const { result, report, rendered, activity, activityPendingTools, ...entry } = record;
+  return applyOutcomeEvidence(entry, record);
 }
 const updatedAtOf = (...records) => records.reduce((latest, record) => {
   const value = String(record?.updatedAt ?? "");
@@ -545,7 +638,49 @@ function readWorkspaceRecords(dir, onlyId = null) {
     entry.file = { ...record, id };
     records.set(id, entry);
   }
-  return { config: state.config, records };
+  return { config: state.config, records, fingerprint: onlyId === null ? legacySourceFingerprint(dir, records) : null };
+}
+
+// A migration marker records enough of the source layout to notice a legacy
+// writer that appears after the source was imported. Keep the fields optional
+// so markers written by older releases remain readable.
+export function legacySourceFingerprint(dir, records) {
+  const paths = [path.join(dir, STATE_FILE_NAME), path.join(dir, JOBS_DIR_NAME)];
+  const jobFiles = [];
+  try {
+    for (const entry of fs.readdirSync(path.join(dir, JOBS_DIR_NAME), { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".json")) {
+        const file = path.join(dir, JOBS_DIR_NAME, entry.name);
+        paths.push(file);
+        if (!entry.name.endsWith(".result.json") && !entry.name.endsWith(".steering.json")) jobFiles.push([entry.name, file]);
+      }
+    }
+  } catch (error) { if (error.code !== "ENOENT") throw error; }
+  jobFiles.sort((a, b) => a[0].localeCompare(b[0]));
+  let mtimeMs = 0;
+  for (const file of paths) {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat) mtimeMs = Math.max(mtimeMs, stat.mtimeMs);
+  }
+  const hash = createHash("sha256");
+  let hashed = true;
+  const addFile = (label, file) => {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isFile()) { hashed = false; return; }
+    try {
+      const bytes = fs.readFileSync(file);
+      hash.update(`${label}\0${bytes.length}\0`).update(bytes).update("\0");
+    } catch { hashed = false; }
+  };
+  addFile(STATE_FILE_NAME, path.join(dir, STATE_FILE_NAME));
+  for (const [name, file] of jobFiles) addFile(`${JOBS_DIR_NAME}/${name}`, file);
+  return {
+    count: records.size,
+    mtimeMs,
+    ids: [...records.keys()].sort(),
+    ...(hashed ? { digest: hash.digest("hex") } : {})
+  };
 }
 
 // A writer never publishes an empty index over one it cannot read. After brief
@@ -621,30 +756,41 @@ function mergeLegacyRecords(stateDir, legacyDir, legacy, marker, selected = null
   let pending = 0;
   for (const { id, index, file } of legacy.records.values()) {
     if (!legacyJobId(id) || (selected && !selected.has(id))) continue;
-    const entry = withoutPrivateActivity({ ...(index ?? {}), ...(file ? indexEntryOf(file) : {}), id });
+    const entry = indexEntryOf({ ...(index ?? {}), ...(file ?? {}), id });
     if (isLive(entry)) {
       if (!marker.pending.some(item => item.id === id)) marker.pending.push({ id, stateDir: legacyDir, pid: entry.pid ?? null, noticedAt: nowIso() });
       pending += 1;
       continue;
     }
-    const existing = current.get(id), existingFile = readJsonOrNull(jobPath(stateDir, id));
-    if ((existing || existingFile) && !(updatedAtOf(entry, file) > updatedAtOf(existing, existingFile))) continue;
+    const existing = current.get(id), existingFile = readPruneRecord(jobPath(stateDir, id), id);
+    if (existingFile?.privateRecordInvalid) continue;
+    if ((existing || existingFile) && updatedAtOf(entry, file) <= updatedAtOf(existing, existingFile)) {
+      // Private publication precedes index publication. Retry the missing row
+      // from the destination even when a newer worker has already updated it.
+      if (!existing && existingFile && (existingFile.id === undefined || existingFile.id === id)) {
+        imports.set(id, { entry: withoutPrivateActivity(indexEntryOf({ ...existingFile, id })), file: existingFile, copied: true });
+      } else if (existing && !existingFile && file && updatedAtOf(entry, file) === updatedAtOf(existing)) {
+        imports.set(id, { entry: existing, file });
+      }
+      continue;
+    }
     imports.set(id, { entry, file });
   }
   if (!imports.size) {
     // Carry over a configured review gate when this directory is still at defaults.
     const config = selected ? state.config : mergeLegacyConfig(state.config, legacy.config);
     if (!isDeepStrictEqual(config, state.config)) commitState(stateDir, state, { ...state, config });
-    return { at: nowIso(), imported: 0, pending };
+    return { at: nowIso(), imported: 0, pending, ...legacy.fingerprint };
   }
   const merged = new Map(current);
   for (const [id, { entry }] of imports) merged.set(id, entry);
-  const retained = new Set(pruneJobs([...merged.values()], stateDir, imports).map(job => job.id));
-  for (const [id, { file }] of imports) {
-    if (file && retained.has(id)) writeJsonAtomically(jobPath(stateDir, id), file);
+  const retainedJobs = pruneJobs([...merged.values()], stateDir, imports);
+  const retained = new Set(retainedJobs.map(job => job.id));
+  for (const [id, { file, copied }] of imports) {
+    if (file && !copied && retained.has(id)) writeJsonAtomically(jobPath(stateDir, id), file);
   }
-  commitState(stateDir, state, { ...state, config: selected ? state.config : mergeLegacyConfig(state.config, legacy.config), jobs: [...merged.values()] });
-  return { at: nowIso(), imported: imports.size, pending };
+  commitState(stateDir, state, { ...state, config: selected ? state.config : mergeLegacyConfig(state.config, legacy.config), jobs: [...merged.values()] }, null, { retainedJobs });
+  return { at: nowIso(), imported: imports.size, pending, ...legacy.fingerprint };
 }
 function mergeLegacyConfig(config, legacyConfig) {
   const defaults = defaultState().config, next = { ...config };
@@ -657,14 +803,25 @@ function mergeLegacyConfig(config, legacyConfig) {
 // Re-check jobs served in place; merge each one as soon as its worker is gone.
 function settlePending(stateDir, marker, lockOptions = {}) {
   let changed = false;
+  const settledDirs = new Map();
   for (const item of [...marker.pending]) {
     const legacy = readLegacyRecords(item.stateDir, item.id, lockOptions);
     if (legacy === null) continue;
     const record = legacy.records.get(item.id);
     if (record && isLive(record.file ?? record.index, record.index?.pid ?? item.pid)) continue;
     marker.pending = marker.pending.filter(other => other !== item);
-    if (record) mergeLegacyRecords(stateDir, item.stateDir, legacy, marker, new Set([item.id]));
+    let imported = 0;
+    if (record) imported = mergeLegacyRecords(stateDir, item.stateDir, legacy, marker, new Set([item.id])).imported;
+    settledDirs.set(item.stateDir, (settledDirs.get(item.stateDir) ?? 0) + imported);
     changed = true;
+  }
+  for (const [legacyDir, settledImported] of settledDirs) {
+    if (!marker.sources[legacyDir] || marker.pending.some(item => item.stateDir === legacyDir)) continue;
+    if (!trustedLegacyWorkspace(legacyDir)) continue;
+    const legacy = readLegacyRecords(legacyDir, null, lockOptions);
+    if (legacy === null) continue;
+    const outcome = mergeLegacyRecords(stateDir, legacyDir, legacy, marker);
+    marker.sources[legacyDir] = { ...outcome, imported: (marker.sources[legacyDir].imported ?? 0) + settledImported + outcome.imported };
   }
   return changed;
 }
@@ -685,9 +842,9 @@ function migrateUnderLock(stateDir, lockOptions = {}) {
   // Migration publishes records and its marker too; refuse all of them when
   // the destination index cannot be read, even if no legacy sources exist.
   readState(path.join(stateDir, STATE_FILE_NAME), { strict: true });
-  const marker = readMarker(stateDir);
-  let changed = false, retryAt = null;
-  if (!memo || retryDue) {
+  const saved = readMarker(stateDir, true), marker = saved ?? emptyMarker();
+  let changed = !saved, retryAt = null;
+  if (!saved || !memo || retryDue) {
     const key = path.basename(stateDir);
     for (const root of legacyStateRoots()) {
       const legacyDir = path.join(root, key);
@@ -710,8 +867,12 @@ function ensureMigrated(stateDir, lockOptions = {}) {
   let memo = MIGRATION.get(stateDir);
   if (memo && !memo.pending.length && (memo.retryAt == null || Date.now() < memo.retryAt)) return memo;
   if (memo?.pending.length) {
-    if (markerMtime(stateDir) !== memo.markerMtimeMs) memo = remember(stateDir, readMarker(stateDir), memo.retryAt);
-    if (Date.now() - memo.checkedAt < PENDING_RECHECK_MS) return memo;
+    if (markerMtime(stateDir) !== memo.markerMtimeMs) {
+      const marker = readMarker(stateDir);
+      if (marker) memo = remember(stateDir, marker, memo.retryAt);
+      else { MIGRATION.delete(stateDir); memo = null; }
+    }
+    if (memo && Date.now() - memo.checkedAt < PENDING_RECHECK_MS) return memo;
   }
   try {
     // Inside this process's own critical section the lock is already held.
@@ -721,7 +882,7 @@ function ensureMigrated(stateDir, lockOptions = {}) {
     if (error.code !== "ERR_CODEX_STATE_UNREADABLE") throw error;
     // Reads still degrade without marking migration complete; retry once the
     // index is readable. Mutation callers perform their own strict read.
-    return { pending: readMarker(stateDir).pending };
+    return { pending: readMarker(stateDir)?.pending ?? [] };
   }
 }
 
@@ -761,10 +922,12 @@ export function importLegacyJob(cwd, reference) {
     const selected = new Set([...legacy.records.values()].filter(matches).map(record => record.id));
     if (!selected.size) continue;
     return lockStateDir(stateDir, () => {
-      const marker = readMarker(stateDir);
+      const saved = readMarker(stateDir, true), marker = saved ?? emptyMarker();
       const outcome = mergeLegacyRecords(stateDir, legacyDir, legacy, marker, selected);
       writeMarker(stateDir, marker);
-      remember(stateDir, marker, MIGRATION.get(stateDir)?.retryAt ?? null);
+      // A partial lookup cannot stand in for a full missing/damaged marker.
+      if (saved) remember(stateDir, marker, MIGRATION.get(stateDir)?.retryAt ?? null);
+      else MIGRATION.delete(stateDir);
       return outcome.imported > 0 || outcome.pending > 0;
     });
   }
@@ -801,9 +964,9 @@ function mergeSnapshot(state, current) {
   };
 }
 
-function commitState(stateDir, previousState, state, protectedId = null) {
+function commitState(stateDir, previousState, state, protectedId = null, { retainedJobs = null, durable = false } = {}) {
   for (const job of state.jobs ?? []) if (!safeJobId(job?.id)) throw new Error("Invalid Fugato job ID.");
-  const nextJobs = pruneJobs(state.jobs ?? [], stateDir, new Map(), protectedId);
+  const nextJobs = retainedJobs ?? pruneJobs(state.jobs ?? [], stateDir, new Map(), protectedId);
   const nextState = {
     version: STATE_VERSION,
     config: {
@@ -813,7 +976,7 @@ function commitState(stateDir, previousState, state, protectedId = null) {
     jobs: nextJobs
   };
 
-  writeJsonAtomically(path.join(stateDir, STATE_FILE_NAME), nextState);
+  writeJsonAtomically(path.join(stateDir, STATE_FILE_NAME), nextState, durable);
   const retainedIds = new Set(nextJobs.map((job) => job.id));
   // Include records rejected by this very update, whose private files may
   // already have been written before their first index publication.
@@ -823,13 +986,18 @@ function commitState(stateDir, previousState, state, protectedId = null) {
       continue;
     }
     // Index paths may be stale legacy paths or aliases of another job. Only
-    // remove this job's canonical files, without following a jobs-dir symlink.
+    // remove this job's canonical files, without following a jobs-dir symlink,
+    // and never unlink a private file whose embedded ID belongs to another job.
     const directory = path.join(stateDir, JOBS_DIR_NAME);
-    if (!safeJobId(job.id) || !fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) continue;
+    if (!safeJobId(job.id) || !fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() ||
+        fs.realpathSync.native(directory) !== directory) continue;
+    const privateFile = jobPath(stateDir, job.id, ".json");
+    if (readPruneRecord(privateFile, job.id)?.privateRecordInvalid) continue;
     for (const suffix of [".json", ".log", ".output.txt", ".result.json", ".steering.json"]) {
       const file = jobPath(stateDir, job.id, suffix);
       if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) removeFileIfExists(file);
     }
+    PRUNE_RECORDS.delete(privateFile);
     const steeringLock = jobPath(stateDir, job.id, ".steering.json.lock");
     if (fs.lstatSync(steeringLock, { throwIfNoEntry: false })?.isDirectory()) fs.rmSync(steeringLock, { recursive: true, force: true });
   }
@@ -884,23 +1052,27 @@ export function withoutPrivateActivity(job) {
 }
 
 export function upsertJob(cwd, jobPatch) {
-  return updateState(cwd, (state) => {
+  return withStateLock(cwd, stateDir => {
+    const previousState = readStateForWrite(stateDir);
+    const state = structuredClone(previousState);
     const timestamp = nowIso();
     const existingIndex = state.jobs.findIndex((job) => job.id === jobPatch.id);
-    if (existingIndex === -1) {
-      state.jobs.unshift(withoutPrivateActivity({
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        ...jobPatch
-      }));
-      return;
+    const next = existingIndex === -1
+      ? withoutPrivateActivity({ createdAt: timestamp, updatedAt: timestamp, ...jobPatch })
+      : withoutPrivateActivity({ ...state.jobs[existingIndex], ...jobPatch, updatedAt: timestamp });
+    let evidenceSource = next;
+    if (!jobPatch.result && !jobPatch.report && safeJobId(jobPatch.id)) {
+      const stored = readPruneRecord(jobPath(stateDir, jobPatch.id), jobPatch.id);
+      if (stored && !stored.privateRecordInvalid && (stored.id === undefined || stored.id === jobPatch.id) &&
+          (stored.status === undefined || stored.status === next.status)) {
+        evidenceSource = { ...compactOutcomeEvidence(stored), ...next };
+      }
     }
-    state.jobs[existingIndex] = withoutPrivateActivity({
-      ...state.jobs[existingIndex],
-      ...jobPatch,
-      updatedAt: timestamp
-    });
-  }, { protectedId: jobPatch.id });
+    applyOutcomeEvidence(next, evidenceSource);
+    if (existingIndex === -1) state.jobs.unshift(next);
+    else state.jobs[existingIndex] = next;
+    return commitState(stateDir, previousState, state, jobPatch.id);
+  });
 }
 
 // Jobs still served in place from a legacy directory are listed alongside,
@@ -962,53 +1134,93 @@ export function getConfig(cwd) {
 export function writeJobFile(cwd, jobId, payload) {
   return lockStateDir(jobStateDir(cwd, jobId), stateDir => {
     const jobFile = jobPath(stateDir, jobId);
-    writeJsonAtomically(jobFile, payload);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
+        (payload.id !== undefined && payload.id !== jobId)) throw new Error("Private job ID does not match its filename.");
+    writeJsonAtomically(jobFile, payload, Boolean(payload.ownerId || payload.turnSubmission));
     return jobFile;
   });
 }
 
 export function readJobFile(jobFile) {
-  return JSON.parse(fs.readFileSync(jobFile, "utf8"));
+  const resolved = path.resolve(jobFile), dir = path.dirname(resolved), name = path.basename(resolved);
+  const stat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+  if (fs.realpathSync.native(dir) !== dir || (stat && !stat.isFile())) {
+    throw new Error(`Unsafe private job file: ${jobFile}`);
+  }
+  const value = JSON.parse(fs.readFileSync(resolved, "utf8"));
+  if (path.basename(dir) === JOBS_DIR_NAME && name.endsWith(".json") &&
+      !name.endsWith(".result.json") && !name.endsWith(".steering.json")) {
+    const expectedId = name.slice(0, -5);
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        (value.id !== undefined && value.id !== expectedId)) {
+      throw new Error("Private job ID does not match its filename.");
+    }
+  }
+  return value;
+}
+
+function performUpdateJob(stateDir, jobId, mutate) {
+  const file = jobPath(stateDir, jobId);
+  const state = readStateForWrite(stateDir);
+  const indexed = state.jobs.find(j => j.id === jobId);
+  const stored = fs.lstatSync(file, { throwIfNoEntry: false }) ? readJobFile(file) : null;
+  if (stored?.id !== undefined && stored.id !== jobId) throw new Error("Private job ID does not match its filename.");
+  const current = stored ? { ...indexed, ...stored, id: jobId } : indexed;
+  if (!current) throw new Error("Job record not found.");
+  const publish = (record, durable = false) => {
+    // Keep raw results/output and the activity journal in the private job file.
+    // Status reads the index: cursor updates after completion must not copy raw
+    // tool payloads into its output, or duplicate a growing journal there.
+    const indexedNext = indexEntryOf(record);
+    indexedNext.usage = record.report?.usage ?? record.result?.usage ?? record.usage ?? null;
+    commitState(stateDir, state, { ...state, jobs: [indexedNext, ...state.jobs.filter(j => j.id !== jobId)] }, jobId, { durable });
+  };
+  const patch = mutate(structuredClone(current));
+  if (patch == null) {
+    // A crash between the private write and the index commit leaves an
+    // active index entry behind a finished record; any later update repairs it.
+    if (indexed && ["queued", "running"].includes(indexed.status) && !["queued", "running"].includes(current.status)) publish(current);
+    return current;
+  }
+  if (patch.id !== undefined && patch.id !== jobId) throw new Error("Updated job ID must match its filename.");
+  const next = { ...current, ...patch, id: jobId, updatedAt: nowIso() };
+  if (Number.isSafeInteger(patch.acpProcessPid) && patch.acpProcessPid > 0 &&
+      patch.acpProcessPid !== current.acpProcessPid && isAntigravityJob(next)) {
+    next.acpProcessRecordedAt = next.updatedAt;
+    const start = processStartIdentity(patch.acpProcessPid);
+    if (start) next.acpProcessStart = start;
+    else delete next.acpProcessStart;
+  }
+  const durable = ["turnSubmission", "ownerId", "sessionId", "ownerAttached"].some(key =>
+    Object.hasOwn(patch, key) && !isDeepStrictEqual(current[key], next[key]));
+  writeJsonAtomically(file, next, durable);
+  publish(next, durable);
+  return next;
 }
 
 // One lock covers both the full record and index, including concurrent lease,
 // answer, cancellation and progress updates. A stale reader cannot erase them.
 export function updateJob(cwd, jobId, mutate, options = {}) {
-  return lockStateDir(jobStateDir(cwd, jobId, { lockTimeoutMs: options.lockTimeoutMs }), stateDir => {
-    const file = jobPath(stateDir, jobId);
-    const state = readStateForWrite(stateDir);
-    const indexed = state.jobs.find(j => j.id === jobId);
-    const current = fs.existsSync(file) ? { ...indexed, ...readJobFile(file) } : indexed;
-    if (!current) throw new Error("Job record not found.");
-    const publish = record => {
-      // Keep raw results/output and the activity journal in the private job file.
-      // Status reads the index: cursor updates after completion must not copy raw
-      // tool payloads into its output, or duplicate a growing journal there.
-      const { result, report, rendered, activity, activityPendingTools, ...indexedNext } = record;
-      indexedNext.usage = report?.usage ?? result?.usage ?? record.usage ?? null;
-      const interruptionReason = result?.interruptionReason ?? report?.interruptionReason;
-      if (interruptionReason) Object.assign(indexedNext, { interruptionReason, interruptionConfirmed: result?.interruptionConfirmed ?? report?.interruptionConfirmed });
-      commitState(stateDir, state, { ...state, jobs: [indexedNext, ...state.jobs.filter(j => j.id !== jobId)] }, jobId);
-    };
-    const patch = mutate(structuredClone(current));
-    if (patch == null) {
-      // A crash between the private write and the index commit leaves an
-      // active index entry behind a finished record; any later update repairs it.
-      if (indexed && ["queued", "running"].includes(indexed.status) && !["queued", "running"].includes(current.status)) publish(current);
-      return current;
-    }
-    const next = { ...current, ...patch, updatedAt: nowIso() };
-    if (Number.isSafeInteger(patch.acpProcessPid) && patch.acpProcessPid > 0 &&
-        patch.acpProcessPid !== current.acpProcessPid && isAntigravityJob(next)) {
-      next.acpProcessRecordedAt = next.updatedAt;
-      const start = processStartIdentity(patch.acpProcessPid);
-      if (start) next.acpProcessStart = start;
-      else delete next.acpProcessStart;
-    }
-    writeJsonAtomically(file, next);
-    publish(next);
-    return next;
-  }, options);
+  return lockStateDir(jobStateDir(cwd, jobId, { lockTimeoutMs: options.lockTimeoutMs }), stateDir =>
+    performUpdateJob(stateDir, jobId, mutate), options);
+}
+
+// Perform the same validated private + index update as updateJob for a caller
+// already serialized through withJournalLock. Lock ordering is always
+// journal -> workspace state: when run stateDir === job stateDir, both share
+// <stateDir>/.state-lock (already held by withJournalLock, so we must not
+// re-enter lockStateDir); for a cross-workspace run, run stateDir differs
+// from job stateDir, so we still acquire the job workspace's state lock.
+export function updateJobUnderJournalLock(cwd, jobId, mutate, options = {}) {
+  if (!safeJobId(jobId)) throw new Error("Invalid Fugato job ID.");
+  const workspaceDir = resolveStateDir(cwd);
+  if (HELD_JOURNAL_LOCKS.has(workspaceDir)) createStateDir(workspaceDir);
+  const stateDir = jobStateDir(cwd, jobId, { lockTimeoutMs: options.lockTimeoutMs });
+  if (HELD_JOURNAL_LOCKS.has(stateDir)) {
+    createStateDir(stateDir);
+    return performUpdateJob(stateDir, jobId, mutate);
+  }
+  return lockStateDir(stateDir, lockedDir => performUpdateJob(lockedDir, jobId, mutate), options);
 }
 
 export function resolveJobLogFile(cwd, jobId) {

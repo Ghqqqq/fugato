@@ -35,7 +35,7 @@ export function nativeIdentity({ declaredType, spawnType, bindingType, classicTy
 
 // On a fresh dispatch --role or --high-stakes supplies model and effort in
 // the companion. Otherwise null values preserve worker defaults or thread settings.
-export function applyPreset(parsed, preset, permissionMode) {
+export function applyPreset(parsed, preset) {
   if (!preset) return parsed;
   const flags = [...parsed.flags], sandboxAt = flags.indexOf('--sandbox'), backendAt = flags.indexOf('--backend');
   if (backendAt >= 0 && preset.backend && flags[backendAt + 1] !== preset.backend) {
@@ -49,12 +49,12 @@ export function applyPreset(parsed, preset, permissionMode) {
     error.code = 'native_preset_sandbox';
     throw error;
   }
-  if (sandboxAt < 0 && preset.sandbox) flags.push('--sandbox', permissionMode === 'plan' ? 'read-only' : preset.sandbox);
+  if (sandboxAt < 0 && preset.sandbox) flags.push('--sandbox', preset.sandbox);
   if (!flags.includes('--role') && !flags.includes('--high-stakes')) {
     for (const flag of ['model', 'effort']) {
       if (preset[flag] && !flags.includes(`--${flag}`)) flags.push(`--${flag}`, preset[flag]);
     }
   }
-  if (preset.speed && !flags.includes('--fast') && !flags.includes('--normal')) flags.push(`--${preset.speed}`);
+  if (preset.speed && !flags.includes('--fast') && !flags.includes('--normal') && !flags.includes('--ultrafast')) flags.push(`--${preset.speed}`);
   return { ...parsed, flags, brief: preset.rolePrompt ? `${preset.rolePrompt}\n\n${parsed.brief}` : parsed.brief };
 }

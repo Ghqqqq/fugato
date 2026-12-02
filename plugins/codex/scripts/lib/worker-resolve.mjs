@@ -16,7 +16,7 @@ const activeJob = job => ["queued", "running", "needs_answer"].includes(job.stat
 const pendingQuestion = job => activeJob(job) && job.pendingQuestion && job.pendingQuestion.answer === undefined;
 
 export function requestGrantsInSession(job, session = process.env.CODEX_COMPANION_SESSION_ID?.trim() || null) {
-  return Boolean(job?.request) && reportSession(job) === session &&
+  return Boolean(session?.trim() && job?.request) && reportSession(job) === session &&
     // Adoption moves ownership; it does not re-authorize the original request.
     // Legacy adopted jobs have no dispatch provenance, so their grants are
     // unknown even when the replacement owner is in this session.
@@ -125,10 +125,19 @@ export function resolveWorkerTarget(cwd, reference, { command = "task", pending 
     matches = reportJobs({ workspaceRoot: resolveWorkspaceRoot(cwd) }, process.env, { allWorkspaces: true, filter: job => job.id === reference });
     if (matches.length > 1) throw resolutionError(reference, "ambiguous job ID across workspaces", matches, command);
   }
+  let byName = false;
   if (!matches.length) {
     matches = named;
     if (matches.length) {
-      const candidates = matches.map(job => snapshot ? job : stored(job, cwd));
+      byName = true;
+      const candidates = matches.map(job => {
+        const current = snapshot ? job : stored(job, cwd);
+        if (current.agentName?.toLowerCase() !== reference.toLowerCase() ||
+            reportSession(current) !== reportSession(job) || current.ownerId !== job.ownerId) {
+          throw resolutionError(reference, "ownership changed during lookup", [], command);
+        }
+        return current;
+      });
       // Apply command-state preference before the workspace tie-break.
       const fits = nameState === "pending" || pending ? pendingQuestion : ["active", "wait", "cancel"].includes(nameState) ? activeJob : null;
       let fitting = fits ? candidates.filter(fits) : [];
@@ -165,10 +174,11 @@ export function resolveWorkerTarget(cwd, reference, { command = "task", pending 
   }
   const resolvedJob = command === "answer" && matches.length === 1 && matches[0].id === reference
     ? snapshot ? matches[0] : stored(matches[0], cwd) : null;
-  if (pending) matches = matches.filter(job => pendingQuestion(snapshot ? job : stored(job, cwd)));
+  if (pending) matches = matches.filter(job => pendingQuestion(snapshot || byName ? job : stored(job, cwd)));
   if (!matches.length) throw Object.assign(resolutionError(reference, pending ? "no pending unanswered question" : "no match", jobs, command),
     resolvedJob ? { resolvedJob } : {});
-  return target(matches[0], cwd, snapshot !== null);
+  // A named mutation carries the verified owner through to its locked owner check.
+  return target(matches[0], cwd, snapshot !== null || byName);
 }
 
 
@@ -199,7 +209,7 @@ export function recordedThreadSettings(job) {
 
 function jobInheritance(job, backend, session, continued = false) {
   const grants = requestGrantsInSession(job, session);
-  const sessionScope = continued ? (job ? reportSession(job) : null) === session : Boolean(session);
+  const sessionScope = Boolean(session) && (!continued || (job && reportSession(job) === session));
   return { job, backend, details: {
     jobId: job?.id ?? null, scope: sessionScope ? "session" : "workspace",
     settingsInherited: Boolean(job), requestGrantsInherited: grants,

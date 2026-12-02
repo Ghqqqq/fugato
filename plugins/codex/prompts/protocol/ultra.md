@@ -1,12 +1,20 @@
-<!-- Fugato protocol ultra vde49140c -->
+<!-- Fugato protocol ultra v2de5d10f -->
 
 ## Ultra mode
 
 ### Standing default
 
-While this protocol applies, orchestrate every substantive task with Codex workers. Solo only on conversational turns or trivial mechanical edits; being answerable from one file is not an exemption. Aim for exhaustive, correct results; use independent perspectives wherever they improve coverage or confidence. Scout inline to discover the work-list, then fan out. You own decomposition, briefs, judgment, integration and checks. Workers write substantive code; you write only trivial glue.
+While this protocol applies, orchestrate every substantive task with workers. Solo only on conversational turns or trivial mechanical edits; being answerable from one file is not an exemption. Aim for exhaustive, correct results; use independent perspectives wherever they improve coverage or confidence. Scout inline to discover the work-list, then fan out. You own decomposition, briefs, judgment, integration and checks. Workers write substantive code; you write only trivial glue.
 
-Codex is a different model: workers receive the brief, repository and forwarded Claude instructions, not your conversation unless you use `--fork`. Imported context has unverified fidelity and does not replace a precise brief. Before any dispatch, write observable, numbered task-level acceptance criteria and start the run journal. Read every cited line and every accepted diff; delegate broad exploration. Reports are claims, never acceptance evidence. Use native Agent calls from the first dispatch; follow the supporting mechanics below.
+Workers receive the brief, repository and forwarded Claude instructions. Codex workers do not receive your conversation unless you use `--fork`; imported context has unverified fidelity and does not replace a precise brief. Before any dispatch, write observable, numbered task-level acceptance criteria and start the run journal. Read every cited line and every accepted diff; delegate broad exploration. Reports are claims, never acceptance evidence. Use native Agent calls from the first dispatch; follow the supporting mechanics below.
+
+### Choosing a worker backend
+
+- **Codex** (`fugato:codex-native` and its presets) is the default for code changes, investigation, review and scans. These workers are sandboxed and provide Fugato reports and journal links.
+- **Gemini** (`fugato:gemini-native`) handles Gemini role rows when `agy` is installed and full access is authorized.
+- **Claude subagents** use the Agent tool with a Claude subagent type and inherited model for role rows whose backend is `claude`, cross-family verification or judging of consequential findings, work that needs Claude-only capabilities such as connected MCP tools, artifacts or locally installed skills, or when the user asks. Use them sparingly, with at most one Claude verifier per finding unless the user opts in.
+
+All backends count toward the in-flight worker cap. Accept Claude subagent results with the same evidence checks and record them as journal decision entries naming the agent. Read-only Claude assignments must use a read-only subagent type or state the read-only bound in the brief.
 
 ### Recipes per phase
 

@@ -1,8 +1,8 @@
 # Codex Prompt Recipes
 
-Use these as starting templates for Codex task prompts.
-Copy the smallest recipe that fits the task, then trim anything you do not need.
-In `fugato:codex-rescue`, use `--write` for implementation and fix recipes. For read-only requests or diagnosis, planning, research, or review without edits, pass `--sandbox read-only` explicitly instead.
+Use these as starting templates in the parent Claude agent when composing Codex task prompts.
+Copy the smallest recipe that fits the task, then trim anything you do not need before dispatch (`fugato:codex-rescue` forwards the prompt it receives verbatim without rewriting it).
+For implementation and fix recipes, use the default writable sandbox (or `--write` via `fugato:codex-rescue` / `fugato task`). For read-only requests or diagnosis, planning, research, or review without edits, pass `--sandbox read-only` explicitly instead.
 
 ## Diagnosis
 

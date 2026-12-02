@@ -4,6 +4,7 @@ import { clean, cleanBody, isHiddenRoom } from './model';
 import { limitChars } from './text';
 
 const EVENT_BYTES = 4 * 1024 * 1024;
+const METADATA_BYTES = 4 * 1024 * 1024; // Host read ceiling.
 const POST_BUDGET = 400_000;
 const roomPattern = /^rt-[a-z0-9]+-[a-z0-9-]+$/;
 export const forumId = (room: ForumRoom) => `forum:${room.roomId}`;
@@ -46,14 +47,29 @@ function roomView(value: unknown, session: string, id: string): ForumRoom | unde
     createdAt: room.createdAt, postCount: (room.nextSeq as number) - 1 };
 }
 
-export async function readForumRoom($: EngineInterface, home: string, session: string, id: string): Promise<ForumRoom | undefined> {
-  if (!home || id.length > 128 || !roomPattern.test(id)) return;
+const missing = (error: unknown) => (error as { code?: string })?.code === 'ENOENT' ||
+  /\bENOENT\b|no such file or directory/i.test(String(error));
+
+function parseMetadata(text: string, session: string, id: string) {
+  const value = JSON.parse(text);
+  if (typeof value?.sessionId === 'string' && value.sessionId !== session) return;
+  const room = roomView(value, session, id);
+  if (!room) throw new Error('Roundtable metadata is unreadable.');
+  return room;
+}
+
+export async function readForumRoom($: EngineInterface, home: string, session: string, id: string):
+    Promise<{ room?: ForumRoom; warning?: string }> {
+  if (!home || id.length > 128 || !roomPattern.test(id)) return {};
   try {
     const file = `${home}/duet/roundtables/${id}/room.json`;
     const stat = await $.fs.stat(file);
-    if (stat.kind !== 'file' || stat.size > 64 * 1024) return;
-    return roomView(JSON.parse(await $.fs.read(file)), session, id);
-  } catch { return; }
+    if (stat.size > METADATA_BYTES) return { warning: 'Roundtable metadata exceeds the 4 MiB read limit.' };
+    if (stat.kind !== 'file') return { warning: 'Roundtable metadata is unreadable.' };
+    return { room: parseMetadata(await $.fs.read(file), session, id) };
+  } catch (error) {
+    return missing(error) ? {} : { warning: 'Roundtable metadata is unreadable.' };
+  }
 }
 
 function postView(value: unknown): ForumPost | undefined {
@@ -79,20 +95,24 @@ function postView(value: unknown): ForumPost | undefined {
 // invoke forum CLI helpers: their reads can acknowledge cursors/repair journals.
 const ROOM_READ_LIMIT = 16;
 const ROOM_SCAN_LIMIT = 64;
-type RoomMetadata = { size: number; mtime: number; room?: ForumRoom };
+type RoomMetadata = { size: number; mtime: number; room?: ForumRoom; unreadable?: boolean };
 export function createForumPoller($: EngineInterface) {
   let session = '';
   let nextDiscovery = 0;
   let cursor = '';
+  let discovery: CodexLiveState['forumDiscovery'];
+  let absentSelection: string | undefined;
   const metadata = new Map<string, RoomMetadata>();
   let rooms: ForumRoom[] = [];
   const logs = new Map<string, { size: number; mtime: number; room: ForumRoom }>();
-  return async (home: string, sessionId: string, now: number, current: CodexLiveState): Promise<ForumRoom[]> => {
+  return async (home: string, sessionId: string, now: number, current: CodexLiveState, paneOpen: boolean) => {
     if (session !== sessionId) {
       session = sessionId; nextDiscovery = 0; cursor = ''; metadata.clear(); rooms = []; logs.clear();
+      discovery = undefined; absentSelection = undefined;
     }
     const selected = selectedForum(current);
     const discovering = now >= nextDiscovery;
+    if (selected?.roomId !== absentSelection) absentSelection = undefined;
     if (discovering) {
       nextDiscovery = now + 5000;
       try {
@@ -100,8 +120,10 @@ export function createForumPoller($: EngineInterface) {
         const ids = entries.filter(entry => entry.kind === 'dir' && entry.name.length <= 128 && roomPattern.test(entry.name))
           .map(entry => entry.name).sort();
         const present = new Set(ids);
+        absentSelection = selected && !present.has(selected.roomId) ? selected.roomId : undefined;
         for (const id of metadata.keys()) if (!present.has(id)) metadata.delete(id);
         let reads = 0;
+        let deferred = false;
         const checked = new Set<string>();
         const refresh = async (id: string): Promise<boolean> => {
           if (checked.has(id)) return true;
@@ -111,17 +133,16 @@ export function createForumPoller($: EngineInterface) {
             const stat = await $.fs.stat(file);
             const previous = metadata.get(id);
             if (previous?.size === stat.size && previous.mtime === stat.mtimeMs) return true;
-            if (stat.kind !== 'file' || stat.size > 64 * 1024) {
-              metadata.set(id, { size: stat.size, mtime: stat.mtimeMs }); return true;
+            if (stat.kind !== 'file' || stat.size > METADATA_BYTES) {
+              metadata.set(id, { size: stat.size, mtime: stat.mtimeMs, unreadable: true }); return true;
             }
-            if (reads >= ROOM_READ_LIMIT) return false;
+            if (reads >= ROOM_READ_LIMIT) { deferred = true; return false; }
             reads++;
             const text = await $.fs.read(file);
-            let room: ForumRoom | undefined;
-            try { room = roomView(JSON.parse(text), session, id); }
-            catch { /* One malformed room cannot abort discovery. */ }
-            metadata.set(id, { size: stat.size, mtime: stat.mtimeMs, room });
-          } catch { metadata.delete(id); }
+            try {
+              metadata.set(id, { size: stat.size, mtime: stat.mtimeMs, room: parseMetadata(text, session, id) });
+            } catch { metadata.set(id, { size: stat.size, mtime: stat.mtimeMs, unreadable: true }); }
+          } catch { metadata.set(id, { size: -1, mtime: -1, unreadable: true }); }
           return true;
         };
         // Keep visible/selected metadata responsive while the remaining index
@@ -135,14 +156,20 @@ export function createForumPoller($: EngineInterface) {
           if (!await refresh(id)) break;
           cursor = id;
         }
-      } catch { /* A session without roundtables has no directory yet. */ }
+        discovery = deferred || ids.some(id => !metadata.has(id)) ? 'scanning'
+          : ids.some(id => metadata.get(id)?.unreadable) ? 'unavailable' : undefined;
+      } catch (error) {
+        if (missing(error)) {
+          metadata.clear(); absentSelection = selected?.roomId; discovery = undefined;
+        } else discovery = 'unavailable';
+      }
     }
     // Refill from the cached index immediately after Clear finished, even
     // between discovery ticks. Tombstones never consume a displayed slot.
     rooms = [...metadata.values()].flatMap(entry => entry.room && !isHiddenRoom(current, entry.room) ? [entry.room] : [])
       .sort(forumOrder).slice(0, 3);
     const next = rooms.map(room => ({ ...room, viewedPosts: current.forumRooms?.find(old => old.roomId === room.roomId)?.viewedPosts }));
-    if (selected && !next.some(room => room.roomId === selected.roomId)) {
+    if (selected && selected.roomId !== absentSelection && !next.some(room => room.roomId === selected.roomId)) {
       const fresh = metadata.has(selected.roomId) ? metadata.get(selected.roomId)?.room : selected;
       if (fresh) next.push({ ...fresh, posts: undefined, malformed: undefined, omitted: undefined, warning: undefined, viewedPosts: selected.viewedPosts });
     }
@@ -152,7 +179,7 @@ export function createForumPoller($: EngineInterface) {
     // log; publish post bodies only for the selection, checked every second.
     for (const id of logs.keys()) if (!next.some(room => room.roomId === id)) logs.delete(id);
     for (const room of next) {
-      const detailed = forumId(room) === current.selectedId;
+      const detailed = paneOpen && forumId(room) === current.selectedId;
       const cached = logs.get(room.roomId);
       if (!detailed && !discovering) {
         if (cached) Object.assign(room, { timeline: cached.room.timeline, postCount: cached.room.postCount });
@@ -200,9 +227,8 @@ export function createForumPoller($: EngineInterface) {
         logs.delete(room.roomId);
         Object.assign(room, { posts: [], timeline: [], warning: `Forum posts unavailable · fugato forum read ${room.roomId}` });
       }
-      if (detailed) room.viewedPosts = room.postCount;
-      else Object.assign(room, { posts: undefined, malformed: undefined, omitted: undefined, warning: undefined });
+      if (!detailed) Object.assign(room, { posts: undefined, malformed: undefined, omitted: undefined, warning: undefined });
     }
-    return next;
+    return { rooms: next, discovery };
   };
 }

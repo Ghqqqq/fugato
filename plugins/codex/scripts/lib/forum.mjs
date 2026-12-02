@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
 import { withJournalLock, resolveStateDirForRoot, readJobFile } from "./state.mjs";
 import { PERSONA_IDS, INTENSITIES } from "./roundtable-personas.mjs";
@@ -55,6 +55,12 @@ function atomic(file, value) {
     fs.renameSync(temporary, file);
   } finally { fs.rmSync(temporary, { force: true }); }
 }
+function unseal(member, seq) {
+  member.initialSeq = seq;
+  member.indexCursor = 0;
+  member.sealedDecisionSeq = member.notifiedSeq;
+  member.notifiedSeq = 0;
+}
 function load(dir, roomId) {
   const room = JSON.parse(read(path.join(dir, "room.json")));
   if (room.version !== 1 || room.roomId !== roomId || !identifier(room.sessionId) || typeof room.goal !== "string" ||
@@ -70,6 +76,8 @@ function load(dir, roomId) {
           typeof member.workspace.shared !== "boolean" || (member.workspace.shared ? member.workspace.base !== null : !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(member.workspace.base)))) ||
         !Array.isArray(member.jobIds) || member.jobIds.some(id => !identifier(id)) ||
         (member.abandonedJobIds !== undefined && (!Array.isArray(member.abandonedJobIds) || member.abandonedJobIds.some(id => !identifier(id)))) ||
+        (member.claimPid !== undefined && (!Number.isSafeInteger(member.claimPid) || member.claimPid < 1)) ||
+        (member.sealedDecisionSeq !== undefined && (!Number.isSafeInteger(member.sealedDecisionSeq) || member.sealedDecisionSeq < 0)) ||
         (member.claimedAt !== undefined && (typeof member.claimedAt !== "string" || !Number.isFinite(Date.parse(member.claimedAt)))) ||
         (member.threadId !== null && !identifier(member.threadId)) ||
         (member.initialSeq !== null && (!Number.isSafeInteger(member.initialSeq) || member.initialSeq < 1)) ||
@@ -85,7 +93,8 @@ function load(dir, roomId) {
   const committed = text.slice(0, text.lastIndexOf("\n") + 1);
   const events = committed ? committed.trimEnd().split("\n").map(JSON.parse) : [];
   for (const [index, event] of events.entries()) {
-    if (event.seq !== index + 1 || !EVENT_KINDS.includes(event.kind) || !Number.isFinite(Date.parse(event.at)) ||
+    if ((event.closesRoom !== undefined && (event.closesRoom !== true || event.kind !== "decision")) ||
+        (event.operationId !== undefined && !identifier(event.operationId)) || event.seq !== index + 1 || !EVENT_KINDS.includes(event.kind) || !Number.isFinite(Date.parse(event.at)) ||
         !event.author || !["chair", "member"].includes(event.author.kind) ||
         (event.author.kind === "chair" ? event.author.name !== "chair" : !room.members.some(member => member.name === event.author.name && member.persona === event.author.persona)) ||
         (event.kind === "decision" && event.author.kind !== "chair") || typeof event.body !== "string" || event.body.length > 4000 ||
@@ -100,12 +109,16 @@ function load(dir, roomId) {
       throw new Error("Invalid roundtable event log.");
     }
   }
+  if (room.chairNotifiedSeq !== undefined && (!Number.isSafeInteger(room.chairNotifiedSeq) || room.chairNotifiedSeq < 0 || room.chairNotifiedSeq > events.length)) throw new Error("Invalid roundtable chair cursor.");
   if (events.length > 5000) throw new Error("Invalid roundtable event count (maximum 5000).");
+  const closing = events.find(event => event.closesRoom === true && event.kind === "decision");
+  if (closing) { room.status = "closed"; room.closedAt = closing.at; }
   room.nextSeq = events.length + 1;
   for (const member of room.members) {
     member.backend ??= "codex";
     const initial = events.find(event => event.author.kind === "member" && event.author.name === member.name);
-    if (initial && member.initialSeq === null) { member.initialSeq = initial.seq; member.indexCursor = 0; }
+    if (member.indexCursor > events.length) member.indexCursor = 0;
+    if (initial && member.initialSeq === null) unseal(member, initial.seq);
     if ((member.initialSeq !== null && member.initialSeq !== initial?.seq) || member.notifiedSeq > events.length) throw new Error("Invalid roundtable member cursors.");
   }
   return { room, events, bytes: Buffer.byteLength(committed) };
@@ -143,7 +156,7 @@ const visible = (event, member) => !member || member.initialSeq !== null || even
 const wakes = (event, member) => event.kind === "decision" || event.mentions.includes(member.name);
 function memberUpdates(events, member) {
   const threads = new Set(events.filter(event => event.author.name === member.name).map(event => event.thread));
-  return events.filter(event => event.seq > member.notifiedSeq && event.author.name !== member.name && visible(event, member) &&
+  return events.filter(event => event.seq > member.notifiedSeq && !(event.kind === "decision" && event.seq <= (member.sealedDecisionSeq ?? 0)) && event.author.name !== member.name && visible(event, member) &&
     (wakes(event, member) || (event.thread !== event.seq && threads.has(event.thread))));
 }
 const addressees = event => event.mentions;
@@ -179,7 +192,8 @@ function readMemberJob(room, member, jobId, env) {
       const dir = directory(resolveStateDirForRoot(root, env), env), file = path.join(dir, "jobs", `${jobId}.json`);
       directory(path.dirname(file), env); regular(file);
       const job = readJobFile(file);
-      if (job.id !== jobId || job.sessionId !== room.sessionId) throw new Error("Job does not belong to this roundtable session.");
+      if (job.id !== jobId) throw new Error("Invalid roundtable job identity.");
+      if (job.sessionId !== room.sessionId) return { status: "unavailable" };
       return job;
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
@@ -195,7 +209,7 @@ function summarizeMemberJob(jobId, job) {
   const summary = report?.summary ?? job?.result?.structured?.summary ?? job?.summary ?? report?.keyFindings?.join(" ") ?? "";
   const status = (job?.pendingQuestion && job.pendingQuestion.answer === undefined) || job?.phase === "needs_answer" ? "needs_answer" : job?.status ?? "unknown";
   return { jobId, status, reportStatus: report?.status ?? null, summary: typeof summary === "string" ? summary.slice(0, 600) : "",
-    details: `fugato result ${jobId} --details` };
+    details: status === "unavailable" ? null : `fugato result ${jobId} --details` };
 }
 function memberJobs(room, member, env, jobIds = member.jobIds) {
   return jobIds.map(jobId => summarizeMemberJob(jobId, readMemberJob(room, member, jobId, env)));
@@ -241,7 +255,7 @@ export function unreadFooter(roomId, persona, env = process.env, options = null)
     const member = room.members.find(value => value.name === name);
     if (!member || member.status === "stopped") return null;
     const cursor = Math.max(member.indexCursor, member.notifiedSeq);
-    const unread = events.filter(event => event.seq > cursor && event.author.name !== member.name && visible(event, member) &&
+    const unread = events.filter(event => event.seq > cursor && !(event.kind === "decision" && event.seq <= (member.sealedDecisionSeq ?? 0)) && event.author.name !== member.name && visible(event, member) &&
       (event.author.kind === "chair" || event.mentions.includes(member.name)));
     if (!unread.length) return null;
     const prefix = `Roundtable ${room.roomId}: ${unread.length} unread for you`;
@@ -265,19 +279,21 @@ export function createRoom({ sessionId, workspaceRoot, goal, intensity = "standa
   if (!Object.hasOwn(INTENSITIES, intensity)) throw new Error("Unknown roundtable intensity.");
   if (runId !== null && !identifier(runId)) throw new Error("Invalid roundtable runId.");
   if (!Array.isArray(members) || !members.length || members.length > 6 || new Set(members.map(member => member.persona)).size !== members.length) throw new Error("Roundtable needs 1–6 distinct personas.");
-  const roster = members.map(({ persona, name = persona, model, effort, backend }) => {
+  const roster = members.map(({ persona, name = persona, model, effort, backend, dispatch }) => {
     if (!PERSONA_IDS.includes(persona) || name !== persona || typeof model !== "string" || !model || typeof effort !== "string" || !effort) throw new Error("Invalid roundtable roster member.");
     const resolvedBackend = backend === undefined ? backendForModel(model) : backend;
     if (!BACKENDS.includes(resolvedBackend)) throw new Error("Invalid roundtable roster member.");
-    return { persona, name, model, effort, backend: resolvedBackend, status: "seated", jobIds: [], threadId: null, initialSeq: null, indexCursor: 0, expanded: {}, notifiedSeq: 0, firstPendingAt: null };
+    return { persona, name, model, effort, backend: resolvedBackend, ...(dispatch ? { dispatch } : {}), status: "seated", jobIds: [], threadId: null, initialSeq: null, indexCursor: 0, expanded: {}, notifiedSeq: 0, firstPendingAt: null };
   });
   const roomId = `rt-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
   const room = { version: 1, roomId, runId, sessionId, workspaceRoot, goal, intensity, status: "open", createdAt: iso(), closedAt: null, nextSeq: 1, members: roster };
   directory(rootDir(env), env, true);
   const dir = roomPath(roomId, env);
+  if (/[\x00-\x1f\x7f-\x9f]/.test(dir + fs.realpathSync(workspaceRoot))) throw new Error("Roundtable workspace paths cannot contain control characters.");
   fs.mkdirSync(dir, { mode: 0o700 }); // Refuse pre-existing rooms, including symlinks.
   let eventsCreated = false;
   try {
+    atomic(path.join(dir, "creating.json"), { pid: process.pid, workspaceRoot, personas: roster.map(member => member.persona) });
     createMemberWorkspaces(room, dir, env);
     withJournalLock(dir, () => {
       fs.writeFileSync(path.join(dir, "events.jsonl"), "", { flag: "wx", mode: 0o600 });
@@ -289,24 +305,61 @@ export function createRoom({ sessionId, workspaceRoot, goal, intensity = "standa
       rollbackMemberWorkspaces(room, env);
       if (eventsCreated) fs.unlinkSync(path.join(dir, "events.jsonl"));
       if (fs.lstatSync(path.join(dir, "worktrees"), { throwIfNoEntry: false })) fs.rmdirSync(path.join(dir, "worktrees"));
+      fs.rmSync(path.join(dir, "creating.json"), { force: true });
       fs.rmdirSync(dir);
     } catch (cleanup) { throw new Error(`${error.message}; ${cleanup.message}`); }
     throw error;
   }
+  try { fs.unlinkSync(path.join(dir, "creating.json")); } catch { /* Already published. */ }
   return room;
 }
 export function readRoom(roomId, env = process.env) { return locked(roomId, env, ({ room }) => room); }
+function deadOwner(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
+}
+function recoverUnpublished(dir, roomId, env) {
+  const marker = path.join(dir, "creating.json");
+  const creation = JSON.parse(read(marker));
+  if (!deadOwner(creation.pid) || !Array.isArray(creation.personas) || !creation.personas.every(id => PERSONA_IDS.includes(id)) ||
+      typeof creation.workspaceRoot !== "string" || !path.isAbsolute(creation.workspaceRoot)) return;
+  const lock = fs.lstatSync(path.join(dir, ".state-lock"), { throwIfNoEntry: false });
+  if (lock && !lock.isDirectory()) throw new Error("Roundtable lock must not be a symlink.");
+  withJournalLock(dir, () => {
+    if (fs.existsSync(path.join(dir, "room.json"))) return;
+    const members = creation.personas.map(persona => ({ persona, workspace: { path: path.join(dir, "worktrees", persona) } }));
+    rollbackMemberWorkspaces({ roomId, workspaceRoot: creation.workspaceRoot, members }, env);
+    if (fs.existsSync(path.join(dir, "worktrees"))) fs.rmdirSync(path.join(dir, "worktrees"));
+    fs.rmSync(path.join(dir, "events.jsonl"), { force: true });
+    for (const entry of fs.readdirSync(dir)) {
+      if (/^room\.json\.[a-f0-9-]{36}\.tmp$/.test(entry)) fs.unlinkSync(path.join(dir, entry));
+    }
+    fs.unlinkSync(marker);
+  });
+  fs.rmdirSync(dir);
+}
 export function listRooms(sessionId, env = process.env) {
   if (!identifier(sessionId)) throw new Error("Roundtable needs a valid session id.");
   let dir;
   try { dir = directory(rootDir(env), env); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
-  return fs.readdirSync(dir).filter(name => roomIdPattern.test(name)).map(name => readRoom(name, env))
-    .filter(room => room.sessionId === sessionId).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.roomId.localeCompare(a.roomId));
+  return fs.readdirSync(dir).filter(name => roomIdPattern.test(name)).flatMap(name => {
+    try {
+      const target = directory(roomPath(name, env), env);
+      if (!fs.lstatSync(path.join(target, "room.json"), { throwIfNoEntry: false })) {
+        recoverUnpublished(target, name, env);
+        return [];
+      }
+      const room = readRoom(name, env);
+      return room.sessionId === sessionId ? [room] : [];
+    } catch { return []; } // One unpublished, corrupt or concurrently removed room cannot hide the others.
+  }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.roomId.localeCompare(a.roomId));
 }
 export function postEvent(roomId, author, input, env = process.env) {
   return locked(roomId, env, ({ room, events, dir, bytes }) => {
     const { actor, member } = identity(room, author, env);
-    if (member && (room.status === "closed" || member.status === "stopped")) throw new Error(`Cannot post: ${room.status === "closed" ? "roundtable is closed" : "member is stopped"}.`);
+    if (input?.operationId !== undefined && !identifier(input.operationId)) throw new Error("Invalid forum operationId.");
+    const closes = input?.closesRoom === true;
+    if (closes && (actor.kind !== "chair" || input.kind !== "decision")) throw new Error("Closing requires a chair decision.");
     if (!input || !EVENT_KINDS.includes(input.kind)) throw new Error(`Forum kind must be one of: ${EVENT_KINDS.join(", ")}.`);
     if (input.kind === "decision" && actor.kind !== "chair") throw new Error("Only the roundtable chair may post a decision.");
     let selects, unreviewed;
@@ -318,7 +371,6 @@ export function postEvent(roomId, author, input, env = process.env) {
       if (input.unreviewed !== undefined) unreviewed = textField(input.unreviewed, "Unreviewed reason", 4000, true);
       if (!reviewed(candidate, events) && !unreviewed) throw new Error(`Candidate #${selects} needs a non-author member finding in its thread; use --unreviewed <reason> to override.`);
     }
-    if (events.length >= 5000) throw new Error("Roundtable has reached its 5000-event limit; start a new room.");
     const body = textField(input.body, "Forum body", 4000, true), title = textField(input.title, "Forum title", 160);
     const label = input.label ?? null;
     if (label !== null && !["hypothesis", "draft", "observed"].includes(label)) throw new Error("Invalid forum label.");
@@ -335,7 +387,29 @@ export function postEvent(roomId, author, input, env = process.env) {
       if (target && target.thread !== root.seq) throw new Error("Forum thread does not match replyTo's thread.");
       thread = root.seq;
     }
+    // The native bridge supplies a job identity. A retry from that job (or
+    // from the chair CLI) can repeat after losing the reply to a committed append.
+    // A caller-supplied key distinguishes intentional repeats of the same text.
+    const payload = { kind: input.kind, thread: input.thread ?? target?.thread ?? null, replyTo, title, body, label, refs,
+      mentions: [...new Set(mentions)], selects, unreviewed, closes };
+    const operationId = input.operationId ?? ((actor.jobId || input.deduplicate) ?
+      createHash("sha256").update(JSON.stringify([actor, payload])).digest("hex") : null);
+    const previous = events.find(event => (closes && event.closesRoom) || (operationId && operationId === event.operationId &&
+      event.author.kind === actor.kind && event.author.name === actor.name));
+    if (previous) {
+      if (previous.kind !== input.kind || previous.body !== body || previous.title !== title || previous.label !== label ||
+          previous.replyTo !== replyTo || previous.thread !== (payload.thread ?? previous.seq) ||
+          previous.selects !== selects || previous.unreviewed !== unreviewed || Boolean(previous.closesRoom) !== closes ||
+          JSON.stringify(previous.refs) !== JSON.stringify(refs) || JSON.stringify(previous.mentions) !== JSON.stringify(payload.mentions)) {
+        throw new Error("Forum operation was already committed with different content.");
+      }
+      return previous;
+    }
+    if (closes && room.status === "closed") throw new Error("Roundtable is already closed.");
+    if (member && (room.status === "closed" || member.status === "stopped")) throw new Error(`Cannot post: ${room.status === "closed" ? "roundtable is closed" : "member is stopped"}.`);
+    if (events.length >= 5000) throw new Error("Roundtable has reached its 5000-event limit; start a new room.");
     const event = { seq: room.nextSeq, at: iso(), author: actor, kind: input.kind, thread, replyTo, title, body, label, refs, mentions: [...new Set(mentions)], initial: Boolean(member && member.initialSeq === null),
+      ...(closes ? { closesRoom: true } : {}), ...(operationId ? { operationId } : {}),
       ...(selects !== undefined ? { selects, ...(unreviewed !== undefined ? { unreviewed } : {}) } : {}) };
     const file = path.join(dir, "events.jsonl");
     regular(file);
@@ -346,11 +420,12 @@ export function postEvent(roomId, author, input, env = process.env) {
       try { fs.writeFileSync(fd, `${JSON.stringify(event)}\n`); fs.fsyncSync(fd); }
       catch (error) { fs.ftruncateSync(fd, bytes); fs.fsyncSync(fd); throw error; }
     } finally { fs.closeSync(fd); }
+    // The durable append commits the post and any close. load() recovers the
+    // derived fields even if the metadata projection cannot be refreshed.
     room.nextSeq++;
-    // A decision may have advanced the sealed index past hidden peer posts.
-    // Unsealing must reveal those earlier records on the next default read.
-    if (event.initial) { member.initialSeq = event.seq; member.indexCursor = 0; }
-    save(dir, room);
+    if (event.initial) unseal(member, event.seq);
+    if (closes) { room.status = "closed"; room.closedAt = event.at; }
+    try { save(dir, room); } catch { /* Derived from the committed event on the next read. */ }
     return event;
   });
 }
@@ -360,8 +435,8 @@ export function readIndex(roomId, reader, { after, limit = 50 } = {}, env = proc
     after = integer(after ?? member?.indexCursor ?? 0, "after");
     integer(limit, "limit", 1, 5000);
     const shown = events.filter(event => event.seq > after && visible(event, member)).slice(0, limit);
-    const cursor = shown.at(-1)?.seq ?? after;
-    if (member) { member.indexCursor = Math.max(member.indexCursor, cursor); save(dir, room); }
+    const cursor = shown.at(-1)?.seq ?? Math.min(after, events.length);
+    if (member && shown.length) { member.indexCursor = Math.max(member.indexCursor, cursor); save(dir, room); }
     return { room: header(room), sealed: Boolean(member && member.initialSeq === null),
       events: shown.map(({ seq, kind, thread, replyTo, author, title, label, refs, mentions, ...event }) => ({ seq, kind, thread, replyTo, author, title, delta: delta({ title, ...event }), label, refs, mentions, resource: `${kind === "candidate" ? "candidate" : "post"}/${seq}`, open: isOpen(events[seq - 1], events) })),
       openForYou: open(events).filter(event => visible(event, member) && (event.mentions.length ? event.mentions.includes(actor.name) : event.author.name !== actor.name)).map(event => event.seq), cursor };
@@ -426,7 +501,8 @@ export function readResource(roomId, reader, resource, env = process.env, { afte
   return view;
 }
 export function openItems(roomId, env = process.env) { return locked(roomId, env, ({ events }) => open(events)); }
-export function pending(roomId, { now = Date.now(), windowMs = NOTIFICATION_WINDOW_MS } = {}, env = process.env) {
+export function pending(roomId, { now = Date.now(), windowMs = NOTIFICATION_WINDOW_MS, chairAfter, limit = 5000 } = {}, env = process.env) {
+  integer(limit, "limit", 1, 5000);
   const time = now instanceof Date ? now.getTime() : typeof now === "string" ? Date.parse(now) : now;
   if (!Number.isFinite(time) || !Number.isFinite(windowMs) || windowMs < 0) throw new Error("Invalid forum notification time/window.");
   return locked(roomId, env, ({ room, events, dir }) => {
@@ -444,21 +520,39 @@ export function pending(roomId, { now = Date.now(), windowMs = NOTIFICATION_WIND
       if (!relevant.length) continue;
       if (!relevant.some(event => event.author.kind === "chair" && wakes(event, member))
           && time - Date.parse(member.firstPendingAt) < windowMs) continue;
-      const summaries = relevant.map(event => ({ seq: event.seq, kind: event.kind, author: event.author, ...(event.title ? { title: short(event.title) } : { delta: `${event.thread === event.seq ? event.kind : "reply"} in thread #${event.thread}` }) }));
-      const preview = relevant.slice(0, 5).map(event => `#${event.seq} ${event.kind} from ${event.author.name}${event.title ? ` ${JSON.stringify(short(event.title))}` : ` in thread #${event.thread}`}`).join("; ");
-      notices.push({ persona: member.persona, name: member.name, threadId: member.threadId, jobIds: member.jobIds, wake: relevant.some(event => wakes(event, member)), events: summaries,
-        text: `Roundtable ${roomId}: ${relevant.length} updates for you — ${preview}${relevant.length > 5 ? "; …" : ""}. Call forum_read to see them.` });
+      const batch = relevant.slice(0, limit);
+      const summaries = batch.map(event => ({ seq: event.seq, kind: event.kind, author: event.author, ...(event.title ? { title: short(event.title) } : { delta: `${event.thread === event.seq ? event.kind : "reply"} in thread #${event.thread}` }) }));
+      const preview = batch.slice(0, 5).map(event => `#${event.seq} ${event.kind} from ${event.author.name}${event.title ? ` ${JSON.stringify(short(event.title))}` : ` in thread #${event.thread}`}`).join("; ");
+      notices.push({ persona: member.persona, name: member.name, threadId: member.threadId, jobIds: limit < 5000 ? member.jobIds.slice(-20) : member.jobIds, sealed: member.initialSeq === null, sealedDecisionSeq: member.sealedDecisionSeq ?? 0, wake: batch.some(event => wakes(event, member)), events: summaries,
+        text: `Roundtable ${roomId}: ${batch.length} updates for you — ${preview}${batch.length > 5 ? "; …" : ""}. Call forum_read to see them.` });
+    }
+    if (chairAfter !== undefined) {
+      chairAfter = Math.max(integer(chairAfter, "chairAfter"), room.chairNotifiedSeq ?? 0);
+      const updates = [];
+      for (const event of events) {
+        if (event.seq <= chairAfter || event.author.kind === "chair" || !(event.mentions.includes("chair") ||
+            (!event.mentions.length && isOpen(event, events)))) continue;
+        updates.push({ seq: event.seq, kind: event.kind, title: event.title, delta: delta(event) });
+        if (updates.length >= limit) break;
+      }
+      if (updates.length) notices.push({ name: "chair", events: updates,
+        text: `Roundtable ${roomId}: ${updates.length} updates for chair. Read the forum.` });
     }
     if (changed) save(dir, room);
     return notices;
   });
 }
-export function ack(roomId, name, uptoSeq, env = process.env) {
+export function ack(roomId, name, uptoSeq, env = process.env, { sealed = false } = {}) {
   return locked(roomId, env, ({ room, dir }) => {
     const { member } = identity(room, name, env);
-    if (!member) throw new Error("Forum ack requires a member.");
     integer(uptoSeq, "uptoSeq", 0, room.nextSeq - 1);
-    member.notifiedSeq = Math.max(member.notifiedSeq, uptoSeq);
+    if (!member) {
+      room.chairNotifiedSeq = Math.max(room.chairNotifiedSeq ?? 0, uptoSeq);
+      save(dir, room);
+      return { name: "chair", notifiedSeq: room.chairNotifiedSeq };
+    }
+    if (sealed && member.initialSeq !== null) member.sealedDecisionSeq = Math.max(member.sealedDecisionSeq ?? 0, uptoSeq);
+    else member.notifiedSeq = Math.max(member.notifiedSeq, uptoSeq);
     member.firstPendingAt = null;
     save(dir, room);
     return member;
@@ -466,14 +560,32 @@ export function ack(roomId, name, uptoSeq, env = process.env) {
 }
 export function setStatus(roomId, status, env = process.env) {
   if (!["open", "paused", "closed"].includes(status)) throw new Error("Invalid roundtable status.");
-  return locked(roomId, env, ({ room, dir }) => {
+  return locked(roomId, env, ({ room, dir, events }) => {
     assertChair(room, env.CODEX_COMPANION_SESSION_ID);
     if (room.status === "closed" && status !== "closed") throw new Error("A closed roundtable cannot be reopened.");
-    room.status = status;
-    if (status === "closed") room.closedAt ??= iso();
-    save(dir, room);
-    return room;
+    if (room.status !== status) {
+      room.status = status;
+      if (status === "closed") room.closedAt ??= iso();
+      save(dir, room);
+    } else if (status === "closed" && events.some(event => event.closesRoom)) {
+      try { save(dir, room); } catch { /* Retry the metadata projection on the next close. */ }
+    }
+    return status === "closed" ? { ...room, selectedCandidate: selection(events) } : room;
   });
+}
+// A launcher publishes its reservation (including launcherPid) before binding
+// the seat. An unreadable index or an unresolved reservation cannot prove abandonment.
+function unboundClaimAbandoned(room, member, env) {
+  if (member.jobIds.length || member.threadId || member.initialSeq !== null || !deadOwner(member.claimPid)) return false;
+  for (const root of new Set([member.workspace?.path, room.workspaceRoot].filter(Boolean))) {
+    try {
+      const dir = directory(resolveStateDirForRoot(root, env), env);
+      const state = JSON.parse(read(path.join(dir, "state.json")));
+      if (state.jobs.some(job => job.launcherPid === member.claimPid &&
+          (job.dispatchSessionId ?? job.sessionId) === room.sessionId && !isNotStartedTerminalJob(job))) return false;
+    } catch (error) { if (error.code !== "ENOENT") return false; }
+  }
+  return true;
 }
 export function updateMember(roomId, name, patch, env = process.env) {
   return locked(roomId, env, ({ room, dir }) => {
@@ -488,12 +600,13 @@ export function updateMember(roomId, name, patch, env = process.env) {
       if (member.jobIds.length || member.claimedAt) {
         const reclaimable = member.initialSeq === null && member.jobIds.length > 0 &&
           member.jobIds.every(jobId => isNotStartedTerminalJob(readMemberJob(room, member, jobId, env)));
-        if (!reclaimable) throw new Error(`Roundtable member ${member.name} was already dispatched; continue it with SendMessage instead of a second fresh launch.`);
+        if (!reclaimable && !unboundClaimAbandoned(room, member, env)) throw new Error(`Roundtable member ${member.name} was already dispatched; continue it with SendMessage instead of a second fresh launch.`);
         member.abandonedJobIds = [...new Set([...(member.abandonedJobIds ?? []), ...member.jobIds])];
         member.jobIds = [];
         member.status = "seated";
       }
       const previous = member.claimedAt ? Date.parse(member.claimedAt) : NaN, now = Date.now();
+      member.claimPid = process.pid;
       member.claimedAt = new Date(Number.isFinite(previous) && now <= previous ? previous + 1 : now).toISOString();
     }
     if (patch.status !== undefined) {
@@ -523,6 +636,7 @@ export function releaseMemberClaim(roomId, persona, { claimedAt } = {}, env = pr
       return { released: false };
     }
     delete member.claimedAt;
+    delete member.claimPid;
     save(dir, room);
     return { released: true };
   });
@@ -539,7 +653,7 @@ export function roundtableStatus({ sessionId, roomId, now = Date.now(), windowMs
   const members = room.members.map(member => {
     const records = member.jobIds.map(jobId => ({ jobId, job: readMemberJob(room, member, jobId, env) }));
     const rawJobs = records.map(({ job }) => job);
-    const usageRecords = rawJobs.map(job => job ? { backend: member.backend, model: member.model, ...job } : null);
+    const usageRecords = rawJobs.map(job => job && job.status !== "unavailable" ? { backend: member.backend, model: member.model, ...job } : null);
     allUsageRecords.push(...usageRecords);
     return { ...member, jobs: records.map(({ jobId, job }) => summarizeMemberJob(jobId, job)),
       workspace: memberWorkspaceStatus(room, member, env), approvals: countJobApprovals(rawJobs),
@@ -550,7 +664,12 @@ export function roundtableStatus({ sessionId, roomId, now = Date.now(), windowMs
   }
   for (const member of members) {
     const job = member.jobs.at(-1);
-    if (room.status === "open" && member.status !== "stopped" && job && !["queued", "running", "unknown", "needs_answer"].includes(job.status)) {
+    if (room.status === "open" && member.status !== "stopped" && member.claimedAt && !member.threadId && !member.jobIds.length && deadOwner(member.claimPid)) {
+      attention.push({ kind: "abandoned_claim", name: member.name, resource: `member/${member.name}`,
+        summary: unboundClaimAbandoned(room, member, env) ? `${member.name}: launcher exited before binding; retry the fresh dispatch.`
+          : `${member.name}: launcher exited with an unresolved job reservation.` });
+    }
+    if (room.status === "open" && member.status !== "stopped" && job && !["queued", "running", "unknown", "unavailable", "needs_answer"].includes(job.status)) {
       const relevant = memberUpdates(events, member), wake = relevant.filter(event => wakes(event, member));
       if (wake.length && (wake.some(event => event.author.kind === "chair") || now - Date.parse(relevant[0].at) >= windowMs)) {
         attention.push({ kind: "pending_relay", name: member.name, resource: `member/${member.name}`, posts: wake.map(event => `post/${event.seq}`),
@@ -598,7 +717,7 @@ export function renderRoundtableStatus(room) {
     `Approvals: ${approvals.pending} pending, ${approvals.answered} answered; tokens: ${formatStatusTokens(usage)} (${usage.jobsWithUsage} job(s) with usage)\n` +
     room.members.map(member => {
       const mApprovals = member.approvals ?? { pending: 0, answered: 0 };
-      return `${member.name}: ${member.status}; ${member.backend ?? "codex"} ${member.model}; jobs ${member.jobs.map(job => `${job.jobId}:${job.status}`).join(", ") || "none"}; workspace ${member.workspace.path}; approvals ${mApprovals.pending}/${mApprovals.answered}; tokens ${formatStatusTokens(member.usage)}`;
+      return `${member.name}: ${member.status}; ${member.backend ?? "codex"} ${member.model}; jobs ${member.jobs.map(job => `${job.jobId}:${job.status}`).join(", ") || "none"}; workspace ${member.workspace.path}${member.workspace.shared ? " (shared; coordinate writes)" : ""}; approvals ${mApprovals.pending}/${mApprovals.answered}; tokens ${formatStatusTokens(member.usage)}`;
     }).join("\n") + "\n";
 }
 export function validateMember(roomId, persona, sessionId, env = process.env) {
@@ -618,7 +737,7 @@ export function renderForum(view) {
   if (view.member) {
     const member = view.member, workspace = member.workspace;
     lines.push(`${member.name} (${member.persona}): ${member.status}; ${member.backend} ${member.model}; thread ${member.threadId ?? "none"}`);
-    for (const job of member.jobs) lines.push(`Job ${job.jobId}: ${job.status}${job.reportStatus ? ` (${job.reportStatus})` : ""}${job.summary ? ` — ${job.summary}` : ""}; details: ${job.details}`);
+    for (const job of member.jobs) lines.push(`Job ${job.jobId}: ${job.status}${job.reportStatus ? ` (${job.reportStatus})` : ""}${job.summary ? ` — ${job.summary}` : ""}${job.details ? `; details: ${job.details}` : ""}`);
     if (member.jobsOmitted) lines.push(`${member.jobsOmitted} jobs omitted (${member.jobCount} total).`);
     lines.push(`Workspace: ${workspace.path}; base ${workspace.base ?? "none"}; head ${workspace.head ?? "unknown"}; commits since base: ${workspace.commits.join(", ") || "none"}; dirty files: ${workspace.dirtyFiles ?? "unknown"}${workspace.reason ? `; ${workspace.reason}` : ""}`);
     if (workspace.commitsOmitted) lines.push(`${workspace.commitsOmitted} commits omitted (${workspace.commitCount} total).`);

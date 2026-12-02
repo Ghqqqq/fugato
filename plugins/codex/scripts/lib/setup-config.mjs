@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { acquireConfigLock, keyPath, maskTomlComments, statements, valueOf } from "./tool-config.mjs";
 import { normalizeBrowserOrigin, normalizeBrowserOrigins, normalizeBundleId, normalizeBundleIds } from "./server-requests.mjs";
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
-import { cachedReasoningEfforts, readModelCache } from "./models.mjs";
+import { cachedReasoningEfforts, readModelCache, readModelSnapshot } from "./models.mjs";
 import { BUILTIN_WORKER_DEFAULTS, MODE_NAMES } from "./ultra-codex-mode.mjs";
 import { BUDGET_NOTE, budgetLimit } from "./job-budget.mjs";
 import { PERSONAS, PERSONA_IDS } from "./roundtable-personas.mjs";
@@ -14,6 +14,7 @@ import { backendForModel, BUILTIN_ROLES, HIGH_STAKES, ROLE_IDS, ROUTINE_ROLES, S
 import { resolveAntigravityExecutable } from "./antigravity.mjs";
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const startsWithPath = (keys, prefix) => prefix.every((key, i) => keys[i] === key);
 function scan(text) {
   let section = [], offset = 0;
   return statements(text).map(raw => {
@@ -21,7 +22,11 @@ function scan(text) {
     const { code, comments } = maskTomlComments(raw);
     const line = code.trim(), header = /^\[([^\n]+)\]\s*$/.exec(line);
     if (header && !line.startsWith("[[")) { section = keyPath(header[1]); return { start, end: Math.min(offset, text.length), section, header: true }; }
-    if (line.startsWith("[")) section = ["unsupported-array-table"];
+    if (line.startsWith("[[")) {
+      const array = /^\[\[([^\n]+)\]\]$/.exec(line);
+      section = ["unsupported-array-table"];
+      return { start, end: Math.min(offset, text.length), section, arrayTable: array && keyPath(array[1]) };
+    }
     const m = /^((?:"(?:\\.|[^"\\])*"|'[^']*'|[^="'])+)=([\s\S]*)$/.exec(line);
     return { start, end: Math.min(offset, text.length), section, keys: m ? [...section, ...keyPath(m[1].trim())] : null, value: m?.[2], comments: comments.map(c => raw.slice(c.start, c.end)) };
   });
@@ -30,6 +35,9 @@ export function readTomlField(text, keys) {
   return fieldIn(scan(text), keys);
 }
 function fieldIn(entries, keys) {
+  if (entries.some(e => e.arrayTable && (startsWithPath(keys, e.arrayTable) || startsWithPath(e.arrayTable, keys)))) {
+    throw new Error("Selected setting conflicts with a TOML array of tables; no configuration changed.");
+  }
   const found = entries.filter(e => same(e.keys, keys));
   if (found.length > 1) throw new Error("Duplicate selected TOML setting; no configuration changed.");
   if (entries.some(e => e.keys && e.keys.length < keys.length && e.keys.every((k, i) => keys[i] === k))) throw new Error("Selected setting uses a closed inline table; convert it to ordinary TOML tables first.");
@@ -44,17 +52,21 @@ export function setTomlField(text, keys, value) {
     const relative = keys.slice(found.section.length).map(k => JSON.stringify(k)).join(".");
     return text.slice(0, found.start) + `${relative} = ${JSON.stringify(value)}${comment || "\n"}` + text.slice(found.end);
   }
+  if (entries.some(e => (e.header && startsWithPath(e.section, keys)) || (e.keys && startsWithPath(e.keys, keys)))) {
+    throw new Error("Selected setting conflicts with an existing TOML table; no configuration changed.");
+  }
   const section = keys.slice(0, -1), line = `${JSON.stringify(keys.at(-1))} = ${JSON.stringify(value)}\n`;
   if (!section.length) return line + text;
-  const header = entries.find(e => e.header && same(e.section, section));
-  if (header) return text.slice(0, header.end) + (header.end && text[header.end - 1] !== "\n" ? "\n" : "") + line + text.slice(header.end);
-  // Dotted keys define their parents in this section. Reopening those parents
-  // with a table header is invalid TOML; extend the same dotted path instead.
-  const dotted = entries.find(e => e.keys && e.keys.length > e.section.length + 1 && e.section.length < section.length &&
-    e.section.every((k, i) => keys[i] === k) && e.keys[e.section.length] === keys[e.section.length]);
-  if (dotted) {
-    const relative = keys.slice(dotted.section.length).map(k => JSON.stringify(k)).join(".");
-    return text.slice(0, dotted.end) + (dotted.end && text[dotted.end - 1] !== "\n" ? "\n" : "") + `${relative} = ${JSON.stringify(value)}\n` + text.slice(dotted.end);
+  // Extend the deepest explicit ancestor. A dotted assignment at the root
+  // could otherwise redefine a table that already has its own header.
+  const ancestor = entries.filter(e => e.header && startsWithPath(section, e.section))
+    .sort((a, b) => b.section.length - a.section.length)[0];
+  const dotted = entries.find(e => e.keys && e.keys.length > e.section.length + 1 &&
+    startsWithPath(section, e.section) && e.keys[e.section.length] === keys[e.section.length]);
+  const parent = ancestor ?? dotted;
+  if (parent) {
+    const relative = keys.slice(parent.section.length).map(k => JSON.stringify(k)).join(".");
+    return text.slice(0, parent.end) + (parent.end && text[parent.end - 1] !== "\n" ? "\n" : "") + `${relative} = ${JSON.stringify(value)}\n` + text.slice(parent.end);
   }
   return `${text}${text.endsWith("\n") || !text ? "" : "\n"}\n[${section.map(k => JSON.stringify(k)).join(".")}]\n${line}`;
 }
@@ -77,7 +89,7 @@ function safeFile(home, file) {
   if (stat?.isFile() && stat.nlink > 1) throw new Error("Configuration editing refuses hard-linked files.");
 }
 function read(home, file) { safeFile(home, file); try { return fs.readFileSync(file, "utf8"); } catch (e) { if (e.code === "ENOENT") return ""; throw e; } }
-function apply(home, edits, dryRun, { backup = true } = {}) {
+function apply(home, edits, dryRun, { backup = true, heldLocks = [] } = {}) {
   const changed = edits.filter(e => e.before !== e.after), backups = [];
   if (dryRun) return { changedFiles: changed.map(e => e.file), backups, dryRun };
   for (const edit of changed) {
@@ -85,7 +97,7 @@ function apply(home, edits, dryRun, { backup = true } = {}) {
     fs.mkdirSync(path.dirname(edit.file), { recursive: true, mode: 0o700 });
     const lock = `${edit.file}.duet-lock`, temp = `${edit.file}.${randomUUID()}.tmp`;
     safeFile(home, lock);
-    const release = acquireConfigLock(edit.file);
+    const release = heldLocks.includes(edit.file) ? null : acquireConfigLock(edit.file);
     try {
       if (read(home, edit.file) !== edit.before) throw new Error("Configuration changed concurrently; retry setup.");
       if (backup && fs.existsSync(edit.file)) {
@@ -95,7 +107,7 @@ function apply(home, edits, dryRun, { backup = true } = {}) {
       fs.writeFileSync(temp, edit.after, { flag: "wx", mode: 0o600 });
       if (read(home, edit.file) !== edit.before) throw new Error("Configuration changed concurrently; retry setup.");
       fs.renameSync(temp, edit.file);
-    } finally { try { fs.rmSync(temp, { force: true }); } finally { release(); } }
+    } finally { try { fs.rmSync(temp, { force: true }); } finally { release?.(); } }
   }
   return { changedFiles: changed.map(e => e.file), backups, dryRun };
 }
@@ -131,28 +143,56 @@ export const BROWSER_APPROVAL_MODES = ["never-ask", "ask"];
 export const BUILTIN_BROWSER_APPROVAL = "never-ask";
 export function browserApprovalPreference(env = process.env) {
   const { root, file } = duetConfig(env);
-  const value = readTomlField(read(root, file), ["browser_approval"]) ?? BUILTIN_BROWSER_APPROVAL;
+  return savedBrowserApproval(read(root, file));
+}
+function savedBrowserApproval(text) {
+  const value = readTomlField(text, ["browser_approval"]) ?? BUILTIN_BROWSER_APPROVAL;
   if (!BROWSER_APPROVAL_MODES.includes(value)) throw new Error("Invalid saved browser_approval; repair it with setup --browser-approval.");
   return value;
 }
 // The browser runtime reads only browser/config.toml, so the preference is
 // mirrored there before each task. A missing key means "ask"; the built-in
-// never-ask default fills it in. An explicit "ask" preference or a custom value
-// written by hand is left alone.
+// never-ask default fills it in. Preserve hand-written custom runtime values.
 export function ensureBrowserApproval({ env = process.env } = {}) {
-  const preference = browserApprovalPreference(env), current = browserOriginSetup({ env });
-  if (preference !== "never-ask" || current.approval !== "ask") return { browserApproval: preference, approval: current.approval, changedFiles: [], backups: [] };
-  const result = browserOriginSetup({ env, approval: "never-ask", remember: false });
-  return { browserApproval: preference, approval: result.approval, changedFiles: result.changedFiles, backups: result.backups };
+  const result = editBrowserOrigins({ env }, true);
+  return { browserApproval: result.preference, approval: result.approval, changedFiles: result.changedFiles, backups: result.backups };
 }
 /** @param {{ allow?: string[], revoke?: string[], approval?: string, env?: NodeJS.ProcessEnv, dryRun?: boolean, remember?: boolean }} [options] */
-export function browserOriginSetup({ allow = [], revoke = [], approval, env = process.env, dryRun = false, remember = true } = {}) {
+export function browserOriginSetup(options = {}) {
+  return editBrowserOrigins(options, false);
+}
+function editBrowserOrigins({ allow = [], revoke = [], approval = undefined, env = process.env, dryRun = false, remember = true }, reconcile) {
   if (approval !== undefined && !BROWSER_APPROVAL_MODES.includes(approval)) throw new Error("--browser-approval must be never-ask or ask.");
   allow = normalizeBrowserOrigins(allow); revoke = normalizeBrowserOrigins(revoke);
   if (allow.some(o => revoke.includes(o))) throw new Error("Do not allow and revoke the same browser origin together.");
   const home = resolveIsolatedCodexHome(env), file = path.join(home, "browser", "config.toml");
-  const before = read(home, file); let after = before;
-  const preference = duetConfig(env), preferenceBefore = read(home, preference.file);
+  const preference = duetConfig(env), releases = [], heldLocks = [];
+  try {
+    if (!dryRun && (reconcile || approval !== undefined || allow.length || revoke.length)) {
+      // Same order as the Computer Use mirror, which shares the preference lock.
+      for (const target of [preference.file, file]) {
+        safeFile(home, target);
+        // The preference lock serializes first use. Only create a missing
+        // browser directory (and its lock in apply) if a runtime write is due.
+        if (target === file && !fs.existsSync(path.dirname(file))) continue;
+        fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+        safeFile(home, `${target}.duet-lock`);
+        releases.push(acquireConfigLock(target));
+        heldLocks.push(target);
+      }
+    }
+    return updateBrowserFiles({ home, file, preference, approval, remember, allow, revoke, reconcile, dryRun, heldLocks });
+  } finally { for (const release of releases.reverse()) release(); }
+}
+function updateBrowserFiles({ home, file, preference, approval, remember, allow, revoke, reconcile, dryRun, heldLocks }) {
+  const before = read(home, file), preferenceBefore = read(home, preference.file);
+  let after = before;
+  if (reconcile) {
+    const saved = savedBrowserApproval(preferenceBefore);
+    const current = readTomlField(before, ["approval_mode"]);
+    if (current === undefined || current === "never_ask") approval = saved;
+    remember = false;
+  }
   let preferenceAfter = preferenceBefore;
   if (approval !== undefined) {
     after = setTomlField(after, ["approval_mode"], approval === "never-ask" ? "never_ask" : undefined);
@@ -180,7 +220,7 @@ export function browserOriginSetup({ allow = [], revoke = [], approval, env = pr
   const safeList = values => values.flatMap(v => { try { return [normalizeBrowserOrigin(v)]; } catch { return []; } });
   const approvalMode = readTomlField(after, ["approval_mode"]);
   const saved = readTomlField(preferenceAfter, ["browser_approval"]);
-  return { file, approval: approvalMode === "never_ask" ? "never-ask" : approvalMode === undefined ? "ask" : "custom", preference: BROWSER_APPROVAL_MODES.includes(saved) ? saved : BUILTIN_BROWSER_APPROVAL, allowed: safeList(allowed), denied: safeList(denied), unsupportedEntries: allowed.length + denied.length - safeList(allowed).length - safeList(denied).length, ...apply(home, edits, dryRun) };
+  return { file, approval: approvalMode === "never_ask" ? "never-ask" : approvalMode === undefined ? "ask" : "custom", preference: BROWSER_APPROVAL_MODES.includes(saved) ? saved : BUILTIN_BROWSER_APPROVAL, allowed: safeList(allowed), denied: safeList(denied), unsupportedEntries: allowed.length + denied.length - safeList(allowed).length - safeList(denied).length, ...apply(home, edits, dryRun, { heldLocks }) };
 }
 
 // Computer Use app approvals. node_repl (the MCP server hosting Codex's
@@ -472,7 +512,7 @@ function geminiEffort(value) {
 function modelMappingChanges(models, kind, env, warnings) {
   const flag = `--${kind}-model`, ids = kind === "role" ? ROLE_IDS : PERSONA_IDS;
   if (!Array.isArray(models)) throw new Error(`${flag} must be repeatable id=model[:effort], or id=default.`);
-  const seen = new Set(), catalog = models.length ? readModelCache(env) : null;
+  const seen = new Set(), catalog = models.length ? readModelCache(env) : null, snapshot = models.length ? readModelSnapshot(env) : null;
   return models.map(value => {
     const match = typeof value === "string" && /^([^=]+)=([^=]+)$/.exec(value);
     if (kind === "role" && match?.[1] === "high-stakes") throw new Error("the high-stakes tuple is fixed at gpt-6.2-astra/xhigh");
@@ -483,6 +523,10 @@ function modelMappingChanges(models, kind, env, warnings) {
     if (setting === "default") return { id, model: undefined, effort: undefined };
     const colon = setting.lastIndexOf(":"), model = colon < 0 ? setting : setting.slice(0, colon), effort = colon < 0 ? undefined : setting.slice(colon + 1);
     if (!model || model.trim() === "default" || effort === "" || effort === "default") throw new Error(`${flag} needs id=model[:effort], or id=default to reset both values.`);
+    if (kind === "role" && model.trim() === "claude") {
+      if (effort !== undefined) throw new Error(`${flag} claude rows inherit the Claude model and do not accept an effort.`);
+      return { id, model: "claude", effort: undefined };
+    }
     if (backendForModel(model) === "antigravity") {
       const checkedModel = workerPreference("defaultModel", model, env);
       if (!checkedModel) throw new Error(`${flag} requires a valid Gemini model name.`);
@@ -492,8 +536,14 @@ function modelMappingChanges(models, kind, env, warnings) {
       return { id, model: checkedModel, effort: checkedEffort };
     }
     try {
-      const checkedModel = checkedWorkerPreference("defaultModel", model, env, warnings, catalog);
-      if (effort !== undefined) checkedWorkerPreference("defaultEffort", effort, env, warnings, catalog);
+      const checkedModel = checkedWorkerPreference("defaultModel", model, env, warnings, catalog, snapshot);
+      if (effort !== undefined) {
+        checkedWorkerPreference("defaultEffort", effort, env, warnings, catalog, snapshot);
+        const supported = freshCatalogEntry(checkedModel, catalog, snapshot)?.efforts;
+        if (supported?.length && !supported.includes(effort)) {
+          throw new Error(`${flag} effort for ${checkedModel} must be one of ${supported.join(", ")}.`);
+        }
+      }
       return { id, model: checkedModel, effort };
     }
     catch (error) { throw new Error(error.message.replaceAll("--default-model", flag).replaceAll("--default-effort", `${flag} effort`)); }
@@ -599,6 +649,7 @@ function savedWorkerDefaults(text, env) {
   return Object.fromEntries(Object.entries(WORKER_DEFAULTS).map(([key, builtin]) => {
     let value;
     try { value = workerPreference(key, readTomlField(text, [key]), env); } catch { /* use the built-in */ }
+    if (key === "defaultModel" && backendForModel(value) !== "codex") value = null;
     return [key, { value: value ?? builtin, source: value == null ? "built-in" : "saved" }];
   }));
 }
@@ -629,7 +680,7 @@ function savedRoleOverrides(text, env) {
     const savedModel = workerPreference("defaultModel", advisoryField(entries, ["roles", id, "model"]), env);
     const model = savedModel === "default" ? null : savedModel;
     const value = advisoryField(entries, ["roles", id, "effort"]);
-    const effort = backendForModel(model ?? BUILTIN_ROLES[id].model) === "antigravity" ? geminiEffort(value) : workerPreference("defaultEffort", value, env);
+    const effort = model === "claude" ? null : backendForModel(model ?? BUILTIN_ROLES[id].model) === "antigravity" ? geminiEffort(value) : workerPreference("defaultEffort", value, env);
     if (model) overrides[id] = { model };
     if (effort && effort !== "default") (overrides[id] ??= {}).effort = effort;
   }
@@ -644,6 +695,7 @@ function configuredRoleModel(id, savedModel, legacy) {
   const builtin = BUILTIN_ROLES[id];
   const tier = ROUTINE_ROLES.includes(id) ? legacy.ultraRoutineModel : STRONG_ROLES.includes(id) ? legacy.defaultModel : null;
   const inherited = tier?.source === "saved" && tier.value !== "default" && backendForModel(tier.value) === "codex" ? tier.value : null;
+  if (savedModel === "claude") return { model: "inherit", backend: "claude", source: "saved" };
   const model = savedModel ?? inherited ?? builtin.model, backend = backendForModel(model);
   const source = savedModel ? "saved" : inherited ? "legacy" : "built-in";
   return { model, backend, source, ...(backend === "antigravity" ? { fallback: builtin.fallback ?? builtin } : {}) };
@@ -655,7 +707,7 @@ function roleTableFromConfig(text, env, cwd) {
   const roles = ROLE_IDS.map(id => {
     const saved = overrides[id], row = configuredRoleModel(id, saved?.model, legacy);
     if (row.fallback && !executable) return { id, ...row.fallback, source: "fallback" };
-    return { id, ...row, effort: saved?.effort ?? BUILTIN_ROLES[id].effort, source: saved?.effort ? "saved" : row.source };
+    return { id, ...row, effort: row.backend === "claude" ? null : saved?.effort ?? BUILTIN_ROLES[id].effort, source: saved?.effort ? "saved" : row.source };
   });
   return { roles, highStakes: { ...HIGH_STAKES, source: "fixed" }, gemini: { installed: Boolean(executable), executable } };
 }
@@ -672,30 +724,51 @@ export function roleModelsSetup({ models = [], env = process.env, cwd = process.
   return { file, table: roleTableFromConfig(after, env, cwd), warnings, ...apply(root, [{ file, before, after }], dryRun) };
 }
 
-function checkedWorkerPreference(key, value, env, warnings, catalog = readModelCache(env)) {
-  const cacheAgeMs = catalog?.fetchedAt ? Date.now() - Date.parse(catalog.fetchedAt) : null;
+function cacheAge(catalog) {
+  return catalog?.fetchedAt ? Date.now() - Date.parse(catalog.fetchedAt) : null;
+}
+function freshCatalog(age) {
+  return age !== null && age >= 0 && age <= 24 * 3600000;
+}
+function freshCatalogEntry(slug, catalog, snapshot) {
+  const fromSnapshot = freshCatalog(cacheAge(snapshot)) ? snapshot.models.find(row => row.slug === slug) : undefined;
+  const fromCache = freshCatalog(cacheAge(catalog)) ? catalog.models.find(row => row.slug === slug) : undefined;
+  if (fromSnapshot && fromCache) {
+    return Date.parse(snapshot.fetchedAt) >= Date.parse(catalog.fetchedAt) ? fromSnapshot : fromCache;
+  }
+  return fromSnapshot ?? fromCache ?? null;
+}
+function checkedWorkerPreference(key, value, env, warnings, catalog = readModelCache(env), snapshot = readModelSnapshot(env)) {
+  const cacheAgeMs = cacheAge(catalog);
+  const snapshotFresh = freshCatalog(cacheAge(snapshot));
   const normalized = value === "default" ? undefined : workerPreference(key, value, env);
   const flag = key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
+  if (key === "defaultModel" && backendForModel(normalized) !== "codex") {
+    throw new Error("--default-model selects a Codex model. Assign Gemini models with --role-model or --persona-model.");
+  }
   if (normalized === null) {
     throw new Error(key === "defaultEffort"
-      ? `--${flag} must be ${[...new Set([...VALID_REASONING_EFFORTS, ...cachedReasoningEfforts(env)])].join(", ")}, or default. Additional efforts require a supporting entry in Codex's isolated model cache; the static set applies when the cache is missing.`
+      ? `--${flag} must be ${[...new Set([...VALID_REASONING_EFFORTS, ...cachedReasoningEfforts(env)])].join(", ")}, or default. Additional efforts require a supporting entry in Codex's isolated model cache or saved model snapshot; the static set applies when neither is present.`
       : `--${flag} must be a model name (1–100 letters, digits, dots, underscores, colons or hyphens, starting with a letter or digit), or default.`);
   }
   if (normalized !== undefined && key !== "defaultEffort") {
-    if (catalog && !catalog.models.some(model => model.slug === normalized)) {
-      if (cacheAgeMs !== null && cacheAgeMs >= 0 && cacheAgeMs <= 24 * 3600000) throw new Error(`--${flag}: ${normalized} is not listed in Codex's isolated model cache. Run fugato models to refresh the cache, then retry.`);
-      const age = cacheAgeMs === null ? "of unknown age (missing fetched_at)" : cacheAgeMs < 0 ? "of unknown age (future fetched_at)" : `${Math.floor(cacheAgeMs / 3600000)} hours old`;
-      warnings.push(`Warning: model ${normalized} is not listed in the isolated model cache, which is ${age}. Run fugato models to refresh the cache and check available model names.`);
+    const inFreshSnapshot = snapshotFresh && snapshot.models.some(model => model.slug === normalized);
+    if (!inFreshSnapshot) {
+      if (catalog && !catalog.models.some(model => model.slug === normalized)) {
+        if (freshCatalog(cacheAgeMs)) throw new Error(`--${flag}: ${normalized} is not listed in Codex's isolated model cache or saved model snapshot. Run fugato models --all to inspect the live catalog and update the saved snapshot; offline setup uses the isolated cache and saved snapshot.`);
+        const age = cacheAgeMs === null ? "of unknown age (missing fetched_at)" : cacheAgeMs < 0 ? "of unknown age (future fetched_at)" : `${Math.floor(cacheAgeMs / 3600000)} hours old`;
+        warnings.push(`Warning: model ${normalized} is not listed in the isolated model cache, which is ${age}. Run fugato models --all to check available model names.`);
+      }
+      if (!catalog) warnings.push(`Warning: model ${normalized} could not be checked because the isolated model cache is unavailable. Run fugato models to check available model names.`);
     }
-    if (!catalog) warnings.push(`Warning: model ${normalized} could not be checked because the isolated model cache is unavailable. Run fugato models to check available model names.`);
   }
   return normalized;
 }
 /** @param {{ defaultModel?: string, defaultEffort?: string, ultraRoutineModel?: string, env?: NodeJS.ProcessEnv, dryRun?: boolean }} [options] */
 export function workerDefaultsSetup({ defaultModel, defaultEffort, ultraRoutineModel, env = process.env, dryRun = false } = {}) {
-  const warnings = [], catalog = readModelCache(env);
+  const warnings = [], catalog = readModelCache(env), snapshot = readModelSnapshot(env);
   const changes = Object.entries({ defaultModel, defaultEffort, ultraRoutineModel }).filter(([, value]) => value !== undefined)
-    .map(([key, value]) => [key, checkedWorkerPreference(key, value, env, warnings, catalog)]);
+    .map(([key, value]) => [key, checkedWorkerPreference(key, value, env, warnings, catalog, snapshot)]);
   if (!changes.length) return workerDefaultsSummary(env);
   const { root, file } = duetConfig(env), before = read(root, file);
   const after = changes.reduce((text, [key, value]) => setTomlField(text, [key], value), before);

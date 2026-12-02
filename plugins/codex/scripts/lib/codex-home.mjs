@@ -21,6 +21,25 @@ function contains(parent, child) {
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
+// realpath may retain a volume's preferred spelling, and cannot resolve
+// missing suffixes. Compare existing ancestors by identity. For missing
+// components, reject ambiguous case and Unicode-normalization aliases.
+function mayContain(parent, child) {
+  if (contains(parent, child)) return true;
+  const fold = part => part.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
+  const a = parent.split(path.sep), b = child.split(path.sep);
+  if (a.length > b.length || !a.every((part, i) => fold(part) === fold(b[i]))) return false;
+  let left = parent, right = b.slice(0, a.length).join(path.sep) || path.sep;
+  while (left !== right) {
+    const l = fs.statSync(left, { throwIfNoEntry: false }), r = fs.statSync(right, { throwIfNoEntry: false });
+    if (l || r) return Boolean(l && r && l.dev === r.dev && l.ino === r.ino);
+    left = path.dirname(left);
+    right = path.dirname(right);
+    if (left === path.dirname(left) && right === path.dirname(right)) break;
+  }
+  return true;
+}
+
 export function resolveIsolatedCodexHome(env = process.env) {
   const userHome = env.HOME || env.USERPROFILE || os.homedir();
   const requested = env.CODEX_COMPANION_HOME || path.join(userHome, ".claude", "codex-isolated");
@@ -40,7 +59,7 @@ export function resolveIsolatedCodexHome(env = process.env) {
   ].filter(Boolean);
   for (const normalHome of normalHomes) {
     const normal = canonicalPath(normalHome);
-    if (contains(normal, isolated) || contains(isolated, normal)) {
+    if (mayContain(normal, isolated) || mayContain(isolated, normal)) {
       throw new Error("Isolated Codex home must not overlap the normal Codex home or SQLite storage (including symlinks).");
     }
   }

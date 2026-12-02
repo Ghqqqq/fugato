@@ -1,4 +1,5 @@
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,7 +7,7 @@ import { makeTempDir, run } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { classifyRuntimeError } from "../plugins/codex/scripts/lib/runtime-errors.mjs";
 import { codexRuntimeDiagnostic } from "../plugins/codex/scripts/lib/codex-home.mjs";
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 for (const [message, reason] of [
   ["workspace routing discovery timed out", "timeout"],
   ["connect EPERM /tmp/runtime.sock", "sandbox-or-permission"],
@@ -35,7 +36,7 @@ test("confirmed logout still prints isolated login, unknown runtime errors do no
 
 test("setup reports an invokable fugato when CODEX_COMPANION is unset", () => {
   const bin = makeTempDir("duet14-a-"); installFakeCodex(bin);
-  const duet = new URL("../plugins/codex/bin/fugato", import.meta.url).pathname;
+  const duet = fileURLToPath(new URL("../plugins/codex/bin/fugato", import.meta.url));
   fs.symlinkSync(duet, path.join(bin, "fugato"));
   const env = { ...buildEnv(bin), CODEX_COMPANION_HOME: path.join(bin, "isolated"), CODEX_COMPANION: undefined };
   const result = run(process.execPath, [script, "setup", "--json"], { cwd: bin, env });

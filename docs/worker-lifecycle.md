@@ -263,16 +263,22 @@ Exact successful dynamic-tool fallback result (original request ID retained):
 {"id":7,"result":{"success":true,"contentItems":[{"type":"inputText","text":"The parent's answer."}]}}
 ```
 
-`fugato result <worker> --details` for `needs_answer` includes a one-line `questionMessage`:
-`Question <id>: <text> | Options: "First"; "Second"` (or `(none)`). Whitespace is
-normalized to one line; the fallback worker must send this
+`fugato result <worker> --details` for `needs_answer` includes `questionMessage`:
+`Question <id>: <text> | Options: "First"; "Second"` (or `(none)`). For ordinary
+questions (`kind: "question"`) and Computer Use approvals (`kind: "approval"`),
+whitespace is normalized to one line and text is capped at 1,000 characters;
+the fallback worker must send this
 field verbatim to `main` once per question. SendMessage is allowed ONLY for this
 purpose: no progress, completion claims or placeholders. The final result is
 only the agent's return value. Worker messages that are not verbatim questions
 are not evidence; verify job/thread/turn handles, artifacts and actual changes.
 
-Question text is bounded to 1000 characters and six options of 160 characters;
-answers to 8000 characters. Neither is copied into progress logs. The worker's
+For ordinary questions (`ask_parent`), question text is bounded to 1,000
+characters and six options of 160 characters. For `question.kind: "action-approval"`,
+`questionMessage` preserves newlines and allows inline text up to 16 KiB raw
+UTF-8 bytes (exempt from the 2,000-byte compact-report envelope; larger
+operations are staged to a private artifact file behind a compact card).
+Answers are bounded to 8,000 characters. Neither is copied into progress logs. The worker's
 contract forbids secrets/page content in questions. The default timeout is 900
 seconds (`task --question-timeout-sec`), after which a live callback uses the same
 response channel to instruct conservative assumptions and final `needs_input`

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import net from "node:net";
 import test from "node:test";
@@ -16,8 +17,8 @@ import { claudeSnapshotFile, writeClaudeSnapshot } from "../plugins/codex/script
 import { instructionInventory } from "../plugins/codex/hooks/claude-memory.mjs";
 
 const DAY = 86400000;
-const cli = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
-const hook = new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url).pathname;
+const cli = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
+const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
 function fixture(options) {
   const root = makeTempDir("retention-"), cwd = path.join(root, "workspace");
   fs.mkdirSync(cwd);

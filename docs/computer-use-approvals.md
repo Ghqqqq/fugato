@@ -210,14 +210,16 @@ Tool-call blockers are captured from completed `mcpToolCall` items while the
 turn runs; only the matched identifiers are retained, never the tool arguments or
 payload. The detailed report preserves a stored `blockersOmitted` count when
 present; it does not restore blockers already omitted from the stored report.
-Typed server-request refusals force `blocked` even when the model claims
-completion. Approval messages use only method, kind, server and origin, which
-also survive compact projection; details retain the safe request ID (string IDs
-hashed). No raw request payload is included.
-The four typed failed-turn blockers above also exit 2, preserving the original
-error text with display cleanup in details; a recovered error notification on
-a successful turn does not alone trigger them. Other failures remain `failed`,
-exit 1. See [runtime blocker actions](worker-operations.md#direct-mode).
+On a zero-exit turn, typed server-request refusals force `blocked` (exit 2)
+even when the model claims completion. Approval messages use only method, kind,
+server and origin, which also survive compact projection; details retain the
+safe request ID (string IDs hashed). No raw request payload is included.
+On a nonzero exit, only classified turn-failure blockers (`codex_runtime_restarted`
+and the four typed failed-turn blockers above) force `blocked` (exit 2),
+preserving the original error text with display cleanup in details; a recovered
+error notification on a successful turn does not alone trigger them. Other
+nonzero failures remain `failed` (exit 1) while retaining any captured refusal
+blockers. See [runtime blocker actions](worker-operations.md#direct-mode).
 
 ## Tab cleanup on `Debugger unattached`
 

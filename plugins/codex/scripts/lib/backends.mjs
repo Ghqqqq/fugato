@@ -24,7 +24,7 @@ export function validateAntigravityTask({ options, sandbox, permissionPolicy, bu
   if (permissionPolicy || options["claude-permission-mode"] === "plan" || options["native-isolation"]) {
     throw new Error("Antigravity ACP does not support Claude permission mapping, plan mode or native isolation. Use a Codex worker for those tasks.");
   }
-  for (const flag of ["fork", "fast", "approve-browser-origin", "approve-computer-app"]) {
+  for (const flag of ["fork", "fast", "ultrafast", "approve-browser-origin", "approve-computer-app"]) {
     if (options[flag] !== undefined && options[flag] !== false) throw new Error(`--${flag} is only supported by the Codex backend.`);
   }
   if (budget?.maxTokens != null) throw new Error("Antigravity ACP does not report per-turn token usage for --max-tokens. Use --max-minutes to bound a Google worker.");

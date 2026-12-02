@@ -3,12 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { readBookkeeping } from "./fs.mjs";
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
-import { resolveStateRoot, resolveStateDirForRoot, removeJobsFromState, unresolvedTask, withJournalLock } from "./state.mjs";
+import { resolveStateRoot, resolveStateDirForRoot, removeJobsFromState, journalFinishPending, legacyStateSources, legacySourceFingerprint, trustedLegacyPath, validMigrationMarker, unresolvedTask, withJournalLock } from "./state.mjs";
 import { spawnOwned } from "./process.mjs";
-import { inertIndexlessWorkspace } from "./indexless-state.mjs";
-import { resolveSessionMarkersRoot, planSessionMarkers, pruneSessionMarkers } from "./session-markers.mjs";
-import { planRuns, pruneRuns, RUN_SESSIONS_DIR } from "./run-journal.mjs";
+import { inertIndexlessWorkspace, WORKSPACE_KEY_PATTERN } from "./indexless-state.mjs";
+import { resolveSessionMarkersRoot, markerJobProtected, pendingMarkerJob, planSessionMarkers, pruneSessionMarkers } from "./session-markers.mjs";
+import { planRuns, pruneRuns, showRun, RUN_SESSIONS_DIR } from "./run-journal.mjs";
 import { CodexAppServerClient } from "./app-server.mjs";
 import { ensureBrokerSession } from "./broker-lifecycle.mjs";
 import { CLAUDE_MEMORY_DIR, planClaudeSnapshots, pruneClaudeSnapshots } from "./claude-memory.mjs";
@@ -198,7 +199,8 @@ function pruneMissingJobMarkers({ env, jobFiles = null, deadline = Infinity, lim
     try {
       if (!fs.lstatSync(candidate).isFile()) continue;
       const marker = readJson(candidate), file = marker?.jobFile;
-      if (!safeId(marker?.jobId) || typeof file !== "string" || !path.isAbsolute(file) || path.basename(candidate) !== `${marker.jobId}.json`) continue;
+      if (!marker || typeof marker !== "object" || Array.isArray(marker) || (marker.v !== undefined && marker.v !== 1) ||
+          !safeId(marker.jobId) || typeof file !== "string" || !path.isAbsolute(file) || path.basename(candidate) !== `${marker.jobId}.json`) continue;
       if (jobFiles && !jobFiles.has(file)) continue;
       const jobs = path.dirname(file), workspace = path.dirname(jobs), root = resolveStateRoot(env);
       if (path.dirname(workspace) !== root || path.basename(jobs) !== "jobs" || path.basename(file) !== `${marker.jobId}.json`) continue;
@@ -207,6 +209,7 @@ function pruneMissingJobMarkers({ env, jobFiles = null, deadline = Infinity, lim
       // a pruned job. Listing also checks directory readability before unlink.
       fs.readdirSync(workspace); fs.readdirSync(jobs);
       if (fs.existsSync(path.join(workspace, ".state-lock")) || fs.lstatSync(file, { throwIfNoEntry: false })) continue;
+      if (pendingMarkerJob(workspace, marker.jobId) || markerJobProtected(candidate, env)) continue;
       const stat = regularStat(candidate);
       if (!stat) continue;
       fs.unlinkSync(candidate);
@@ -220,7 +223,8 @@ function pruneMissingJobMarkers({ env, jobFiles = null, deadline = Infinity, lim
 
 async function maintainStaleJobs({ env, now, directory, broker }) {
   const deadline = Date.now() + MAINTENANCE_BUDGET_MS;
-  const file = path.join(directory, "maintenance.json"), previous = readJson(file) ?? {};
+  const file = path.join(directory, "maintenance.json"), previous = readBookkeeping(file, value =>
+    [value.markerCursor, value.jobCursor].every(cursor => cursor === undefined || typeof cursor === "string")) ?? {};
   const markers = pruneMissingJobMarkers({ env, deadline, after: previous.markerCursor });
   const report = { jobsReconciled: 0, reconciliationAttempts: 0, markersDeleted: markers.markersDeleted, bytesFreed: markers.bytesFreed, errors: markers.errors };
   const candidates = [];
@@ -265,7 +269,8 @@ async function maintainStaleJobs({ env, now, directory, broker }) {
   return report;
 }
 function validateJob(job) {
-  if (!job || !safeId(job.id) || typeof job.status !== "string" || !job.status) throw new Error("Invalid job record.");
+  if (!job || !safeId(job.id) || typeof job.status !== "string" || !job.status ||
+      [job.threadId, job.sourceThreadId].some(id => id != null && typeof id !== "string")) throw new Error("Invalid job record.");
 }
 function expired(job, cutoff, record = job, orphan = false) {
   const timestamp = Date.parse(job.completedAt ?? job.updatedAt);
@@ -276,7 +281,40 @@ function expired(job, cutoff, record = job, orphan = false) {
     .every(value => Number.isFinite(Date.parse(value)) && Date.parse(value) < cutoff);
   return (!active(job) || oldOrphan) && !unresolvedTask({ ...job, ...record }) && Number.isFinite(timestamp) && timestamp < cutoff && !job.ownerAttached && !alive(job.pid);
 }
-function eligibleRecord(index, record, cutoff) {
+const safeRunId = value => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(value) && ![".", ".."].includes(value);
+function unrecordedFinish(job, env, runCache = null, cache = null) {
+  if (!journalFinishPending(job)) return false;
+  // Earlier writers may have committed the finish and its report, then
+  // stopped before persisting the acknowledgement in the private record.
+  try {
+    if (!safeRunId(job.runId)) return true;
+    const stateDir = job.runStateDir ?? resolveStateDirForRoot(job.workspaceRoot, env);
+    const runDirectory = path.join(stateDir, "runs", job.runId);
+    const journalFile = path.join(runDirectory, "journal.jsonl");
+    const before = regularStat(journalFile);
+    const cached = runCache?.get(runDirectory);
+    let run;
+    if (cached && ((before && cached.stat && cached.stat.ino === before.ino && cached.stat.mtimeMs === before.mtimeMs &&
+        cached.stat.size === before.size && cached.stat.ctimeMs === before.ctimeMs) || (!before && cached.stat === null))) {
+      run = cached.run;
+    } else {
+      runCache?.delete(runDirectory);
+      try { run = showRun(job.workspaceRoot, job.sessionId, job.runId, env); }
+      catch (error) { run = { __unreadable: error }; }
+      const after = regularStat(journalFile);
+      if ((!before && !after) || (before && after && before.ino === after.ino && before.mtimeMs === after.mtimeMs &&
+          before.size === after.size && before.ctimeMs === after.ctimeMs)) {
+        runCache?.set(runDirectory, { stat: after, run });
+      }
+    }
+    if (run.__unreadable) return true;
+    if (run.directory !== runDirectory) return true;
+    const saved = run.jobs.find(item => item.jobId === job.id && item.workspaceRoot === job.workspaceRoot);
+    if (saved?.status !== job.status || !saved.report || run.issues.some(issue => issue.jobId === job.id && issue.kind === "missing_artifact")) return true;
+    return readJson(path.join(run.directory, saved.report), cache)?.status !== job.status;
+  } catch { return true; }
+}
+function eligibleRecord(index, record, cutoff, env, runCache = null, cache = null) {
   if ([index, record].some(job => alive(job?.pid) || alive(job?.launcherPid))) return false;
   // A missing private record cannot establish that a queued/running launch
   // ended. Keep its remaining evidence unless the index proves quiescence.
@@ -284,12 +322,16 @@ function eligibleRecord(index, record, cutoff) {
     && !protectionReason(index) && expired(index, cutoff)
     && [index.createdAt, index.startedAt, index.updatedAt].filter(value => value != null)
       .every(value => Number.isFinite(Date.parse(value)) && Date.parse(value) < cutoff);
-  return index ? expired(index, cutoff, record) && expired(record, cutoff) : expired(record, cutoff, record, true);
+  const aged = index ? expired(index, cutoff, record) && expired(record, cutoff) : expired(record, cutoff, record, true);
+  if (!aged || unrecordedFinish(record, env, runCache, cache)) return false;
+  if (index?.runId === record.runId && index?.runStateDir === record.runStateDir && index?.status === record.status) return true;
+  return !unrecordedFinish(index, env, runCache, cache);
 }
 function protectionReason(...jobs) {
   if (jobs.some(job => job && active(job))) return "active";
   if (jobs.some(job => job?.ownerAttached)) return "owner-attached";
   if (jobs.some(job => alive(job?.pid) || alive(job?.launcherPid))) return "pid-alive";
+  if (jobs.some(journalFinishPending)) return "journal-finish-pending";
   if (unresolvedTask(Object.assign({}, ...jobs))) return "unresolved";
   return null;
 }
@@ -317,7 +359,39 @@ function artifactFiles(workspace, job) {
     return { path: file, bytes: stat?.isFile() ? stat.size : 0 };
   });
 }
-function workspaceRecords(workspace, { state = null, locked = false, cache = null } = {}) {
+function hasMarkerFingerprint(markerEntry) {
+  return Number.isSafeInteger(markerEntry?.count) && Number.isFinite(markerEntry?.mtimeMs) && Array.isArray(markerEntry?.ids);
+}
+function checkWorkspaceMigration(workspace, legacySources, { cache = null, locked = false, state = null } = {}) {
+  const file = path.join(workspace, ".legacy-migration.json");
+  const marker = readJson(file);
+  if ((marker !== null || regularStat(file)) && (!Array.isArray(marker?.pending) || marker.pending.length ||
+      (marker.version !== undefined || marker.sources !== undefined) && !validMigrationMarker(workspace, marker))) {
+    throw new Error("Legacy jobs may still be pending migration; references are unknown.");
+  }
+  let destinationRecords;
+  const loadDestination = () => {
+    if (destinationRecords !== undefined) return destinationRecords;
+    destinationRecords = (state || fs.lstatSync(path.join(workspace, "state.json"), { throwIfNoEntry: false }))
+      ? workspaceRecords(workspace, { state, cache, locked })
+      : null;
+    return destinationRecords;
+  };
+  for (const { root, rule } of legacySources) {
+    const source = path.join(root, path.basename(workspace));
+    if (!trustedLegacyPath(source, "directory", rule, true)) continue;
+    const markerEntry = marker?.sources?.[source];
+    if (!markerEntry || marker?.pending?.some(item => item.stateDir === source)) {
+      throw new Error("Workspace has an unmigrated legacy source.");
+    }
+    const dest = hasMarkerFingerprint(markerEntry) ? null : loadDestination();
+    if (!migratedSourceVerified(source, { rule }, markerEntry, dest, cache)) {
+      throw new Error("Legacy source contents diverged from its migration marker.");
+    }
+  }
+}
+
+function workspaceRecords(workspace, { state = null, locked = false, cache = null, legacyRule = null } = {}) {
   realDirectory(workspace);
   const lock = path.join(workspace, ".state-lock");
   if (!locked && fs.existsSync(lock)) throw new Error("Workspace state is locked; skipping.");
@@ -325,8 +399,9 @@ function workspaceRecords(workspace, { state = null, locked = false, cache = nul
   if (migration?.pending?.length) throw new Error("Legacy jobs are still pending migration; references are unknown.");
   const indexFile = path.join(workspace, "state.json");
   const before = regularStat(indexFile);
+  if (before && legacyRule && !trustedLegacyPath(indexFile, "file", legacyRule)) throw new Error("Unsafe legacy index.");
   const index = state ?? readJson(indexFile);
-  if (index !== null && !Array.isArray(index.jobs)) throw new Error("Invalid job-state index.");
+  if ((before || index !== null) && !Array.isArray(index?.jobs)) throw new Error("Invalid job-state index.");
   const indexed = index?.jobs ?? [], records = new Map();
   for (const job of indexed) {
     validateJob(job);
@@ -336,18 +411,62 @@ function workspaceRecords(workspace, { state = null, locked = false, cache = nul
   const jobsDir = path.join(workspace, "jobs");
   try {
     realDirectory(jobsDir);
+    if (legacyRule && !trustedLegacyPath(jobsDir, "directory", legacyRule)) throw new Error("Unsafe legacy jobs directory.");
     for (const entry of fs.readdirSync(jobsDir, { withFileTypes: true })) {
       if (!entry.name.endsWith(".json") || entry.name.endsWith(".result.json") || entry.name.endsWith(".steering.json")) continue;
-      const record = readJson(path.join(jobsDir, entry.name), cache);
+      const file = path.join(jobsDir, entry.name);
+      if (legacyRule && !trustedLegacyPath(file, "file", legacyRule)) throw new Error("Unsafe legacy job record.");
+      let record = readJson(file, cache);
+      if (legacyRule && record && record.id === undefined) record = { ...record, id: entry.name.slice(0, -5) };
       validateJob(record);
       if (entry.name !== `${record.id}.json`) throw new Error("Job file id does not match its name.");
       records.set(record.id, { index: records.get(record.id)?.index ?? null, record });
     }
   } catch (error) { if (error.code !== "ENOENT") throw error; }
-  if (index === null && records.size) throw new Error("Missing job-state index.");
+  if (!legacyRule && index === null && records.size) throw new Error("Missing job-state index.");
   const after = regularStat(indexFile);
   if (before?.ino !== after?.ino || before?.mtimeMs !== after?.mtimeMs || before?.size !== after?.size || (!locked && fs.existsSync(lock))) throw new Error("Workspace changed while reading; skipping.");
   return records;
+}
+
+function sourceRecordMatchesDestination(source, destination) {
+  if (!destination) return false;
+  if (active(source) || alive(source.pid) || alive(source.launcherPid)) return false;
+  if (source.threadId != null && destination.threadId !== source.threadId) return false;
+  if (source.sourceThreadId != null && destination.sourceThreadId !== source.sourceThreadId) return false;
+  const sourceUpdated = Date.parse(source.updatedAt ?? source.completedAt ?? "");
+  const destinationUpdated = Date.parse(destination.updatedAt ?? destination.completedAt ?? "");
+  return Number.isFinite(sourceUpdated) && Number.isFinite(destinationUpdated) && sourceUpdated <= destinationUpdated;
+}
+
+function migratedSourceVerified(sourceWorkspace, sourceEntry, markerEntry, destinationRecords, cache, sourceRecords = null) {
+  const records = sourceRecords ?? workspaceRecords(sourceWorkspace, { legacyRule: sourceEntry.rule, cache });
+  for (const { index, record } of records.values()) {
+    for (const source of [index, record]) {
+      if (source && active(source) && alive(source.pid)) return false;
+    }
+  }
+  if (hasMarkerFingerprint(markerEntry)) {
+    const fingerprint = legacySourceFingerprint(sourceWorkspace, records);
+    if (fingerprint.count !== markerEntry.count || fingerprint.mtimeMs !== markerEntry.mtimeMs ||
+        fingerprint.ids.length !== markerEntry.ids.length ||
+        !fingerprint.ids.every((id, index) => id === markerEntry.ids[index])) return false;
+    if (markerEntry.digest !== undefined && fingerprint.digest !== markerEntry.digest) return false;
+    return true;
+  }
+  // Markers written before source fingerprints were added can still be
+  // retired safely when an empty source stayed empty for an imported:0 marker,
+  // or when every source record is represented by a destination record at least
+  // as new. A missing, live, or newer source record remains protected.
+  if (!records.size) return markerEntry.imported === 0;
+  if (!destinationRecords) return false;
+  for (const { index, record } of records.values()) {
+    const destEntry = destinationRecords.get(record?.id ?? index?.id);
+    if (record && !destEntry?.record) return false;
+    const destination = destEntry?.record ?? destEntry?.index;
+    for (const source of [index, record]) if (source && !sourceRecordMatchesDestination(source, destination)) return false;
+  }
+  return true;
 }
 
 // Every surviving job may be a follow-up address, even after it finishes.
@@ -378,10 +497,45 @@ function reservationSessions(env, removed = []) {
   return sessions;
 }
 
-function inspectWorkspaces(env, cutoff, { retainAll = false, cache = null } = {}) {
+function inspectWorkspaces(env, cutoff, { retainAll = false, cache = null, runCache = null } = {}) {
   const jobs = [], referenced = new Set(), errors = [], retained = [];
   const inertWorkspaces = [], workspacesRetained = [];
   let incomplete = false;
+  let legacySources;
+  try { legacySources = legacyStateSources(env, true); }
+  catch (error) {
+    errors.push(errorEntry({ scope: "legacy-state" }, error));
+    return { jobs, referenced, errors, retained, inertWorkspaces, workspacesRetained, incomplete: true };
+  }
+  // Older sessions may still publish jobs even after the first import. Scan
+  // the legacy originals read-only, including workspaces never opened here.
+  for (const { root, rule } of legacySources) {
+    try {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        const workspace = path.join(root, entry.name);
+        if (!entry.isDirectory() || !trustedLegacyPath(workspace, "directory", rule, true)) continue;
+        const sourceRecords = workspaceRecords(workspace, { legacyRule: rule, cache });
+        const destination = path.join(resolveStateRoot(env), entry.name);
+        let verified = false;
+        try {
+          realDirectory(destination);
+          const markerFile = path.join(destination, ".legacy-migration.json"), marker = readJson(markerFile);
+          const markerStat = regularStat(markerFile);
+          if (markerStat && validMigrationMarker(destination, marker) && marker.sources[workspace] &&
+              !marker.pending.some(item => item.stateDir === workspace) &&
+              fs.lstatSync(path.join(destination, "state.json"), { throwIfNoEntry: false })) {
+            const destinationRecords = workspaceRecords(destination, { cache });
+            verified = migratedSourceVerified(workspace, { rule }, marker.sources[workspace], destinationRecords, cache, sourceRecords);
+          }
+        } catch { /* A source that cannot be verified remains a reference. */ }
+        if (!verified) {
+          for (const { index, record } of sourceRecords.values()) {
+            for (const job of [index, record]) for (const id of [job?.threadId, job?.sourceThreadId]) if (id) referenced.add(id);
+          }
+        }
+      }
+    } catch (error) { errors.push(errorEntry({ scope: "legacy-state", path: root }, error)); }
+  }
   try {
     const root = resolveStateRoot(env);
     realDirectory(root);
@@ -393,17 +547,41 @@ function inspectWorkspaces(env, cutoff, { retainAll = false, cache = null } = {}
         continue;
       }
       try {
+        checkWorkspaceMigration(workspace, legacySources, { cache });
         if (!fs.lstatSync(path.join(workspace, "state.json"), { throwIfNoEntry: false })) {
           try {
-            // Match thread inventory: broker/journal-only or empty directories
-            // have no private job records and cannot hold thread references.
-            let files = [];
-            try {
-              const jobsDir = path.join(workspace, "jobs");
+            const rootEntries = fs.readdirSync(workspace);
+            if (!rootEntries.length) continue;
+            const jobsDir = path.join(workspace, "jobs");
+            const jobsStat = fs.lstatSync(jobsDir, { throwIfNoEntry: false });
+            const hasLock = Boolean(fs.lstatSync(path.join(workspace, ".state-lock"), { throwIfNoEntry: false }));
+            const isWorkspaceKey = WORKSPACE_KEY_PATTERN.test(path.basename(workspace));
+            // A directory that does not match a workspace key and carries no
+            // job-state markers belongs to another tool.
+            if (!isWorkspaceKey && !jobsStat && !hasLock && !rootEntries.includes(".legacy-migration.json")) continue;
+            let jobEntries = [];
+            if (jobsStat) {
               realDirectory(jobsDir);
-              files = fs.readdirSync(jobsDir).filter(name => /^[\w-]+\.json$/.test(name));
-            } catch (error) { if (error.code !== "ENOENT") throw error; }
-            if (!files.length) continue;
+              jobEntries = fs.readdirSync(jobsDir);
+            }
+            const knownNonJob = new Set(["broker.json", "approvals", "runs"]);
+            // A cleanly initialized workspace with no job files yet (empty jobs/,
+            // already-validated migration marker, and non-symlinked auxiliary state)
+            // has no unindexed job references. Any file inside jobs/, lock, symlink,
+            // or unknown root entry must pass full indexless provenance inspection.
+            const onlyCleanEmptyState = !hasLock && !jobEntries.length && rootEntries.every(name => {
+              if (name !== "jobs" && name !== ".legacy-migration.json" && !knownNonJob.has(name)) return false;
+              const stat = fs.lstatSync(path.join(workspace, name), { throwIfNoEntry: false });
+              return Boolean(stat && !stat.isSymbolicLink());
+            });
+            if (onlyCleanEmptyState) {
+              if (fs.lstatSync(path.join(workspace, ".state-lock"), { throwIfNoEntry: false }) ||
+                  fs.lstatSync(path.join(workspace, "state.json"), { throwIfNoEntry: false })) {
+                incomplete = true;
+                workspacesRetained.push({ workspace, reason: "changed-during-read" });
+              }
+              continue;
+            }
             const inspected = inertIndexlessWorkspace(workspace, { cutoffMs: cutoff });
             if (inspected.reason) { incomplete = true; workspacesRetained.push({ workspace, reason: inspected.reason }); }
             else inertWorkspaces.push({ workspace, bytes: inspected.bytes });
@@ -418,7 +596,7 @@ function inspectWorkspaces(env, cutoff, { retainAll = false, cache = null } = {}
         const candidates = [], protectedRecords = [];
         for (const { index, record } of records.values()) {
           const job = record ?? index;
-          let candidate = !retainAll && eligibleRecord(index, record, cutoff);
+          let candidate = !retainAll && eligibleRecord(index, record, cutoff, env, runCache, cache);
           let reason = candidate ? null : protectionReason(index, record);
           let bytes = 0;
           if (candidate) {
@@ -606,10 +784,10 @@ function planRooms(cutoff, { env = process.env } = {}) {
   }
   return { rooms, roomsRetained, errors };
 }
-function removeCleanWorktree(workspaceRoot, worktreePath, env) {
+function removeCleanWorktree(worktreePath, env) {
   // No --force: Git refuses dirty, untracked or locked worktrees.
   const result = spawnSync("git", ["worktree", "remove", "--", worktreePath], {
-    cwd: workspaceRoot, env: { ...env, GIT_OPTIONAL_LOCKS: "0" },
+    cwd: worktreePath, env: { ...env, GIT_OPTIONAL_LOCKS: "0" },
     encoding: "utf8", shell: false, windowsHide: true,
     maxBuffer: 8 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL"
   });
@@ -642,7 +820,7 @@ function pruneRooms(candidates, cutoff, { env = process.env } = {}) {
           return;
         }
         for (const worktree of inspected.cleanWorktrees) {
-          try { removeCleanWorktree(inspected.room.workspaceRoot, worktree.path, env); }
+          try { removeCleanWorktree(worktree.path, env); }
           catch (error) {
             const reason = `member ${worktree.member.name} worktree ${worktree.path} removal failed (${error.message})`;
             recordRoomRetention(report.roomsRetained, roomId, roomDir, reason);
@@ -868,8 +1046,8 @@ export function planRetention({ now = Date.now(), days, env = process.env } = {}
   resolveIsolatedCodexHome(env); // Enforce the test-home and normal-home guards before scanning.
   // Keep parsed private records only for this plan/apply cycle. Every reuse
   // still checks the file identity, timestamps and size, including under lock.
-  const cache = new Map();
-  const state = inspectWorkspaces(env, cutoffMs, { cache });
+  const cache = new Map(), runCache = new Map();
+  const state = inspectWorkspaces(env, cutoffMs, { cache, runCache });
   const markers = planSessionMarkers(cutoffMs, { env });
   if (state.jobs.length) {
     const jobFiles = new Set(state.jobs.map(job => path.join(job.workspace, "jobs", `${job.jobId}.json`)));
@@ -899,9 +1077,10 @@ export function planRetention({ now = Date.now(), days, env = process.env } = {}
   return plan;
 }
 
-export async function applyRetention(plan, { deleteThread } = {}) {
+export async function applyRetention(plan, { deleteThread, deletionFailure } = {}) {
   const report = { jobsDeleted: 0, runsDeleted: 0, runSessionsDeleted: 0, markersDeleted: 0, snapshotsDeleted: 0, importsDeleted: 0, agentNameSessionsDeleted: 0, agentNameTemporariesDeleted: 0, roomsDeleted: 0, admissionLocksDeleted: 0, approvalDirsDeleted: 0, threadsDeleted: 0, threadsSkipped: 0, bytesFreed: 0, inertWorkspaces: [], workspacesRetained: (plan?.workspacesRetained ?? []).map(item => ({ ...item })), roomsRetained: (plan?.roomsRetained ?? []).map(item => ({ ...item })), retained: (plan?.retained ?? []).map(item => ({ ...item })), errors: [...(plan?.errors ?? [])], days: plan?.days, warnings: [...(plan?.warnings ?? [])] };
   const cache = plan?.[CONTEXT]?.cache ?? new Map();
+  const runCache = new Map();
   try {
     const env = plan[CONTEXT]?.env ?? process.env, cutoff = Date.parse(plan.cutoff);
     if (!Number.isFinite(cutoff)) throw new Error("Invalid retention cutoff.");
@@ -931,11 +1110,12 @@ export async function applyRetention(plan, { deleteThread } = {}) {
         if (path.dirname(workspace) !== root) throw new Error("Workspace is outside the state root.");
         realDirectory(workspace);
         const removed = removeJobsFromState(workspace, state => {
+          checkWorkspaceMigration(workspace, legacyStateSources(env, true), { cache, locked: true, state });
           const records = workspaceRecords(workspace, { state, locked: true, cache }), selected = [];
           for (const id of ids) {
             const item = records.get(id);
             if (!item) continue;
-            if (!eligibleRecord(item.index, item.record, cutoff)) {
+            if (!eligibleRecord(item.index, item.record, cutoff, env, runCache, cache)) {
               recordRetention(report.retained, workspace, id, protectionReason(item.index, item.record));
               continue;
             }
@@ -1030,15 +1210,17 @@ export async function applyRetention(plan, { deleteThread } = {}) {
     report.errors.push(...approvals.errors);
     for (const thread of plan.threads) {
       try {
+        const unavailable = deletionFailure?.();
+        if (unavailable) throw unavailable;
+        if (!deleteThread) throw new Error("No broker thread/delete connection is available.");
         // Even expired jobs that failed to be removed now protect their threads.
         // Recheck references and rollout mtimes immediately before each RPC.
-        const state = inspectWorkspaces(env, cutoff, { retainAll: true, cache });
+        const state = inspectWorkspaces(env, cutoff, { retainAll: true, cache, runCache });
         if (state.errors.length || state.incomplete) throw new Error("Cannot safely recheck all workspace references.");
         const current = inspectThreads(env, cutoff, state.referenced);
         if (current.errors.length) throw new Error("Cannot safely recheck rollout activity.");
         const candidate = current.threads.find(item => item.threadId === thread.threadId);
         if (!candidate) { report.threadsSkipped += 1; continue; }
-        if (!deleteThread) throw new Error("No broker thread/delete connection is available.");
         const response = await deleteThread(thread.threadId);
         if (response === false || response?.unsupported || response?.skipped || response?.error || response?.supported === false) throw new Error(response?.error?.message || "thread/delete is unsupported or skipped.");
         report.threadsDeleted += 1;
@@ -1050,6 +1232,7 @@ export async function applyRetention(plan, { deleteThread } = {}) {
     report.threadsSkipped = (plan?.threads?.length ?? 0) - report.threadsDeleted;
   } finally {
     cache.clear();
+    runCache.clear();
   }
   return report;
 }
@@ -1077,13 +1260,19 @@ export async function applyRetentionWithBroker(plan, { cwd = process.cwd(), env 
         } finally { clearTimeout(timeout); }
       } catch (error) { failure = error; }
     }
-    return await applyRetention(plan, { deleteThread: async threadId => {
-      if (failure) throw failure;
+    return await applyRetention(plan, { deletionFailure: () => failure, deleteThread: async threadId => {
       try {
         const timeout = setTimeout(() => client.close().catch(() => {}), 10000);
-        try { return await client.request("thread/delete", { threadId }); }
+        try {
+          const response = await client.request("thread/delete", { threadId });
+          if (response?.unsupported || response?.supported === false) failure = new Error("Broker does not support thread/delete.");
+          return response;
+        }
         finally { clearTimeout(timeout); }
-      } catch (error) { failure = error; throw error; }
+      } catch (error) {
+        if (client.closed || client.exitResolved || error.failureSource === "transport" || error.rpcCode === -32601) failure = error;
+        throw error;
+      }
     } });
   } finally { await client?.close().catch(() => {}); }
 }
@@ -1127,7 +1316,7 @@ export async function runAutomaticRetention({ cwd = process.cwd(), now = Date.no
     release = acquireAutomaticLock(directory);
     if (!release) return { skipped: true, reason: "locked" };
     const token = randomUUID();
-    const file = path.join(directory, "retention.json"), previous = readJson(file);
+    const file = path.join(directory, "retention.json"), previous = readBookkeeping(file, value => Number.isFinite(Date.parse(value.lastRunAt)));
     const at = Number(new Date(now)), lastRun = Date.parse(previous?.lastRunAt);
     // Every detached prewarm gets a bounded maintenance pass, independently of
     // the 12-hour age-deletion throttle. The same lock serializes both paths.

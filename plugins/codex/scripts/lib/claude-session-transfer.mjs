@@ -90,9 +90,10 @@ export function sliceClaudeTranscript(lines, {
     if (uuid) parents.set(uuid, linkUuid(entry.parentUuid));
   }
 
+  const isThinking = block => ["thinking", "redacted_thinking"].includes(block?.type);
   const trimBlocks = content => {
     if (!Array.isArray(content)) return content;
-    return content.filter(block => !["thinking", "redacted_thinking"].includes(block?.type)).map(block => {
+    return content.filter(block => !isThinking(block)).map(block => {
       if (block?.type === "image" && contentBytes(block) > toolResultMaxBytes) {
         meta.trimmedImages++;
         return { type: "text", text: "[Fugato: image omitted for fork import]" };
@@ -110,6 +111,20 @@ export function sliceClaudeTranscript(lines, {
       return block;
     });
   };
+  // Auxiliary results may be a block, an array, or a tool-specific envelope.
+  // Preserve ordinary result data, including literal text that looks like JSON.
+  function filterAuxiliary(value) {
+    if (isThinking(value)) return undefined;
+    if (Array.isArray(value)) return value.map(filterAuxiliary).filter(item => item !== undefined);
+    if (value && typeof value === "object") {
+      for (const key of Object.keys(value)) {
+        const filtered = filterAuxiliary(value[key]);
+        if (filtered === undefined) delete value[key];
+        else value[key] = filtered;
+      }
+    }
+    return value;
+  }
   let kept = [];
   for (const entry of entries.slice(start)) {
     if (entry.isSidechain || !["user", "assistant", "system"].includes(entry.type)) continue;
@@ -122,9 +137,14 @@ export function sliceClaudeTranscript(lines, {
     }
     // Claude often duplicates the tool payload here, outside message.content.
     // Count each replaced payload, including this auxiliary copy.
-    if (entry.toolUseResult !== undefined && contentBytes(entry.toolUseResult) > toolResultMaxBytes) {
-      meta.trimmedToolResults++;
-      entry.toolUseResult = toolPlaceholder(contentBytes(entry.toolUseResult));
+    if (entry.toolUseResult !== undefined) {
+      const filtered = filterAuxiliary(entry.toolUseResult);
+      if (filtered === undefined) delete entry.toolUseResult;
+      else {
+        const bytes = contentBytes(filtered);
+        if (bytes > toolResultMaxBytes) meta.trimmedToolResults++;
+        entry.toolUseResult = bytes > toolResultMaxBytes ? toolPlaceholder(bytes) : filtered;
+      }
     }
     kept.push(entry);
   }
@@ -256,32 +276,45 @@ export function sliceClaudeTranscript(lines, {
       }
       return total;
     };
-    const tail = [];
-    let remaining = budgetBytes - headSlice.bytes;
-    for (let index = groups.length - 1; index >= 0; index--) {
-      const group = groups[index];
-      if (group.pinned) continue;
+    let candidates = groups.filter(group => !group.pinned).reverse();
+    const shortParent = kept.some(entry => linkUuid(entry.uuid) && Buffer.byteLength(JSON.stringify(entry.uuid)) === 3);
+    for (const group of candidates) {
       // A one-character UUID is one byte shorter than null; all repaired
       // parent values are bounded IDs or null.
-      group.minimumBytes = group.entries.reduce((sum, entry) => sum + baseSize(entry) - (Object.hasOwn(entry, "parentUuid") ? 1 : 0), 0);
-      if (group.minimumBytes > remaining) continue;
-      tail.push(group);
-      remaining -= group.minimumBytes;
+      group.minimumBytes = group.entries.reduce((sum, entry) => sum + baseSize(entry) - (shortParent && Object.hasOwn(entry, "parentUuid") ? 1 : 0), 0);
     }
-    tail.reverse();
-    const selection = () => {
-      const included = new Set([...head, ...tail.flatMap(group => group.entries)]);
-      return kept.filter(entry => included.has(entry));
-    };
+    const included = new Set(head);
+    const selection = () => kept.filter(entry => included.has(entry));
     selected = selection();
-    let size = selectionSize(selected);
-    while (size > budgetBytes && tail.length) {
-      let excess = size - budgetBytes, count = 0;
-      // Repair can grow parents; remove whole oldest exchanges in batches.
-      do { excess -= tail[count++].minimumBytes; } while (excess > 0 && count < tail.length);
-      tail.splice(0, count);
+    let size = headSlice.bytes;
+    while (candidates.length) {
+      const tail = [];
+      let remaining = budgetBytes - size;
+      for (const group of candidates) {
+        if (group.minimumBytes > remaining) continue;
+        tail.push(group);
+        for (const entry of group.entries) included.add(entry);
+        remaining -= group.minimumBytes;
+      }
+      if (!tail.length) break;
       selected = selection();
       size = selectionSize(selected);
+      if (size <= budgetBytes) break;
+      let rejected;
+      while (size > budgetBytes && tail.length) {
+        let excess = size - budgetBytes;
+        // Repair can grow parents; remove whole oldest exchanges in batches.
+        do {
+          rejected = tail.pop();
+          for (const entry of rejected.entries) included.delete(entry);
+          excess -= rejected.minimumBytes;
+        } while (excess > 0 && tail.length);
+        selected = selection();
+        size = selectionSize(selected);
+      }
+      // Older groups may have been skipped or evicted to leave room for the
+      // rejected group. Reconsider them against the verified selection.
+      candidates = candidates.filter(group => group !== rejected && !included.has(group.entries[0]));
     }
     selected = dropUnpaired(selected);
     sliced = serialize(selected);

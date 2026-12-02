@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -8,7 +9,7 @@ import { installFakeAntigravity } from "./fake-antigravity-fixture.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 import { runDoctor, renderDoctorReport } from "../plugins/codex/scripts/lib/doctor.mjs";
 
-const cli = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const cli = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 
 function snapshotTree(target) {
   let stat;
@@ -126,17 +127,33 @@ function assertValidSchema(report) {
   assert.equal(report.ok, report.checks.every(entry => entry.status !== "fail"));
 }
 
-test("doctor --offline --json completes in under 2s, matches schema, and leaves temp home unchanged", () => {
+test("doctor --offline --json runs each binary probe once, matches schema, and leaves temp home unchanged", () => {
   const f = createFixture();
   const beforeIsolated = snapshotTree(f.isolated);
   const beforeHome = snapshotTree(f.home);
 
-  const started = Date.now();
-  const result = run(process.execPath, [cli, "doctor", "--offline", "--json"], { cwd: f.repo, env: f.env });
-  const elapsedMs = Date.now() - started;
-
+  const args = [cli, "doctor", "--offline", "--json"], options = { cwd: f.repo, env: f.env };
+  const trace = path.join(f.root, "probes"), preload = path.join(f.root, "trace-probes.cjs");
+  fs.writeFileSync(preload, `
+    const child = require("node:child_process"), spawn = child.spawnSync;
+    child.spawnSync = function(command, args, ...rest) {
+      const bin = require("node:path").basename(command);
+      if (["codex", "agy"].includes(bin)) require("node:fs").appendFileSync(${JSON.stringify(trace)}, JSON.stringify([bin, ...args]) + "\\n");
+      return spawn.call(this, command, args, ...rest);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const result = run(process.execPath, ["--require", preload, ...args], options);
   assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.ok(elapsedMs < 2000, `Expected doctor --offline --json < 2000ms, took ${elapsedMs}ms`);
+  assert.deepEqual(fs.readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line)),
+    [["codex", "--version"], ["codex", "app-server", "--help"], ["agy", "--version"]]);
+  if (process.env.FUGATO_TEST_DOCTOR_PERF === "1") {
+    const started = performance.now();
+    const timed = run(process.execPath, args, options);
+    const elapsedMs = performance.now() - started;
+    assert.equal(timed.status, 0, timed.stderr);
+    assert.ok(elapsedMs < 2000, `Expected doctor --offline --json < 2000ms, took ${elapsedMs}ms`);
+  }
 
   const report = JSON.parse(result.stdout);
   assertValidSchema(report);

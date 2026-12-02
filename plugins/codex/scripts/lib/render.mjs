@@ -1,7 +1,7 @@
 import { isolatedCodexCommand } from "./codex-home.mjs";
 import { cleanDisplayText } from "./display-text.mjs";
 import { renderUsageTotals } from "./run-journal.mjs";
-import { continuationReport } from "./job-runtime.mjs";
+import { answerableQuestion, continuationReport } from "./job-runtime.mjs";
 import fs from "node:fs";
 
 const REVIEW_OUTPUT_SCHEMA = JSON.parse(fs.readFileSync(new URL("../../schemas/review-output.schema.json", import.meta.url), "utf8"));
@@ -138,23 +138,28 @@ function formatCodexResumeCommand(job) {
   return isolatedCodexCommand(["resume", job.threadId]);
 }
 
-function unansweredQuestion(job) {
-  return (job.status === "queued" || job.status === "running") && job.pendingQuestion?.answer === undefined
-    ? job.pendingQuestion
+function unansweredQuestion(job, now = Date.now()) {
+  return (job.status === "queued" || job.status === "running")
+    ? answerableQuestion(job, now)
     : null;
 }
 
+function displayPhase(job) {
+  return job.phase === "needs_answer" && !unansweredQuestion(job) ? job.status : job.phase;
+}
+
 function appendPendingQuestion(lines, job) {
-  const question = unansweredQuestion(job);
+  const now = Date.now();
+  const question = unansweredQuestion(job, now);
   if (!question) return;
   lines.push("  Waiting for an answer:", `    ${question.text}`);
   for (const [index, option] of (question.options ?? []).entries()) {
     lines.push(`    ${index + 1}. ${option}`);
   }
   if (Number.isFinite(question.expiresAt)) {
-    const seconds = Math.max(0, Math.ceil((question.expiresAt - Date.now()) / 1000));
+    const seconds = Math.max(0, Math.ceil((question.expiresAt - now) / 1000));
     const remaining = seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
-    lines.push(`    Time left: ${remaining}${seconds === 0 ? " (expired)" : ""}.`);
+    lines.push(`    Time left: ${remaining}.`);
   }
   lines.push("    Answer it in the Claude conversation that owns this worker.");
 }
@@ -172,7 +177,7 @@ function appendActiveJobsTable(lines, jobs) {
     if (job.adoptCommand) actions.push(job.adoptCommand);
     const status = job.orphaned ? `${job.status} (orphaned; ${job.leaseRemainingSec}s lease)` : job.status;
     lines.push(
-      `| ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.agentName)} | ${escapeMarkdownCell([job.model, job.effort].filter(Boolean).join(" / "))} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(`${status}${unansweredQuestion(job) ? " (Waiting for an answer)" : ""}`)} | ${escapeMarkdownCell(job.phase ?? "")} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(job.threadId ?? "")} | ${escapeMarkdownCell(job.summary ?? "")} | ${actions.map((action) => `\`${action}\``).join("<br>")} |${showSession ? ` ${escapeMarkdownCell(job.sessionLabel)} |` : ""}`
+      `| ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.agentName)} | ${escapeMarkdownCell([job.model, job.effort].filter(Boolean).join(" / "))} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(`${status}${unansweredQuestion(job) ? " (Waiting for an answer)" : ""}`)} | ${escapeMarkdownCell(displayPhase(job) ?? "")} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(job.threadId ?? "")} | ${escapeMarkdownCell(job.summary ?? "")} | ${actions.map((action) => `\`${action}\``).join("<br>")} |${showSession ? ` ${escapeMarkdownCell(job.sessionLabel)} |` : ""}`
     );
   }
 }
@@ -187,7 +192,7 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.adoptCommand) lines.push(`  With the user's explicit consent, a replacement worker can adopt: ${job.adoptCommand}`);
   if (job.continuationCommand) lines.push(`  Lease expired; continuation (not started): ${job.continuationCommand}`);
   if (job.phase) {
-    lines.push(`  Phase: ${job.phase}`);
+    lines.push(`  Phase: ${displayPhase(job)}`);
   }
   appendPendingQuestion(lines, job);
   if (job.approvedBrowserOrigins) lines.push(`  Approved browser origins (this job): ${job.approvedBrowserOrigins.join(", ") || "none"}`);
@@ -289,6 +294,14 @@ export function renderSetupReport(report) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+function diagnosticBlock(value) {
+  const text = cleanDisplayText(value);
+  let length = 3;
+  for (const run of text.matchAll(/`+/g)) length = Math.max(length, run[0].length + 1);
+  const fence = "`".repeat(length);
+  return [fence + "text", text, fence];
+}
+
 export function renderReviewResult(parsedResult, meta) {
   if (!parsedResult.parsed) {
     const lines = [
@@ -300,7 +313,7 @@ export function renderReviewResult(parsedResult, meta) {
     ];
 
     if (parsedResult.rawOutput) {
-      lines.push("", "Raw final message:", "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", "Raw final message:", "", ...diagnosticBlock(parsedResult.rawOutput));
     }
 
     appendReasoningSection(lines, meta.reasoningSummary ?? parsedResult.reasoningSummary);
@@ -320,7 +333,7 @@ export function renderReviewResult(parsedResult, meta) {
     ];
 
     if (parsedResult.rawOutput) {
-      lines.push("", "Raw final message:", "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", "Raw final message:", "", ...diagnosticBlock(parsedResult.rawOutput));
     }
 
     appendReasoningSection(lines, meta.reasoningSummary ?? parsedResult.reasoningSummary);
@@ -385,7 +398,7 @@ export function renderNativeReviewResult(result, meta) {
   }
 
   if (stderr) {
-    lines.push("", "stderr:", "", "```text", stderr, "```");
+    lines.push("", "stderr:", "", ...diagnosticBlock(stderr));
   }
 
   appendReasoningSection(lines, meta.reasoningSummary);

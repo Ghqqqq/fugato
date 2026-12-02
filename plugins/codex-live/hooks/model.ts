@@ -92,19 +92,25 @@ export function validView(value: unknown): value is CodexLiveState {
     optional(v, ['at', 'status', 'lifecycle', 'text', 'body', 'command', 'path', 'kind', 'server', 'tool', 'questionText', 'answer'], text) &&
     optional(v, ['exitCode', 'durationMs', 'added', 'removed'], finite) && optional(v, ['steps', 'statuses'], strings);
   const validBackend = (v: unknown) => v === 'codex' || v === 'antigravity';
+  const validSpeed = (v: unknown) => v === 'normal' || v === 'fast' || v === 'ultrafast';
+  const approvals = (v: unknown) => record(v) && isUsageCount(v.pending) && isUsageCount(v.answered) &&
+    optional(v, ['expiresAt'], finite);
   const job = (v: unknown) => record(v) &&
     ['id', 'label', 'status', 'createdAt', 'startedAt', 'completedAt', 'model', 'effort', 'sandbox', 'finalStatus'].every(key => text(v[key])) &&
     ['active', 'finished', 'fast', 'detailsUnavailable'].every(key => bool(v[key])) &&
     optional(v, ['backend'], validBackend) &&
+    optional(v, ['speed'], validSpeed) &&
     optional(v, ['threadId', 'agentName', 'role', 'homeDir', 'cwd', 'workspaceRoot', 'prompt', 'currentOperation', 'lastActivityAt', 'terminalQuestion'], text) &&
     optional(v, ['blockerCode'], validBlockerCode) &&
     optional(v, ['unresolved', 'notStarted', 'promptReport', 'detailsLoaded', 'detailsOmitted'], bool) &&
     optional(v, ['toolUses', 'lastUpdateMs'], finite) && (v.fileCount === null || finite(v.fileCount)) &&
     optional(v, ['usage'], usage => usageView(usage) !== undefined) &&
+    optional(v, ['approvals'], approvals) &&
     (v.question === null || record(v.question) && text(v.question.text) && strings(v.question.options) &&
       optional(v.question, ['createdAt'], text) && optional(v.question, ['expiresAt'], finite)) &&
     list(v.events, event);
   const feed = (v: unknown) => record(v) && finite(v.feedOffset) && bool(v.following) && finite(v.seenLines) &&
+    optional(v, ['seenPostSeq'], isUsageCount) &&
     optional(v, ['columns', 'rows'], finite) && optional(v, ['surface'], text) && optional(v, ['keepStopped'], bool) &&
     optional(v, ['expandedPromptIds'], ids => strings(ids) && (ids as string[]).length <= EXPANDED_ID_LIMIT) &&
     optional(v, ['anchor'], a => record(a) && text(a.source) && finite(a.offset)) &&
@@ -114,10 +120,13 @@ export function validView(value: unknown): value is CodexLiveState {
     optional(v, ['initial'], bool) && finite(v.thread) && (v.replyTo === null || finite(v.replyTo)) && ['title', 'body', 'label'].every(key => text(v[key])) && strings(v.refs) && strings(v.mentions);
   const room = (v: unknown) => record(v) && ['roomId', 'sessionId', 'goal', 'intensity', 'createdAt'].every(key => text(v[key])) &&
     ['open', 'paused', 'closed'].includes(String(v.status)) && strings(v.members) && finite(v.postCount) &&
+    optional(v, ['memberJobIds'], ids => dictionary(ids, strings)) &&
     optional(v, ['viewedPosts', 'malformed', 'omitted'], finite) && optional(v, ['warning'], text) &&
     optional(v, ['posts'], posts => list(posts, post)) && optional(v, ['timeline'], times => list(times, finite));
   return record(value) && optional(value, ['forumRooms'], rooms => list(rooms, room)) && list(value.jobs, job) && (value.selectedId === null || text(value.selectedId)) && finite(value.nowMs) &&
     optional(value, ['sessionId', 'discoveryWarning', 'openedJobId'], text) && optional(value, ['jobsExpanded'], bool) &&
+    optional(value, ['forumDiscovery'], v => v === 'scanning' || v === 'unavailable') &&
+    optional(value, ['approvalsByJob'], v => dictionary(v, approvals)) &&
     optional(value, ['hiddenFinishedBefore', 'spinnerTick', 'historyPage', 'attentionOmitted'], finite) &&
     optional(value, ['newSessionIds', 'viewedSessionIds', 'hiddenJobIds', 'recentEndedIds', 'seenJobIds', 'autoOpenedJobIds'], strings) &&
     optional(value, ['hiddenRoomIds'], ids => list(ids, id => typeof id === 'string' && forumFeedId(`forum:${id}`)) &&
@@ -239,8 +248,12 @@ export function jobLifecycle(job: { status: string; completedAt: string; finalSt
 // to terminal task records even when a recorded PID may still be alive.
 function unresolvedTask(job: Record<string, unknown>): boolean {
   if (job.jobClass !== 'task' || job.recovered || ['queued', 'running', 'waiting'].includes(string(job.status))) return false;
-  if (!job.result) return job.status !== 'cancelled' || Boolean(job.turnSubmission);
   const result = object(job.result);
+  if ((object(job.request).backend ?? job.backend ?? result.backend) === 'antigravity') {
+    return job.turnSubmission !== null && !result.turnEnded && job.acpProcessExited !== true &&
+      Boolean(job.turnId || job.turnSubmission);
+  }
+  if (!job.result) return job.status !== 'cancelled' || Boolean(job.turnSubmission);
   if (['interrupted', 'cancelled'].includes(string(job.status))) {
     return Boolean(job.turnId || job.turnSubmission) && result.turnEnded === false && result.interruptionConfirmed !== true;
   }
@@ -374,6 +387,7 @@ export function jobView(value: unknown, marker: CodexLiveMarker, details = true,
         ...(question.resolution === 'answered' && typeof question.answer === 'string'
           ? { answer: limitChars(clean(question.answer), 2000) } : {}) } : {}) };
   }) : [];
+  const serviceTier = request.serviceTier ?? result.serviceTier ?? report.serviceTier;
   return {
     id: marker.jobId, backend: gemini ? 'antigravity' : 'codex',
     label: taskText(marker.summary || job.summary || marker.title) || (gemini ? 'Gemini Task' : 'Codex Task'), status,
@@ -388,7 +402,9 @@ export function jobView(value: unknown, marker: CodexLiveMarker, details = true,
     completedAt: string(job.completedAt), model: limitChars(clean(model), 100),
     // These are already per-turn deltas from the runtime; never use thread totals.
     usage: usageView(result.usage ?? report.usage ?? job.usage),
-    effort: limitChars(clean(effort), 40), fast: request.serviceTier === 'priority',
+    effort: limitChars(clean(effort), 40),
+    fast: serviceTier === 'priority',
+    speed: serviceTier === 'ultrafast' ? 'ultrafast' : serviceTier === 'priority' ? 'fast' : 'normal',
     sandbox: limitChars(clean(job.sandbox), 100), workspaceRoot: marker.workspaceRoot,
     ...summaryFields({ currentOperation, lastActivityAt: string(latest.at) }),
     question, ...(terminalQuestion ? { terminalQuestion } : {}), finalStatus: clean(report.status) || status,
@@ -483,7 +499,7 @@ export function statusLine(jobs: readonly CodexLiveJob[], attentionOmitted = 0):
 
 export function sessionId(job: CodexLiveJob): string {
   const threadId = job.threadId?.trim();
-  return threadId ? `thread:${threadId}` : job.id;
+  return threadId ? `${jobBackend(job)}:thread:${threadId}` : job.id;
 }
 
 export const oldestJob = (a: CodexLiveJob, b: CodexLiveJob) =>
@@ -519,9 +535,9 @@ export const DETAIL_TURN_LIMIT = 5;
 // Additional terminal attention protection, below the existing state ceiling.
 export const ATTENTION_SESSION_LIMIT = 40;
 
-export function retainedTurns(session: CodexLiveSession): CodexLiveJob[] {
+export function retainedTurns(session: CodexLiveSession, openedJobId?: string): CodexLiveJob[] {
   const latest = session.turns.at(-1)!;
-  const protectedIds = new Set(session.turns.filter(job => job.id === latest.id || job.id === session.lifecycleJobId ||
+  const protectedIds = new Set(session.turns.filter(job => job.id === latest.id || job.id === session.lifecycleJobId || job.id === openedJobId ||
     jobLifecycle(job).active || job.unresolved).map(job => job.id));
   // Protecting active turns and the latest turn takes precedence over the cap.
   const slots = TURN_LIMIT - protectedIds.size;
@@ -552,14 +568,43 @@ export function turnKey(key: string, jobId: string): string {
 export function normalizeSessions(state: CodexLiveState): CodexLiveState {
   state = { ...state, jobs: state.jobs.map(job => expireQuestion(job, state.nowMs)) };
   const sessions = groupedSessions(state.jobs);
-  const selectedId = sessionForId(sessions, state.selectedId)?.id ?? state.selectedId;
+  // The old thread:<handle> key had no provider. A stopped feed's anchor
+  // identifies its turn even when both providers issued the same handle.
+  const legacyMatches = (id: string) => sessions.filter(session => session.threadId?.trim() === id.slice(7));
+  const resolve = (id: string | null) => {
+    if (!id?.startsWith('thread:')) return sessionForId(sessions, id);
+    const matches = legacyMatches(id);
+    const feed = state.feeds?.[id];
+    const source = feed?.anchor?.source;
+    return matches.find(session => session.turns.some(job => source?.startsWith(`job:${encodeURIComponent(job.id)}:`) ||
+      source === turnKey('job-header-body', job.id))) ??
+      matches.find(session => session.turns.some(job => job.id === state.openedJobId || feed?.expandedPromptIds?.includes(job.id))) ??
+      matches.find(session => jobBackend(session) === 'codex') ?? matches[0];
+  };
+  const selectedId = resolve(state.selectedId)?.id ?? state.selectedId;
   const viewedSessionIds = [...new Set([
     ...(state.viewedSessionIds ?? Object.keys(state.feeds ?? {})),
     ...(selectedId ? [selectedId] : []),
-  ].map(id => sessionForId(sessions, id)?.id ?? id))];
-  const newSessionIds = [...new Set((state.newSessionIds ?? []).map(id => sessionForId(sessions, id)?.id ?? id))]
+  ].map(id => resolve(id)?.id ?? id))];
+  const newSessionIds = [...new Set((state.newSessionIds ?? []).map(id => resolve(id)?.id ?? id))]
     .filter(id => !viewedSessionIds.includes(id));
   state = { ...state, viewedSessionIds, newSessionIds };
+  if (state.recentEndedIds?.some(id => id.startsWith('thread:'))) {
+    state.recentEndedIds = state.recentEndedIds.map(id => resolve(id)?.id ?? id);
+  }
+  if (state.turnCounts && Object.keys(state.turnCounts).some(id => id.startsWith('thread:'))) {
+    const counts = { ...state.turnCounts };
+    for (const [id, count] of Object.entries(counts)) if (id.startsWith('thread:')) {
+      const matches = legacyMatches(id);
+      if (matches.length === 1) counts[matches[0]!.id] ??= count;
+      delete counts[id];
+    }
+    state.turnCounts = counts;
+  }
+  if (state.usageByJob && Object.values(state.usageByJob).some(entry => entry.sessionId?.startsWith('thread:'))) {
+    state.usageByJob = Object.fromEntries(Object.entries(state.usageByJob).map(([id, entry]) => [id,
+      entry.sessionId?.startsWith('thread:') ? { ...entry, sessionId: `${jobBackend(entry)}:${entry.sessionId}` } : entry]));
+  }
   if (!state.feeds) return { ...state, selectedId };
   const feeds: NonNullable<CodexLiveState['feeds']> = {};
   // When an unthreaded selected job joins an existing session, its current
@@ -567,13 +612,26 @@ export function normalizeSessions(state: CodexLiveState): CodexLiveState {
   const priority = (id: string) => id === state.selectedId ? 0 : sessions.some(session => session.id === id) ? 1 : 2;
   const entries = Object.entries(state.feeds).sort(([a], [b]) => priority(a) - priority(b));
   for (const [id, feed] of entries) {
-    const session = sessionForId(sessions, id);
+    const session = resolve(id);
     if (!session) {
-      if (forumFeedId(id)) feeds[id] = feed;
+      if (forumFeedId(id)) {
+        feeds[id] = feed;
+        // Older stopped forum feeds hashed every source in each immutable post.
+        if (feed.seenPostSeq === undefined && feed.seenItems) {
+          let seenPostSeq = 0;
+          const notices = Object.entries(feed.seenItems).filter(([key]) => {
+            const seq = /^post:(\d+)-/.exec(key);
+            if (!seq || !Number.isSafeInteger(Number(seq[1]))) return true;
+            seenPostSeq = Math.max(seenPostSeq, Number(seq[1]));
+            return false;
+          });
+          feeds[id] = { ...feed, seenPostSeq, seenItems: Object.fromEntries(notices) };
+        }
+      }
       continue;
     }
     if (feeds[session.id]) continue;
-    feeds[session.id] = id === session.id ? feed : {
+    feeds[session.id] = id === session.id || id.startsWith('thread:') ? feed : {
       ...feed,
       anchor: feed.anchor ? { ...feed.anchor, source: turnKey(feed.anchor.source, id) } : undefined,
       seenItems: feed.seenItems && Object.fromEntries(Object.entries(feed.seenItems).map(([source, item]) => [turnKey(source, id), item])),
@@ -601,7 +659,8 @@ export function visibleJobs(state: CodexLiveState): CodexLiveJob[] {
 export function visibleSessions(state: CodexLiveState): CodexLiveSession[] {
   // A refusal cannot hide its owner. A new started turn reopens the history.
   return groupedSessions(state.jobs, state.turnCounts).filter(session =>
-    session.active || session.unresolved || !isHiddenJob(state, session.turns.find(job => job.id === session.lifecycleJobId)!));
+    session.active || session.unresolved || session.turns.some(job => job.id === state.openedJobId) ||
+    !isHiddenJob(state, session.turns.find(job => job.id === session.lifecycleJobId)!));
 }
 
 export function isHiddenRoom(state: CodexLiveState, room: ForumRoom): boolean {
@@ -656,7 +715,7 @@ export function boundState(state: CodexLiveState): CodexLiveState {
   if (state.usageByJob || state.jobs.some(job => job.usage)) state = { ...state, usageByJob: usageSnapshots(state.usageByJob, state.jobs) };
   state = normalizeSessions(state);
   const sessions = groupedSessions(state.jobs, state.turnCounts);
-  const retained = new Set(sessions.flatMap(session => retainedTurns(session).map(job => job.id)));
+  const retained = new Set(sessions.flatMap(session => retainedTurns(session, state.openedJobId).map(job => job.id)));
   const selectedSession = sessionForId(sessions, state.selectedId);
   const detailed = new Set(selectedSession ? detailedTurns(selectedSession).map(job => job.id) : []);
   const turnCounts = { ...state.turnCounts, ...Object.fromEntries(sessions.map(session => [session.id, session.turnCount])) };

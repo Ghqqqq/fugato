@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -8,7 +9,7 @@ import { installCuaFixture } from "./cua-config-fixture.mjs";
 import { acquireConfigLock, getToolAvailability, readToolConfig, syncToolConfig, NODE_REPL_ENV_KEYS } from "../plugins/codex/scripts/lib/tool-config.mjs";
 import { projectDocsSetup, readTomlField, workerDefaultsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 function fixture() {
   const base = makeTempDir();
   const cua = installCuaFixture(base);

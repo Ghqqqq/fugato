@@ -25,8 +25,7 @@ import {
   effectiveRoleTable,
   permissionMappingSetup,
   readNativeUnavailable,
-  readPersonaModels,
-  readRoleOverrides
+  readPersonaModels
 } from "./setup-config.mjs";
 import { resolveStateDir, resolveStateRoot } from "./state.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
@@ -45,21 +44,30 @@ const ADMISSION_CANDIDATE_PATTERN = /^([^.].*\.lock)\.(owner-(\d+)-[a-f0-9-]+)$/
 const APPROVAL_JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,120}$/;
 const SEMVER_PATTERN = /\bv?(\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?)\b/;
 
+const CREDENTIAL_KEY = String.raw`(?:(?:access|refresh|id|auth)[_-]?token|token|secret|password|passwd|api[_-]?key|cookie|authorization|credential|session[_-]?id|private[_-]?key)`;
 const SECRET_PATTERNS = [
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi,
+  // URL userinfo can carry a password without a credential-looking key.
+  /([a-z][a-z\d+.-]*:\/\/[^\s/:@]+:)[^\s/@]+(@)/gi,
+  // Authorization schemes are credentials even when the value is not JWT-like.
+  /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi,
+  // Match ordinary, quoted JSON and backslash-escaped JSON key/value forms.
+  new RegExp(String.raw`(\\?["']?${CREDENTIAL_KEY}\\?["']?\s*[:=]\s*)(?:(?:\\?["'])((?:\\.|[^"\\])*)(?:\\?["'])|([^\s,;}'"\]]+))`, "gi"),
   /\bsk-[A-Za-z0-9_-]{8,}\b/g,
   /\bAIza[0-9A-Za-z_-]{10,}\b/g,
   /\bya29\.[0-9A-Za-z._-]{10,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9_]{10,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-  /\b(?:token|secret|password|passwd|api[_-]?key|cookie|authorization)\s*[:=]\s*[^\s,;'"}\]]+/gi
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g
 ];
 
 function sanitizeText(value, limit = 200) {
   let text = cleanDisplayText(value ?? "").replace(/\s+/g, " ").trim();
-  for (const pattern of SECRET_PATTERNS) {
-    text = text.replace(pattern, "[REDACTED]");
+  for (const [index, pattern] of SECRET_PATTERNS.entries()) {
+    text = text.replace(pattern, (...args) => {
+      if (index === 0) return `${args[1]}[REDACTED]${args[2]}`;
+      if (index === 2) return `${args[1]}[REDACTED]`;
+      return "[REDACTED]";
+    });
   }
   if (text.length > limit) {
     text = `${text.slice(0, Math.max(1, limit - 1))}…`;
@@ -67,12 +75,9 @@ function sanitizeText(value, limit = 200) {
   return text;
 }
 
-function firstLine(value, limit = 120) {
-  const line = String(value ?? "")
-    .split(/\r?\n/)
-    .map(part => part.trim())
-    .find(Boolean) ?? "";
-  return sanitizeText(line, limit);
+function errorCode(error) {
+  const code = error && typeof error === "object" && typeof error.code === "string" ? error.code : null;
+  return code && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : "unknown";
 }
 
 function isPidAlive(pid) {
@@ -107,6 +112,12 @@ function supportsOrderedReplay(version) {
 function extractSemver(text) {
   const match = SEMVER_PATTERN.exec(String(text ?? ""));
   return match ? match[1] : null;
+}
+
+// Only display numeric components. Prerelease/build labels can contain arbitrary provider text.
+function displayVersion(version) {
+  const match = typeof version === "string" && /^(\d+\.\d+\.\d+)(-[\w.-]+)?(?:\+[\w.-]+)?$/.exec(version);
+  return match ? match[1] + (match[2] ? " (prerelease)" : "") : null;
 }
 
 function formatBytes(bytes) {
@@ -160,7 +171,7 @@ function inspectCodexHome(env) {
         "codex.home",
         "fail",
         "codex_home_invalid",
-        `Isolated Codex home configuration is invalid: ${error instanceof Error ? error.message : String(error)}.`,
+        `Isolated Codex home configuration is invalid (${errorCode(error)}).`,
         "Set CODEX_COMPANION_HOME to an absolute, dedicated directory that does not overlap ~/.codex."
       )
     };
@@ -192,7 +203,7 @@ function inspectCodexHome(env) {
         "codex.home",
         "fail",
         "codex_home_unreadable",
-        `Isolated Codex home cannot be inspected: ${error.code || error.message}.`,
+        `Isolated Codex home cannot be inspected (${errorCode(error)}).`,
         "Check permissions on the isolated Codex home directory or set CODEX_COMPANION_HOME."
       )
     };
@@ -265,7 +276,7 @@ function inspectCodexBinary(cwd, env, homeInfo, probeTimeoutMs) {
         "codex.binary",
         "fail",
         "codex_selection_invalid",
-        `Codex binary selection failed: ${error instanceof Error ? error.message : String(error)}.`,
+        `Codex binary selection failed (${errorCode(error)}).`,
         "Fix or remove CODEX_COMPANION_BIN or runtime.json in the isolated Codex home."
       )
     };
@@ -311,13 +322,13 @@ function inspectCodexBinary(cwd, env, homeInfo, probeTimeoutMs) {
         "codex.binary",
         "fail",
         "codex_binary_missing",
-        `Codex binary unavailable (${selection.source}): ${firstLine(versionStatus.detail, 120) || "not found"}.`,
+        `Codex --version probe failed (${selection.source}).`,
         fix
       )
     };
   }
 
-  const versionLine = firstLine(versionStatus.detail, 80) || "available";
+  const versionLine = displayVersion(extractSemver(versionStatus.detail)) ?? "(version unknown)";
   const appServerStatus = binaryAvailable(executable, ["app-server", "--help"], {
     cwd,
     env: probeEnv,
@@ -330,7 +341,7 @@ function inspectCodexBinary(cwd, env, homeInfo, probeTimeoutMs) {
         "codex.binary",
         "fail",
         appServerStatus.reason === "timeout" ? "codex_app_server_timeout" : "codex_app_server_unavailable",
-        `Codex ${versionLine} lacks working app-server support (${firstLine(appServerStatus.detail, 100)}).`,
+        `Codex ${versionLine} app-server --help probe ${appServerStatus.reason === "timeout" ? "timed out" : "failed"}.`,
         "Upgrade Codex with `npm install -g @openai/codex` or point CODEX_COMPANION_BIN to a Codex CLI with app-server support."
       )
     };
@@ -474,13 +485,13 @@ function probeBrokerSocket(endpoint, { resolvedHome, env, timeoutMs, queryAuth }
           result.runtimeMatches = runtimeIdentity && typeof identity.codexCompanionRuntime === "string"
             ? identity.codexCompanionRuntime === runtimeIdentity
             : null;
-          if (!queryAuth || !result.homeMatches) {
+          if (!queryAuth || !result.homeMatches || !result.runtimeMatches) {
             finish();
             return;
           }
           send({ method: "initialized", params: {} });
           send({ id: 2, method: "account/read", params: { refreshToken: false } });
-        } else if (message?.id === 2) {
+        } else if (message?.id === 2 && queryAuth && result.homeMatches && result.runtimeMatches) {
           if (message.error) {
             if (message.error.code === BROKER_BUSY_RPC_CODE) result.authBusy = true;
           } else {
@@ -536,7 +547,7 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
           "runtime.broker",
           "warn",
           "broker_lock_dir_unreadable",
-          `Could not inspect duet/broker-spawn: ${error.code || error.message}.`,
+          `Could not inspect duet/broker-spawn (${errorCode(error)}).`,
           "Check permissions on duet/broker-spawn under the isolated Codex home."
         )
       };
@@ -556,7 +567,8 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
     if (error.code !== "ENOENT") corruptBrokerFile = true;
   }
 
-  if (corruptBrokerFile) {
+  const envEndpoint = env?.[BROKER_ENDPOINT_ENV]?.trim() || null;
+  if (corruptBrokerFile && !envEndpoint) {
     return {
       probe: null,
       check: check(
@@ -569,8 +581,10 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
     };
   }
 
-  const envEndpoint = env?.[BROKER_ENDPOINT_ENV]?.trim() || null;
-  const endpoint = session?.endpoint || envEndpoint || null;
+  const endpoint = envEndpoint || session?.endpoint || null;
+  const source = envEndpoint ? BROKER_ENDPOINT_ENV : "broker.json";
+  const pid = session?.endpoint === endpoint && Number.isSafeInteger(session?.pid) && session.pid > 0 ? session.pid : null;
+  const label = pid ? `${source}, pid ${pid}` : source;
   let socketExists = false;
   if (endpoint) {
     try {
@@ -597,7 +611,7 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
         "runtime.broker",
         "fail",
         "broker_home_mismatch",
-        `Shared broker (pid ${session?.pid ?? "unknown"}) belongs to a different isolated Codex home.`,
+        `Shared broker (${label}) belongs to a different isolated Codex home.`,
         "Run `fugato runtime status` and restart the Claude session."
       )
     };
@@ -610,14 +624,14 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
         "runtime.broker",
         "warn",
         "broker_runtime_stale",
-        `Shared broker (pid ${session?.pid ?? "unknown"}) is running a different Codex binary than selected.${staleLocks ? ` Also found ${staleLocks} stale broker lock(s).` : ""}`,
+        `Shared broker (${label}) is running a different Codex binary than selected.${staleLocks ? ` Also found ${staleLocks} stale broker lock(s).` : ""}`,
         "Run `fugato runtime restart` when idle so the next task starts a fresh broker."
       )
     };
   }
 
   if ((session || envEndpoint) && !probe?.reachable) {
-    const pidAlive = isPidAlive(session?.pid);
+    const processState = pid ? (isPidAlive(pid) ? ", process alive" : ", process dead") : "";
     const code = staleLocks > 0 ? "broker_stale_socket_and_lock" : "broker_stale_socket";
     return {
       probe,
@@ -625,8 +639,8 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
         "runtime.broker",
         "warn",
         code,
-        `Stale broker ${socketExists ? "socket" : "session"} (pid ${session?.pid ?? "unknown"}, ${pidAlive ? "process alive" : "process dead"}, unreachable)${staleLocks ? ` and ${staleLocks} stale broker spawn lock(s)` : ""}.`,
-        `Run \`fugato runtime status\` to confirm no broker is active; remove the stale broker.json/socket${staleLocks ? " and duet/broker-spawn lock(s)" : ""} or start a task to recreate the broker.`
+        `Stale broker ${socketExists ? "socket" : "session"} (${label}${processState}, unreachable)${staleLocks ? ` and ${staleLocks} stale broker spawn lock(s)` : ""}.`,
+        envEndpoint ? `Check ${BROKER_ENDPOINT_ENV} and run \`fugato runtime status\`.` : `Run \`fugato runtime status\` to confirm no broker is active; remove the stale broker.json/socket${staleLocks ? " and duet/broker-spawn lock(s)" : ""} or start a task to recreate the broker.`
       )
     };
   }
@@ -644,6 +658,14 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
     };
   }
 
+  if (probe?.reachable && !(probe.homeMatches && probe.runtimeMatches)) {
+    return {
+      probe,
+      check: check("runtime.broker", "warn", "broker_identity_unverified",
+        `Shared broker (${label}) accepted the connection, but its identity could not be verified.`,
+        "Run `fugato runtime status` and check the selected broker endpoint.")
+    };
+  }
   if (probe?.reachable) {
     return {
       probe,
@@ -651,7 +673,7 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
         "runtime.broker",
         "pass",
         "broker_ok",
-        `Shared broker (pid ${session?.pid ?? "unknown"}) is reachable and matches the selected runtime.`
+        `Shared broker (${label}) is reachable and matches the selected runtime.`
       )
     };
   }
@@ -677,7 +699,7 @@ function inspectCodexAuth(env, homeInfo, brokerProbe, offline) {
     : "Run `fugato setup` to initialize the isolated Codex home and sign in.";
 
   // When a broker is already running for this isolated home, reuse its read-only response.
-  if (brokerProbe?.reachable && brokerProbe.homeMatches && !brokerProbe.authBusy && brokerProbe.accountResponse) {
+  if (brokerProbe?.reachable && brokerProbe.homeMatches && brokerProbe.runtimeMatches && !brokerProbe.authBusy && brokerProbe.accountResponse) {
     const account = brokerProbe.accountResponse.account ?? null;
     const requiresOpenaiAuth = typeof brokerProbe.accountResponse.requiresOpenaiAuth === "boolean"
       ? brokerProbe.accountResponse.requiresOpenaiAuth
@@ -709,7 +731,7 @@ function inspectCodexAuth(env, homeInfo, brokerProbe, offline) {
 
   const authPresent = regularFileExists(path.join(homeInfo.resolvedHome, "auth.json"));
   const configPresent = regularFileExists(path.join(homeInfo.resolvedHome, "config.toml"));
-  const brokerNote = brokerProbe?.authBusy ? "running broker is busy" : "no running broker";
+  const brokerNote = brokerProbe?.authBusy ? "running broker is busy" : "no verified broker account response";
 
   if (authPresent) {
     return check(
@@ -805,14 +827,14 @@ async function inspectAntigravity(cwd, env, offline, probeTimeoutMs) {
       versionProbe.reason === "timeout" ? "antigravity_binary_timeout" : "antigravity_binary_unusable",
       versionProbe.reason === "timeout"
         ? "Antigravity CLI (agy) --version probe timed out."
-        : `Antigravity CLI (agy) --version failed: ${firstLine(versionProbe.detail, 120) || "unusable"}.`,
+        : "Antigravity CLI (agy) --version probe failed.",
       "Verify `agy --version` succeeds or update FUGATO_ANTIGRAVITY_BIN."
     );
   } else {
-    const versionFromCli = extractSemver(versionProbe.detail);
-    const versionFromAcp = acpProbe?.ok ? extractSemver(acpProbe.result?.agentInfo?.version) : null;
-    const version = versionFromCli ?? versionFromAcp;
-    if (!version) {
+    const initialized = acpProbe?.ok && acpProbe.result?.protocolVersion === 1;
+    const version = initialized ? acpProbe.result.agentInfo?.version : extractSemver(versionProbe.detail);
+    const label = displayVersion(version), source = initialized ? "Antigravity ACP server" : "Antigravity CLI";
+    if (!label) {
       binaryCheck = check(
         "antigravity.binary",
         "warn",
@@ -825,15 +847,23 @@ async function inspectAntigravity(cwd, env, offline, probeTimeoutMs) {
         "antigravity.binary",
         "warn",
         "antigravity_version_too_old",
-        `Antigravity CLI ${version} is below 1.5.15; Gemini continuation (--to/--continue/--resume-last) is unavailable.`,
+        initialized
+          ? `${source} ${label} is below 1.5.15. Gemini continuation is unavailable.`
+          : `${source} reports ${label}, below 1.5.15. ACP continuation capability information is unavailable.`,
         "Upgrade Antigravity CLI (agy) to 1.5.15 or later to enable Gemini session continuation."
+      );
+    } else if (initialized && acpProbe.result.agentCapabilities?.loadSession !== true) {
+      binaryCheck = check(
+        "antigravity.binary", "warn", "antigravity_load_session_unavailable",
+        `Antigravity ACP server ${label} does not advertise session loading. Gemini continuation is unavailable.`,
+        "Start a new Gemini task or use an Antigravity runtime that supports session loading."
       );
     } else {
       binaryCheck = check(
         "antigravity.binary",
         "pass",
         "antigravity_binary_ok",
-        `Antigravity CLI ${version} found (continuation supported).`
+        initialized ? `${source} ${label} found (continuation supported).` : `${source} ${label} found.`
       );
     }
   }
@@ -856,7 +886,6 @@ async function inspectAntigravity(cwd, env, offline, probeTimeoutMs) {
     );
   } else if (!acpProbe?.ok) {
     const error = acpProbe?.error;
-    const detail = sanitizeText(error instanceof Error ? error.message : String(error ?? "ACP probe failed"), 140);
     if (error?.code === "ACP_REQUEST_TIMEOUT") {
       authCheck = check(
         "antigravity.auth",
@@ -865,7 +894,7 @@ async function inspectAntigravity(cwd, env, offline, probeTimeoutMs) {
         `Antigravity ACP initialize timed out after ${probeTimeoutMs}ms.`,
         "Verify `agy acp --help` and sign in with `agy acp --login` if needed."
       );
-    } else if (error?.rpcCode === -32000 || /authentication required/i.test(detail)) {
+    } else if (error?.rpcCode === -32000 || /authentication required/i.test(error?.message ?? "")) {
       authCheck = check(
         "antigravity.auth",
         "warn",
@@ -878,7 +907,7 @@ async function inspectAntigravity(cwd, env, offline, probeTimeoutMs) {
         "antigravity.auth",
         "warn",
         "antigravity_acp_error",
-        `Antigravity ACP initialize failed: ${detail}.`,
+        "Antigravity ACP initialize failed.",
         "Verify `agy acp --help` and sign in with `agy acp --login` if needed."
       );
     }
@@ -887,16 +916,13 @@ async function inspectAntigravity(cwd, env, offline, probeTimeoutMs) {
       "antigravity.auth",
       "warn",
       "antigravity_acp_unsupported_version",
-      `Antigravity negotiated unsupported ACP protocol version ${String(acpProbe.result?.protocolVersion ?? "unknown")}.`,
+      "Antigravity negotiated an unsupported ACP protocol version.",
       "Upgrade Antigravity CLI (agy >= 1.5.15) and verify `agy acp --help`."
     );
   } else {
-    const methods = Array.isArray(acpProbe.result?.authMethods)
-      ? acpProbe.result.authMethods
-        .map(method => sanitizeText(method?.name || method?.id || "", 60))
-        .filter(Boolean)
-      : [];
-    const methodLabel = methods.length ? methods.join(", ") : "none advertised";
+    const methods = Array.isArray(acpProbe.result?.authMethods) ? acpProbe.result.authMethods : [];
+    const google = methods.some(method => method?.id === "oauth-personal");
+    const methodLabel = methods.length ? `${methods.length}${google ? " (Google login)" : ""}` : "none advertised";
     authCheck = check(
       "antigravity.auth",
       "pass",
@@ -1116,13 +1142,9 @@ function inspectConfigConflicts(cwd, env, homeInfo) {
   let geminiSeats = [];
   try {
     const roleTable = effectiveRoleTable({ env, cwd });
-    const activeGeminiRoles = roleTable.roles
+    geminiRoles = roleTable.roles
       .filter(row => row.backend === "antigravity")
       .map(row => row.id);
-    const savedGeminiRoles = Object.entries(readRoleOverrides(env))
-      .filter(([, override]) => override?.model && backendForModel(override.model) === "antigravity")
-      .map(([id]) => id);
-    geminiRoles = [...new Set([...activeGeminiRoles, ...savedGeminiRoles])];
     geminiSeats = Object.entries(readPersonaModels(env))
       .filter(([, override]) => override?.model && backendForModel(override.model) === "antigravity")
       .map(([id]) => id);
@@ -1159,7 +1181,7 @@ function inspectConfigConflicts(cwd, env, homeInfo) {
       "config.permission_mapping",
       "fail",
       "permission_mapping_invalid",
-      `Invalid permission_mapping configuration: ${error instanceof Error ? error.message : String(error)}.`,
+      `Invalid permission_mapping configuration (${errorCode(error)}).`,
       "Repair with `fugato setup --permission-mapping off` or `fugato setup --permission-mapping claude`."
     );
   }
@@ -1188,7 +1210,7 @@ function inspectConfigConflicts(cwd, env, homeInfo) {
       "config.default_sandbox",
       "fail",
       "default_sandbox_invalid",
-      `Invalid default_sandbox configuration: ${error instanceof Error ? error.message : String(error)}.`,
+      `Invalid default_sandbox configuration (${errorCode(error)}).`,
       "Repair with `fugato setup --default-sandbox danger-full-access` (or read-only / workspace-write)."
     );
   }
@@ -1207,9 +1229,10 @@ function inspectAdmissionLocks(env, homeInfo) {
   }
 
   const root = path.join(homeInfo.resolvedHome, "duet", "antigravity-session-admission");
-  let rootStat;
+  let rootStat, entries;
   try {
     rootStat = fs.lstatSync(root);
+    if (rootStat.isDirectory()) entries = fs.readdirSync(root, { withFileTypes: true });
   } catch (error) {
     if (error.code === "ENOENT") {
       return check("state.admission_locks", "pass", "admission_locks_ok", "No dead-owner admission locks.");
@@ -1218,7 +1241,7 @@ function inspectAdmissionLocks(env, homeInfo) {
       "state.admission_locks",
       "warn",
       "admission_locks_unreadable",
-      `Could not inspect duet/antigravity-session-admission: ${error.code || error.message}.`,
+      `Could not inspect duet/antigravity-session-admission (${errorCode(error)}).`,
       "Check permissions on duet/antigravity-session-admission under the isolated Codex home."
     );
   }
@@ -1239,7 +1262,7 @@ function inspectAdmissionLocks(env, homeInfo) {
   let liveCount = 0;
   let unsafeCount = 0;
 
-  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+  for (const entry of entries) {
     const target = path.join(root, entry.name);
     const isLock = ADMISSION_LOCK_PATTERN.test(entry.name);
     const candidateMatch = isLock ? null : ADMISSION_CANDIDATE_PATTERN.exec(entry.name);
@@ -1344,7 +1367,7 @@ function inspectApprovalArtifacts(env, homeInfo) {
       "state.approval_artifacts",
       "warn",
       "approval_artifacts_unreadable",
-      `Could not inspect staged approval artifacts: ${error.code || error.message}.`,
+      `Could not inspect staged approval artifacts (${errorCode(error)}).`,
       "Check permissions on duet/state under the isolated Codex home."
     );
   }
@@ -1365,37 +1388,53 @@ function inspectApprovalArtifacts(env, homeInfo) {
   let orphanDirs = 0;
   let orphanBytes = 0;
 
-  for (const wsEntry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
+  let unreadable = false;
+  function entries(dir) {
+    try { return fs.readdirSync(dir, { withFileTypes: true }); }
+    catch (error) {
+      if (error.code !== "ENOENT") unreadable = true;
+      return null;
+    }
+  }
+  for (const wsEntry of entries(stateRoot) ?? []) {
     if (wsEntry.isSymbolicLink() || !wsEntry.isDirectory()) continue;
     const workspaceDir = path.join(stateRoot, wsEntry.name);
     const approvalsDir = path.join(workspaceDir, "approvals");
     let approvalsStat;
     try {
       approvalsStat = fs.lstatSync(approvalsDir);
-    } catch { continue; }
+    } catch (error) { if (error.code !== "ENOENT") unreadable = true; continue; }
     if (approvalsStat.isSymbolicLink() || !approvalsStat.isDirectory()) continue;
 
     const existingIds = readWorkspaceJobIdsReadOnly(workspaceDir);
-    for (const jobEntry of fs.readdirSync(approvalsDir, { withFileTypes: true })) {
+    for (const jobEntry of entries(approvalsDir) ?? []) {
       if (jobEntry.isSymbolicLink() || !jobEntry.isDirectory()) continue;
       const jobDir = path.join(approvalsDir, jobEntry.name);
+      const files = entries(jobDir);
+      if (!files) continue;
       totalDirs += 1;
       let dirBytes = 0;
       try {
-        for (const fileEntry of fs.readdirSync(jobDir, { withFileTypes: true })) {
+        for (const fileEntry of files) {
           const filePath = path.join(jobDir, fileEntry.name);
           const fileStat = fs.lstatSync(filePath, { throwIfNoEntry: false });
           if (!fileStat || fileStat.isSymbolicLink() || !fileStat.isFile()) continue;
           totalFiles += 1;
           dirBytes += fileStat.size;
         }
-      } catch { /* Ignore unreadable subdirectories during scan. */ }
+      } catch (error) { if (error.code !== "ENOENT") unreadable = true; }
       totalBytes += dirBytes;
       if (!existingIds.has(jobEntry.name)) {
         orphanDirs += 1;
         orphanBytes += dirBytes;
       }
     }
+  }
+
+  if (unreadable) {
+    return check("state.approval_artifacts", "warn", "approval_artifacts_unreadable",
+      "Some staged approval artifacts could not be inspected.",
+      "Check permissions on duet/state under the isolated Codex home.");
   }
 
   if (orphanDirs > 0 || totalBytes >= APPROVAL_WARN_BYTES) {
@@ -1458,6 +1497,12 @@ function inspectWorkspaceState(workspaceRoot, env, homeInfo) {
       "Workspace state.json is malformed or unreadable.",
       "Run `fugato status` to inspect or trigger safe index recovery, or `fugato cleanup --dry-run`."
     );
+  }
+
+  if (lockInfo.unsafe) {
+    return check("state.workspace", "warn", "state_lock_unsafe",
+      "Workspace .state-lock is unreadable or has an unsafe directory entry.",
+      "Inspect .state-lock in the workspace state directory while idle.");
   }
 
   if (lockInfo.stale) {

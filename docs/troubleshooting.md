@@ -49,7 +49,7 @@ native hook failed. Run `/reload-plugins`, check `fugato status` before retrying
 because dispatch is unconfirmed, and use background `fugato task` if it persists.
 Do not treat the fallback as zero Claude usage.
 With `setup --dispatch auto`, a missing native turn start is remembered for
-24 hours after the last observation, or until `fugato setup --dispatch` is run
+24 hours after the last observation, or until `fugato setup --dispatch auto` (or another route) is run
 without `--dry-run`, so later guidance prefers Bash; `native` always advertises
 native dispatch, and `bash` selects Bash immediately. See [worker dispatch](configuration.md#worker-dispatch).
 

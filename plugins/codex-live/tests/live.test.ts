@@ -5,7 +5,8 @@ import type { CodexLiveMarker, CodexLiveState, ForumRoom } from '../types';
 import { attention, attentionCounts, boundState, clearFinished, groupedSessions, normalizeSessions, visibleJobs, visibleSessions,
   collapseActivity, isAbsolutePath, jobSummary, jobView, markerView, reusedAgentName, statusLine, validView } from '../hooks/model';
 import { activityItems, eventItem, feedItems, feedLines, feedWindow, footerLayout, headerLayout, jobRow, jobRowColor, jobState,
-  normalizeFeed, paneLayout, reconcileFeed, relativePath, scrollFeed, selectedJob, togglePrompt, toggleForumPosts, width, tableRow, timelineAxis, timelineSpans, emptyLines, sessionFooter } from '../hooks/layout';
+  normalizeFeed, paneLayout, reconcileFeed, relativePath, scrollFeed, selectedJob, togglePrompt, toggleForumPosts, width, fit, wrap, tableRow, timelineAxis, timelineSpans, emptyLines, sessionFooter } from '../hooks/layout';
+import { checkedView } from '../hooks/runtime';
 
 const createdAt = '2026-10-18T00:00:00.000Z';
 const epoch = Date.parse(createdAt);
@@ -215,7 +216,7 @@ test('live and unresolved members control lifecycle, pending questions, status c
   const cleared = clearFinished(done, state.nowMs);
   expect(visibleJobs(cleared).map(job => job.id)).toEqual(['old', 'latest']);
   expect(statusLine(visibleJobs(cleared))).toBe(statusLine(done.jobs));
-  expect(cleared.selectedId).toBe('thread:shared');
+  expect(cleared.selectedId).toBe('codex:thread:shared');
   const resumed = { ...cleared, jobs: [...cleared.jobs, conversationTurn('follow-up', 3)] };
   expect(selectedJob(resumed)?.turns.map(job => job.id)).toEqual(['old', 'latest', 'follow-up']);
   expect(jobView({ id: 'answered', status: 'waiting', pendingQuestion: { text: 'Answered', answer: '' } }, marker('answered')).question).toBe(null);
@@ -243,7 +244,7 @@ test('live and unresolved members control lifecycle, pending questions, status c
     const lost = jobView(raw, marker('lost'));
     expect(lost).toMatchObject({ unresolved: true, finished: false, active: false });
     expect(jobState(lost).word).toBe('Outcome unknown');
-    const unresolved = boundState({ jobs: [lost, ...refusals], selectedId: 'thread:shared', nowMs: epoch });
+    const unresolved = boundState({ jobs: [lost, ...refusals], selectedId: 'codex:thread:shared', nowMs: epoch });
     expect(selectedJob(unresolved)?.lifecycleJobId).toBe('lost');
     expect(visibleJobs(clearFinished(unresolved, epoch + 10000)).length).toBe(unresolved.jobs.length);
     expect(jobView({ ...raw, recovered: true }, marker('lost')).finished).toBe(true);
@@ -618,15 +619,15 @@ function conversationTurn(id: string, n: number, status = 'running', threadId = 
 test('same-thread turns render one selectable row and chronological transcript', async ($, on) => {
   const first = conversationTurn('first', 0, 'completed');
   const second = conversationTurn('second', 1);
-  const state = { jobs: [second, first], selectedId: 'thread:shared', nowMs: epoch };
+  const state = { jobs: [second, first], selectedId: 'codex:thread:shared', nowMs: epoch };
   seed(on, state);
   const writes = track(on);
   const ui = await $.ui.mount({ plugin: 'fugato-live', surface: 'terminal', component: 'Pane', requestId: 'fugato-live',
     props: { ...props, scroll: { offset: 0, bodyRows: 30 } } });
-  const rows = (await ui.findAll({ type: 'Button' })).filter(row => state.jobs.some(job => row.key === job.id) || row.key === 'thread:shared');
-  expect(rows.map(row => row.key)).toEqual(['thread:shared']);
-  await ui.press({ key: 'thread:shared' });
-  expect(writes.at(-1)?.selectedId).toBe('thread:shared');
+  const rows = (await ui.findAll({ type: 'Button' })).filter(row => state.jobs.some(job => row.key === job.id) || row.key === 'codex:thread:shared');
+  expect(rows.map(row => row.key)).toEqual(['codex:thread:shared']);
+  await ui.press({ key: 'codex:thread:shared' });
+  expect(writes.at(-1)?.selectedId).toBe('codex:thread:shared');
   const transcript = (await ui.find({ key: 'transcript' }))!.text;
   const positions = ['Activity from turn 0.', 'Activity from turn 1.'].map(part => transcript.indexOf(part));
   expect(positions.every(index => index >= 0)).toBe(true);
@@ -656,25 +657,25 @@ test('legacy job selection and feed anchors render as their session before the f
   seed(on, state);
   const writes = track(on);
   const normalized = normalizeSessions(state);
-  expect(normalized.selectedId).toBe('thread:shared');
-  expect(normalized.feeds?.['thread:shared']?.anchor?.source).toBe('job:first:event-1-body');
+  expect(normalized.selectedId).toBe('codex:thread:shared');
+  expect(normalized.feeds?.['codex:thread:shared']?.anchor?.source).toBe('job:first:event-1-body');
   expect(normalizeSessions(normalized)).toEqual(normalized);
   const ui = await $.ui.mount({ plugin: 'fugato-live', surface: 'terminal', component: 'Pane', requestId: 'fugato-live', props });
   expect((await ui.find({ key: 'transcript' }))?.text).toContain('Old line');
   expect(await ui.find({ key: 'jump-bottom' })).not.toBe(undefined);
   expect(writes.length).toBe(0);
   await $.ui.scroll(move(-1, 16));
-  expect(writes.at(-1)?.selectedId).toBe('thread:shared');
-  expect(writes.at(-1)?.feeds?.['thread:shared']?.following).toBe(false);
+  expect(writes.at(-1)?.selectedId).toBe('codex:thread:shared');
+  expect(writes.at(-1)?.feeds?.['codex:thread:shared']?.following).toBe(false);
   expect(writes.at(-1)?.feeds?.first).toBe(undefined);
-  expect(selectedJob({ ...state, selectedId: 'removed' })?.id).toBe('thread:other');
+  expect(selectedJob({ ...state, selectedId: 'removed' })?.id).toBe('codex:thread:other');
   await ui.unmount();
 });
 
 test('turn retention keeps twenty headers, five detailed turns and protects active work', async ($, on) => {
   const jobs = Array.from({ length: 23 }, (_, n) => conversationTurn(`turn-${n}`, n, 'completed'));
-  const state = boundState({ jobs, selectedId: 'thread:shared', nowMs: epoch,
-    feeds: { 'thread:shared': { feedOffset: 0, following: false, seenLines: 1000 } } });
+  const state = boundState({ jobs, selectedId: 'codex:thread:shared', nowMs: epoch,
+    feeds: { 'codex:thread:shared': { feedOffset: 0, following: false, seenLines: 1000 } } });
   const selected = selectedJob(state)!;
   expect(selected.turnCount).toBe(23);
   expect(selected.turns.map(job => job.id)).toEqual(jobs.slice(3).map(job => job.id));
@@ -709,7 +710,7 @@ test('each detailed turn exposes its prompt and hint clicks preserve the reading
   const second = jobView({ id: 'prompt-second', status: 'running', threadId: 'prompt',
     request: { prompt: 'Verify the production build.' },
   }, { ...marker('prompt-second'), createdAt: new Date(epoch + 1).toISOString() });
-  const state = boundState({ jobs: [first, second], selectedId: 'thread:prompt', nowMs: epoch });
+  const state = boundState({ jobs: [first, second], selectedId: 'codex:thread:prompt', nowMs: epoch });
   const selected = selectedJob(state)!;
   const sized = { ...props, scroll: { offset: 0, bodyRows: 36 } };
   const rows = paneLayout(state, selected, sized.scroll.bodyRows).rows;
@@ -1102,4 +1103,113 @@ test('partial usage is preserved by jobView and never fabricates NaN or zero tot
   expect(sessionFooter({ jobs: [], selectedId: null, nowMs: epoch,
     usageByJob: { b: { backend: 'antigravity', model: 'gemini-3.8-flash', usage: { inputTokens: 120, outputTokens: 20 } } } }, 80).right).toBe('');
   expect(sessionFooter(state, 80).right).toBe('340+ tokens · gemini-4-neon 340');
+});
+
+test('LIVE-3 narrow pending and terminal questions scroll through the full qualifier exactly once', () => {
+  const question = 'Should the release use the primary region for the first rollout, including the fallback WEST_REGION?';
+  for (const [status, fields] of [
+    ['waiting', { pendingQuestion: { text: question, options: ['Yes', 'No'] } }],
+    ['needs_input', { report: { question } }],
+  ] as const) {
+    const job = jobView({ id: 'job-a', status, ...fields }, marker());
+    const lines = feedLines(job, epoch, 48);
+    const rows = lines.filter(line => line.key.includes('-question-')).map(line => line.spans.map(span => span.text).join(''));
+    expect(rows.join(' ')).toBe(`? asks Claude · ${question}${status === 'waiting' ? ' 1. Yes 2. No' : ''}`);
+    expect(rows.every(row => width(row) <= 48)).toBe(true);
+    const top = scrollFeed(lines, 1, undefined, -lines.length, 8, lines.length);
+    const suffixRow = lines.findIndex(line => line.spans.some(span => span.text.includes('WEST_REGION?')));
+    const view = scrollFeed(lines, 1, top, suffixRow, 8, lines.length, true);
+    expect(feedWindow(lines, 1, view).lines[0]?.spans.some(span => span.text.includes('WEST_REGION?'))).toBe(true);
+  }
+});
+
+test('LIVE-4 unconfirmed submitted ACP failures survive Clear until a confirmed end', () => {
+  const record = { id: 'job-a', jobClass: 'task', backend: 'antigravity', status: 'failed', turnSubmission: { sent: true },
+    turnId: 'turn', completedAt: createdAt, result: { turnEnded: false }, recovery: { status: 'unknown' } };
+  const clear = (fields: Record<string, unknown>) => {
+    const job = jobView({ ...record, ...fields }, marker());
+    return visibleSessions(clearFinished({ jobs: [job], selectedId: job.id, nowMs: epoch }, epoch)).map(job => jobState(job).word);
+  };
+  expect(clear({})).toEqual(['Outcome unknown']);
+  for (const fields of [{ acpProcessExited: true }, { recovered: true }, { result: { turnEnded: true } }, { turnSubmission: null }]) {
+    expect(clear(fields)).toEqual([]);
+  }
+});
+
+test('LIVE-8 scrolling a large forum preserves the anchor and counts only appended post rows', () => {
+  const posts = Array.from({ length: 2000 }, (_, i) => ({ seq: i + 1, at: createdAt, initial: false, kind: 'idea' as const,
+    author: { kind: 'member', name: 'm' }, thread: 1, replyTo: null, title: 'X', body: 'x',
+    label: '', refs: ['r'], mentions: [] }));
+  expect(JSON.stringify(posts).length <= 400_000).toBe(true);
+  const room: ForumRoom = { roomId: 'rt-a-long', sessionId: 'session-a', status: 'open', members: ['m'],
+    goal: 'Discuss', intensity: 'standard', createdAt, posts, postCount: posts.length, timeline: posts.map(() => epoch) };
+  const id = 'forum:rt-a-long';
+  const lines = feedLines(room, epoch, 48);
+  const stopped = scrollFeed(lines, 8, undefined, -1, 16, lines.length);
+  const state = boundState({ jobs: [], selectedId: id, nowMs: epoch, forumRooms: [room], feeds: { [id]: stopped } });
+  const saved = state.feeds![id]!;
+  expect(JSON.stringify(saved).length < 1000).toBe(true);
+  expect(saved.following).toBe(false);
+  const extended = feedLines({ ...room, posts: [...posts, { ...posts[0]!, seq: 2001 }] }, epoch, 42, saved);
+  const window = feedWindow(extended, 8, saved);
+  expect(window.view.anchor).toEqual(stopped.anchor);
+  expect(window.newLines).toBe(2);
+  const migrated = normalizeSessions({ ...state, feeds: { [id]: { ...saved, seenPostSeq: undefined,
+    seenItems: { 'post:2000-title': { length: 1, hash: 0 } } } } }).feeds![id]!;
+  expect(migrated.anchor).toEqual(saved.anchor);
+  expect(feedWindow(extended, 8, migrated).newLines).toBe(2);
+});
+
+test('LIVE-10 overlapping provider handles keep separate rows, transcripts and legacy scroll anchors', () => {
+  const codex = { ...running(), id: 'c', threadId: 'shared' };
+  const gemini = { ...running(), id: 'g', backend: 'antigravity' as const, threadId: 'shared' };
+  const feed = { following: false, feedOffset: 2, seenLines: 6, anchor: { source: 'job:g:event-1-body', offset: 2 } };
+  const state = boundState({ jobs: [codex, gemini], selectedId: 'thread:shared', nowMs: epoch,
+    turnCounts: { 'thread:shared': 12 }, feeds: { 'thread:shared': feed }, usageByJob: {
+      evicted: { backend: 'antigravity', model: 'Gemini', usage: { totalTokens: 12 }, sessionId: 'thread:shared' } } });
+  expect(visibleSessions(state).map(job => [job.id, job.turnCount])).toEqual([['codex:thread:shared', 1], ['antigravity:thread:shared', 1]]);
+  expect(statusLine(state.jobs)).toContain('2 running');
+  expect(selectedJob(state)?.turns.map(job => job.id)).toEqual(['g']);
+  expect(state.feeds?.['antigravity:thread:shared']).toEqual(feed);
+  expect(state.usageByJob?.evicted?.sessionId).toBe('antigravity:thread:shared');
+  expect(normalizeSessions({ ...state, selectedId: 'c' }).selectedId).toBe('codex:thread:shared');
+  const legacy = normalizeSessions({ jobs: [gemini], selectedId: 'thread:shared', nowMs: epoch,
+    turnCounts: { 'thread:shared': 12 }, feeds: { 'thread:shared': feed } });
+  expect(legacy.turnCounts).toEqual({ 'antigravity:thread:shared': 12 });
+  expect(legacy.selectedId).toBe('antigravity:thread:shared');
+});
+
+test('LIVE-11 invalid cached member jobs or approval counts repair before layout', async $ => {
+  const job = running();
+  const room: ForumRoom = { roomId: 'rt-a-local', sessionId: 'session-a', goal: 'Release', intensity: 'standard',
+    members: ['critic'], createdAt, status: 'open', postCount: 1, memberJobIds: { critic: [job.id] } };
+  const state = { jobs: [job], selectedId: 'forum:rt-a-local', nowMs: epoch, forumRooms: [room] };
+  for (const value of [{ ...state, forumRooms: [{ ...room, memberJobIds: { critic: 7 } }] },
+    { ...state, jobs: [{ ...job, approvals: { pending: 0, answered: 'invalid' } }] },
+    { ...state, approvalsByJob: { [job.id]: { pending: -1, answered: 2 } } }]) {
+    expect(validView(value)).toBe(false);
+    expect(checkedView($, value)).toEqual({ jobs: [], selectedId: null, nowMs: 0 });
+  }
+  expect(validView({ ...state, approvalsByJob: { [job.id]: { pending: 1, answered: 0, expiresAt: epoch } } })).toBe(true);
+});
+
+test('LIVE-14 zero width separators preserve the last visible cell and grapheme boundaries', () => {
+  const word = 'ab\u200bcd';
+  expect(width(word)).toBe(4);
+  expect(fit(word, 4)).toBe(word);
+  expect(wrap(word, 4, 2)).toEqual([word]);
+  expect(width('👩‍💻')).toBe(2);
+});
+
+test('jobView distinguishes ultrafast, fast and normal speed tiers while preserving fast and cache validation', () => {
+  const ultrafast = jobView({ id: 'uf', status: 'running', request: { model: 'gpt-6.2-sol', effort: 'high', serviceTier: 'ultrafast' } }, marker('uf'));
+  const fast = jobView({ id: 'fa', status: 'running', request: { model: 'gpt-6.2-sol', effort: 'high', serviceTier: 'priority' } }, marker('fa'));
+  const normal = jobView({ id: 'no', status: 'running', request: { model: 'gpt-6.2-sol', effort: 'high', serviceTier: null } }, marker('no'));
+  expect({ fast: ultrafast.fast, speed: ultrafast.speed }).toEqual({ fast: false, speed: 'ultrafast' });
+  expect({ fast: fast.fast, speed: fast.speed }).toEqual({ fast: true, speed: 'fast' });
+  expect({ fast: normal.fast, speed: normal.speed }).toEqual({ fast: false, speed: 'normal' });
+  expect(validView({ jobs: [ultrafast, fast, normal], selectedId: ultrafast.id, nowMs: epoch })).toBe(true);
+  const { speed: _legacyOmitted, ...legacy } = fast;
+  expect(validView({ jobs: [legacy], selectedId: legacy.id, nowMs: epoch })).toBe(true);
+  expect(validView({ jobs: [{ ...ultrafast, speed: 'turbo' as never }], selectedId: ultrafast.id, nowMs: epoch })).toBe(false);
 });

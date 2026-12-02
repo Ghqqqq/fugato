@@ -199,7 +199,7 @@ test('report blocks preserve summary lines, ordered facts, colours and the sixty
   expect(rows.filter((row: string) => /^  [a-z]/.test(row)).map((row: string) => row.slice(2, 12).trim()))
     .toEqual(['changed', 'checks', 'claimed', 'findings']);
   expect(rows.find((row: string) => row.startsWith('  changed'))).toContain('src/c.mjs · +2 more');
-  expect(rows).toContain('  checks    9 passed · 2 failed');
+  expect(rows).toContain('  checks    7 captured · 2 failed');
   expect(rows).toContain('            +2 more');
   expect(rows.slice(-2)).toEqual([' ', 'done · 200k tokens']);
   expect(nodes(drawn).some(node => node.props?.color === 'error' && plain(node) === '2 failed')).toBe(true);
@@ -211,7 +211,7 @@ test('report blocks preserve summary lines, ordered facts, colours and the sixty
     '            1. main  2. rc-int', ' ', 'asks Claude']);
   expect(nodes(asked).some(node => node.props?.color === 'warning' && plain(node) === 'Which branch should I use?')).toBe(true);
   const passed = reportMarkdown({ text: JSON.stringify({ ...question, checks: { ran: ['check'], failed: 0 } }) });
-  expect(passed.children.map(plain)).toContain('  checks    1 passed');
+  expect(passed.children.map(plain)).toContain('  checks    1 captured');
   expect(JSON.stringify(report)).toBe(input);
   expect(reportMarkdown({ text: input, isSummary: true })).toBe(null);
 });
@@ -690,6 +690,13 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
         }
         if (value.claudePermissionMode !== undefined && capture.store[key]?.claudePermissionMode === undefined) {
           expect(value.claudePermissionMode).toBe(value.permissionMode ?? 'unknown'); delete value.claudePermissionMode;
+        }
+        // Owner provenance is persisted by current bindings so a later
+        // reconciliation cannot adopt a same-session owner rotation. Older
+        // captures predate that field and are compared after removing only
+        // this additive compatibility field.
+        if (value.intent?.ownerId !== undefined && capture.store[key]?.intent?.ownerId === undefined) {
+          expect(value.intent.ownerId).toBe(value.ownerId); delete value.intent.ownerId;
         }
       }
       expect(stored).toEqual(capture.store);

@@ -106,8 +106,8 @@ test("Codex continuation reports the original session scope and inheritance deta
 
   f.env.CODEX_COMPANION_SESSION_ID = "";
   const sessionless = f.task();
-  check(f.task("--continue", sessionless.id), { jobId: sessionless.id, scope: "session",
-    settingsInherited: true, requestGrantsInherited: true, note: granted });
+  check(f.task("--continue", sessionless.id), { jobId: sessionless.id, scope: "workspace",
+    settingsInherited: true, requestGrantsInherited: false, note: excluded });
 
   f.env.CODEX_COMPANION_SESSION_ID = "foreign-session";
   const foreign = f.task();

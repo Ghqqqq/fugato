@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { Worker, parentPort, workerData } from "node:worker_threads";
 import { pathWithin } from "./permission-policy.mjs";
 
 export const WORKSPACE_EXEC_CWD_ENV = "CODEX_COMPANION_BRIDGE_EXEC_CWD";
 const GIT_TIMEOUT_MS = 10_000;
+const LIST_TIMEOUT_MS = 10_000;
 const GREP_MAX_BYTES = 256 * 1024;
 const GIT_READ_MAX_BYTES = 64 * 1024;
 const STDERR_MAX_BYTES = 16 * 1024;
@@ -16,9 +19,15 @@ const GIT_SAFE_FLAGS = [
   "-c", "core.hooksPath=/dev/null",
   "-c", "core.pager=cat",
   "-c", "diff.external=",
+  "-c", "log.showSignature=false",
+  "-c", "format.pretty=medium",
+  "-c", "diff.submodule=short",
+  "-c", "submodule.recurse=false",
   "-c", "color.ui=false",
   "--no-pager"
 ];
+let gitAttrSourceSupported;
+const emptyTreeByRoot = new Map();
 
 export const WORKSPACE_READ_TOOLS = [
   {
@@ -82,29 +91,97 @@ export class WorkspaceToolError extends Error {
   }
 }
 
+// The bridge binds one execution directory at startup and passes its canonical
+// name to subsequent calls. Never bind that name to a different directory.
+const boundRoots = new Map();
+
+export function directoryIdentity(directory) {
+  const stat = fs.lstatSync(directory, { bigint: true });
+  if (!stat.isDirectory()) throw new WorkspaceToolError("Workspace directory changed or became a symlink.");
+  return { directory, dev: stat.dev, ino: stat.ino };
+}
+
+export function verifyDirectoryIdentity({ directory, dev, ino }) {
+  const stat = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isDirectory() || stat.dev !== dev || stat.ino !== ino) {
+    throw new WorkspaceToolError("Workspace directory identity changed during the operation.");
+  }
+}
+
+export function verifyWorkspaceDirectories(parents) {
+  parents.forEach(verifyDirectoryIdentity);
+  const real = fs.realpathSync.native(parents.at(-1).directory);
+  if (!pathWithin(parents[0].directory, real)) throw new WorkspaceToolError("Workspace directory resolves outside the bound root.");
+}
+
 export function resolveWorkspaceExecRoot(rawExecCwd) {
   if (typeof rawExecCwd !== "string" || !rawExecCwd || rawExecCwd.includes("\0") || !path.isAbsolute(rawExecCwd)) {
     return null;
   }
   try {
-    const real = fs.realpathSync(rawExecCwd);
-    return fs.statSync(real).isDirectory() ? real : null;
+    const real = fs.realpathSync.native(rawExecCwd);
+    if (real.split(path.sep).some(isGitSegment)) return null;
+    const previous = boundRoots.get(rawExecCwd) ?? boundRoots.get(real);
+    if (previous) {
+      if (previous.directory !== real) return null;
+      verifyDirectoryIdentity(previous);
+    }
+    const identity = previous ?? directoryIdentity(real);
+    boundRoots.set(rawExecCwd, identity);
+    boundRoots.set(real, identity);
+    return real;
   } catch {
     return null;
   }
 }
 
-export function resolveWorkspacePath(workspaceRoot, inputPath = ".") {
+export function boundWorkspaceDirectory(executionRoot) {
+  const root = resolveWorkspaceExecRoot(executionRoot);
+  if (!root) throw new WorkspaceToolError("Workspace execution directory is unavailable or its identity changed.");
+  return boundRoots.get(root);
+}
+
+function validateInputPath(inputPath) {
   if (typeof inputPath !== "string" || !inputPath || inputPath.length > 4096 || inputPath.includes("\0")) {
     throw new WorkspaceToolError("path must be a non-empty string without NUL bytes.");
   }
   if (inputPath.split(/[\\/]/).includes("..")) {
     throw new WorkspaceToolError("path must not contain '..' traversal segments.");
   }
+  if (inputPath.split(/[\\/]/).some(isGitSegment)) {
+    throw new WorkspaceToolError("path must not reference '.git' metadata.");
+  }
+}
+
+function isGitSegment(name) {
+  return name.toLowerCase() === ".git";
+}
+
+// Retain the requested names below the root, including historical Git paths.
+// Canonicalize only the absolute root prefix, to allow native case aliases.
+function lexicalComponents(root, inputPath) {
+  validateInputPath(inputPath);
+  let prefix = path.resolve(root, inputPath);
+  const components = [];
+  while (prefix !== root) {
+    if (prefix.toLowerCase() === root.toLowerCase() && fs.realpathSync.native(prefix) === root) {
+      verifyDirectoryIdentity({ ...directoryIdentity(root), directory: prefix });
+      break;
+    }
+    const parent = path.dirname(prefix);
+    if (parent === prefix) throw new WorkspaceToolError("path is outside the workspace execution directory.");
+    components.unshift(path.basename(prefix));
+    prefix = parent;
+  }
+  return components;
+}
+
+export function resolveWorkspacePath(workspaceRoot, inputPath = ".") {
+  validateInputPath(inputPath);
   const candidate = path.resolve(workspaceRoot, inputPath);
   let real;
   try {
-    real = fs.realpathSync(candidate);
+    real = fs.realpathSync.native(candidate);
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
       if (!pathWithin(workspaceRoot, candidate)) {
@@ -121,7 +198,26 @@ export function resolveWorkspacePath(workspaceRoot, inputPath = ".") {
     throw new WorkspaceToolError(reason);
   }
   const relative = path.relative(workspaceRoot, real);
+  if (relative.split(path.sep).some(isGitSegment)) throw new WorkspaceToolError("path resolves inside .git metadata.");
   return { real, relative: relative ? relative.split(path.sep).join("/") : "" };
+}
+
+function resolveWorkspacePathWithoutSymlinks(workspaceRoot, inputPath = ".") {
+  const components = lexicalComponents(workspaceRoot, inputPath);
+  let current = workspaceRoot;
+  for (const component of components) {
+    current = path.join(current, component);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) throw new WorkspaceToolError(`path does not exist inside the workspace: ${inputPath}`);
+    if (stat.isSymbolicLink()) {
+      throw new WorkspaceToolError(`Symlinks are refused for workspace reads: ${components.join("/")}`);
+    }
+    if (!stat.isDirectory() && current !== path.join(workspaceRoot, ...components)) {
+      throw new WorkspaceToolError(`path component is not a directory: ${component}`);
+    }
+  }
+  const relative = components.join("/");
+  return { real: current, relative };
 }
 
 function assertPlainArgs(args, allowedKeys, toolName) {
@@ -161,22 +257,69 @@ function validateGlob(value) {
   if (!normalized || /^[:/\\-]/.test(normalized)) {
     throw new WorkspaceToolError("glob must specify a file pattern.");
   }
-  return normalized;
+  return value;
 }
 
-function sanitizedGitEnv(baseEnv = process.env) {
+function sanitizedGitEnv(baseEnv = process.env, attrSource = null) {
   /** @type {Record<string, string | undefined>} */
-  const env = { ...baseEnv, GIT_OPTIONAL_LOCKS: "0", GIT_PAGER: "cat", PAGER: "cat" };
+  const env = {
+    ...baseEnv, GIT_OPTIONAL_LOCKS: "0", GIT_PAGER: "cat", PAGER: "cat",
+    GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1"
+  };
+  // Config discovery and the read must use the same repository and pathspec rules.
+  for (const key of ["GIT_CONFIG", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]) delete env[key];
   delete env.GIT_EXTERNAL_DIFF;
   delete env.GIT_DIFF_OPTS;
+  if (attrSource) env.GIT_ATTR_SOURCE = attrSource;
+  else delete env.GIT_ATTR_SOURCE;
   return env;
 }
 
-function runGitBounded(cwd, args, { maxBytes, timeoutMs = GIT_TIMEOUT_MS, env = process.env }) {
+function supportsGitAttrSource() {
+  if (gitAttrSourceSupported !== undefined) return gitAttrSourceSupported;
+  try {
+    const result = spawnSync("git", ["--version"], {
+      env: sanitizedGitEnv(process.env),
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: GIT_TIMEOUT_MS
+    });
+    const match = /^git version (\d+)\.(\d+)(?:\.(\d+))?/.exec(result.stdout.trim());
+    gitAttrSourceSupported = Boolean(match && (Number(match[1]) > 2 || (Number(match[1]) === 2 && Number(match[2]) >= 40)));
+  } catch {
+    gitAttrSourceSupported = false;
+  }
+  return gitAttrSourceSupported;
+}
+
+async function emptyTreeForRoot(cwd, env) {
+  if (!supportsGitAttrSource()) return null;
+  const key = boundWorkspaceDirectory(cwd).directory;
+  if (emptyTreeByRoot.has(key)) return emptyTreeByRoot.get(key);
+  const format = await runGitBounded(cwd, [...GIT_SAFE_FLAGS, "rev-parse", "--show-object-format=storage"], {
+    maxBytes: 64,
+    env
+  });
+  if (format.code !== 0 || format.capped || format.timedOut) {
+    emptyTreeByRoot.set(key, null);
+    return null;
+  }
+  const algorithm = format.stdout.trim() === "sha256" ? "sha256" : "sha1";
+  const emptyTree = createHash(algorithm).update("tree 0\0").digest("hex");
+  emptyTreeByRoot.set(key, emptyTree);
+  return emptyTree;
+}
+
+async function runGitBounded(cwd, args, { maxBytes, timeoutMs = GIT_TIMEOUT_MS, env = process.env, attrSource = false }) {
+  const selectedAttrSource = attrSource ? await emptyTreeForRoot(cwd, env) : null;
   return new Promise((resolve, reject) => {
+    const binding = boundWorkspaceDirectory(cwd);
     const child = spawn("git", args, {
-      cwd,
-      env: sanitizedGitEnv(env),
+      cwd: binding.directory,
+      env: sanitizedGitEnv(env, selectedAttrSource),
       shell: false,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
@@ -215,6 +358,8 @@ function runGitBounded(cwd, args, { maxBytes, timeoutMs = GIT_TIMEOUT_MS, env = 
     });
     child.once("error", error => finish(reject, error));
     child.once("close", (code, signal) => {
+      try { verifyWorkspaceDirectories([binding]); }
+      catch (error) { finish(reject, error); return; }
       let stdout = Buffer.concat(stdoutChunks).toString("utf8");
       if (capped) stdout = stdout.replace(/\ufffd+$/, "");
       const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
@@ -228,52 +373,117 @@ async function isInsideGitWorkTree(workspaceRoot) {
   return res.code === 0 && res.stdout.trim() === "true";
 }
 
+// Filters are named by configuration, so there is no single -c switch for
+// all of them. Read only key names (including included config), fail closed
+// on incomplete output and override each helper in the actual Git command.
+async function gitReadFlags(cwd) {
+  const res = await runGitBounded(cwd, [...GIT_SAFE_FLAGS, "config", "--includes", "--null",
+    "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"], { maxBytes: GIT_READ_MAX_BYTES });
+  if (res.capped || res.timedOut || (res.code !== 0 && res.code !== 1)) {
+    throw new WorkspaceToolError("Could not safely inspect Git filter configuration.");
+  }
+  const flags = [...GIT_SAFE_FLAGS];
+  for (const key of new Set(res.stdout.split("\0").filter(Boolean))) {
+    if (!/^filter\.[^=\x00-\x1f\ufffd]+\.(clean|smudge|process|required)$/.test(key)) {
+      throw new WorkspaceToolError("Unsupported Git filter configuration key.");
+    }
+    flags.push("-c", key + (key.endsWith(".required") ? "=false" : "="));
+  }
+  return flags;
+}
+
 export function workspaceList(args, workspaceRoot) {
   assertPlainArgs(args, ["path", "depth", "limit"], "workspace_list");
-  const { real, relative } = resolveWorkspacePath(workspaceRoot, args.path ?? ".");
-  if (!fs.statSync(real).isDirectory()) {
-    throw new WorkspaceToolError("workspace_list path must be a directory.");
-  }
   const depth = validateInt(args.depth, 2, 1, 5, "depth");
   const limit = validateInt(args.limit, 500, 1, 2000, "limit");
+  const components = lexicalComponents(workspaceRoot, args.path ?? ".");
+  const chain = [boundWorkspaceDirectory(workspaceRoot)];
+  let start = workspaceRoot;
+  for (const segment of components) {
+    start = path.join(start, segment);
+    chain.push(directoryIdentity(start));
+  }
   const entries = [];
   let truncated = false;
   function walk(dir, relPrefix, currentDepth) {
-    let dirents;
-    try { dirents = fs.readdirSync(dir, { withFileTypes: true }); }
+    verifyWorkspaceDirectories(chain);
+    let handle;
+    try { handle = fs.opendirSync(dir, { bufferSize: 32 }); }
     catch (error) {
-      if (currentDepth === 1) throw new WorkspaceToolError(`Cannot read directory: ${error?.message ?? String(error)}`);
-      return;
+      if (currentDepth > 1 && ["EACCES", "EPERM"].includes(error.code)) {
+        verifyWorkspaceDirectories(chain);
+        return;
+      }
+      throw error;
     }
-    dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const entry of dirents) {
-      if (entry.name === ".git") continue;
-      if (entries.length >= limit) { truncated = true; return; }
-      const fullPath = path.join(dir, entry.name);
-      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      let isSymlink = entry.isSymbolicLink();
-      let isDir = !isSymlink && entry.isDirectory();
-      if (!isSymlink && !isDir && !entry.isFile()) {
-        try {
-          const lstat = fs.lstatSync(fullPath);
-          isSymlink = lstat.isSymbolicLink();
-          isDir = !isSymlink && lstat.isDirectory();
-        } catch { /* treat as plain entry */ }
+    try {
+      verifyWorkspaceDirectories(chain);
+      const children = [];
+      const remaining = limit - entries.length;
+      let entry;
+      while (children.length <= remaining && (entry = handle.readSync())) {
+        if (!isGitSegment(entry.name)) children.push(entry);
       }
-      if (isSymlink) {
-        entries.push(`${relPath} -> (symlink)`);
-      } else if (isDir) {
-        entries.push(`${relPath}/`);
-        if (currentDepth < depth) walk(fullPath, relPath, currentDepth + 1);
-        if (truncated) return;
-      } else {
-        entries.push(relPath);
+      children.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of children) {
+        if (entries.length === limit) { truncated = true; break; }
+        const full = path.join(dir, entry.name);
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isSymbolicLink()) {
+          entries.push(`${rel} -> (symlink)`);
+        } else if (entry.isDirectory()) {
+          entries.push(`${rel}/`);
+          if (currentDepth < depth) {
+            chain.push(directoryIdentity(full));
+            walk(full, rel, currentDepth + 1);
+            chain.pop();
+            if (truncated) break;
+          }
+        } else {
+          entries.push(rel);
+        }
       }
+    } finally {
+      handle.closeSync();
+      verifyWorkspaceDirectories(chain);
     }
   }
-  walk(real, relative, 1);
+  walk(start, components.join("/"), 1);
   if (truncated) entries.push(`[truncated: limit of ${limit} entries reached]`);
   return entries.join("\n");
+}
+
+// Even a single filesystem call can block on a slow mount. Keep the timer
+// outside the traversal so the bridge can still answer other requests.
+function listWithDeadline(args, root) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL(import.meta.url), {
+      workerData: { task: "workspace_list", args, root, identity: boundRoots.get(root) }
+    });
+    const timer = setTimeout(() => {
+      reject(new WorkspaceToolError("workspace_list timed out after 10s."));
+      void worker.terminate();
+    }, LIST_TIMEOUT_MS);
+    worker.once("message", message => {
+      if (message.error) reject(new WorkspaceToolError(message.error));
+      else resolve(message.text);
+    });
+    worker.once("error", reject);
+    worker.once("exit", () => {
+      clearTimeout(timer);
+      reject(new WorkspaceToolError("Workspace listing worker exited before returning a result."));
+    });
+  });
+}
+
+if (parentPort && workerData?.task === "workspace_list") {
+  try {
+    const { root, args, identity } = workerData;
+    if (identity) boundRoots.set(root, identity);
+    parentPort.postMessage({ text: workspaceList(args, root) });
+  } catch (error) {
+    parentPort.postMessage({ error: error.message });
+  }
 }
 
 export async function workspaceGrep(args, workspaceRoot) {
@@ -288,26 +498,29 @@ export async function workspaceGrep(args, workspaceRoot) {
     throw new WorkspaceToolError("fixed must be a boolean.");
   }
   const maxResults = validateInt(args.max_results, 200, 1, 500, "max_results");
-  const { real, relative } = resolveWorkspacePath(workspaceRoot, args.path ?? ".");
+  workspaceRoot = boundWorkspaceDirectory(workspaceRoot).directory;
+  const { real, relative } = resolveWorkspacePathWithoutSymlinks(workspaceRoot, args.path ?? ".");
   let pathspec;
   if (args.glob !== undefined) {
     if (!fs.statSync(real).isDirectory()) throw new WorkspaceToolError("glob requires path to be a directory.");
     const glob = validateGlob(args.glob);
-    pathspec = relative ? `${relative}/${glob}` : glob;
+    // An unqualified wildcard historically matches files at any depth.
+    const pattern = !glob.includes("/") && /[*?\[]/.test(glob) ? `**/${glob}` : glob;
+    const prefix = relative.replace(/[\\*?\[]/g, "\\$&");
+    pathspec = `:(glob)${prefix ? prefix + "/" : ""}${pattern}`;
   } else {
-    pathspec = relative || ".";
+    pathspec = relative ? `:(literal)${relative}` : ".";
   }
-  if (pathspec.startsWith(":")) pathspec = `./${pathspec}`;
   const inWorkTree = await isInsideGitWorkTree(workspaceRoot);
   const gitArgs = [
-    ...GIT_SAFE_FLAGS, "grep",
+    ...await gitReadFlags(workspaceRoot), "grep", "--no-textconv",
     inWorkTree ? "--untracked" : "--no-index",
     "-n", "-I", "--no-color",
     ...(args.ignore_case ? ["-i"] : []),
     args.fixed ? "-F" : "-E",
     "-e", args.pattern, "--", pathspec
   ];
-  const res = await runGitBounded(workspaceRoot, gitArgs, { maxBytes: GREP_MAX_BYTES });
+  const res = await runGitBounded(workspaceRoot, gitArgs, { maxBytes: GREP_MAX_BYTES, attrSource: true });
   if (res.timedOut) throw new WorkspaceToolError("workspace_grep timed out after 10s.");
   if (!res.capped && res.code === 1) return "No matches.";
   if (!res.capped && res.code !== 0) throw new WorkspaceToolError(res.stderr || `git grep failed with exit code ${res.code}.`);
@@ -335,6 +548,39 @@ export async function workspaceGrep(args, workspaceRoot) {
   return matches.length ? matches.join("\n") : "No matches.";
 }
 
+function gitPath(workspaceRoot, inputPath) {
+  const segments = lexicalComponents(workspaceRoot, inputPath);
+  const candidate = path.join(workspaceRoot, ...segments);
+  let current = workspaceRoot;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) break; // Git can inspect a deleted leaf or directory.
+    if (stat.isSymbolicLink()) {
+      if (current !== candidate) {
+        throw new WorkspaceToolError("Symlink path components are refused.");
+      }
+      // A Git pathspec names the link in the index. Retain its spelling
+      // after checking that a live link stays within the permitted tree.
+      try {
+        resolveWorkspacePath(workspaceRoot, inputPath);
+      } catch (error) {
+        let target;
+        try { target = fs.realpathSync.native(current); }
+        catch (targetError) {
+          if (targetError?.code !== "ENOENT" && targetError?.code !== "ENOTDIR") throw error;
+          // A dangling final symlink is itself a valid Git pathspec. Its
+          // parent components were already checked lexically and by lstat.
+          continue;
+        }
+        if (!pathWithin(workspaceRoot, target)) throw error;
+        throw error;
+      }
+    }
+  }
+  return segments.join("/") || ".";
+}
+
 export async function workspaceGitRead(args, workspaceRoot) {
   assertPlainArgs(args, ["op", "path", "rev", "base", "staged", "max_count"], "workspace_git_read");
   if (!["status", "log", "diff", "show"].includes(args.op)) {
@@ -346,16 +592,16 @@ export async function workspaceGitRead(args, workspaceRoot) {
     throw new WorkspaceToolError("staged must be a boolean.");
   }
   const maxCount = args.max_count !== undefined ? validateInt(args.max_count, 20, 1, 50, "max_count") : undefined;
-  const rel = args.path !== undefined ? resolveWorkspacePath(workspaceRoot, args.path).relative : "";
-  const rawPath = rel || ".";
-  const safePath = rawPath.startsWith(":") ? `./${rawPath}` : rawPath;
+  workspaceRoot = boundWorkspaceDirectory(workspaceRoot).directory;
+  const safePath = args.path !== undefined ? gitPath(workspaceRoot, args.path) : ".";
+  const flags = [...await gitReadFlags(workspaceRoot), "--literal-pathspecs"];
 
   let subArgs;
   if (args.op === "status") {
     if (rev !== undefined || base !== undefined || args.staged === true || maxCount !== undefined) {
       throw new WorkspaceToolError("status accepts only the optional path argument.");
     }
-    subArgs = ["status", "--short", "--branch", "--", safePath];
+    subArgs = ["status", "--short", "--branch", "--ignore-submodules=dirty", "--", safePath];
   } else if (args.op === "log") {
     if (args.staged === true) throw new WorkspaceToolError("staged is only supported for diff.");
     const range = base && rev ? `${base}..${rev}` : base ? `${base}..HEAD` : rev ?? null;
@@ -363,17 +609,30 @@ export async function workspaceGitRead(args, workspaceRoot) {
   } else if (args.op === "diff") {
     if (maxCount !== undefined) throw new WorkspaceToolError("max_count is only supported for log.");
     if (args.staged && rev !== undefined) throw new WorkspaceToolError("staged diff cannot be combined with rev; use base instead.");
-    subArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", ...(args.staged ? ["--cached"] : []), ...(base ? [base] : []), ...(rev ? [rev] : []), "--", safePath];
+    subArgs = ["diff", "--ignore-submodules=dirty", "--no-ext-diff", "--no-textconv", "--no-color", ...(args.staged ? ["--cached"] : []), ...(base ? [base] : []), ...(rev ? [rev] : []), "--", safePath];
   } else {
     if (base !== undefined || args.staged === true || maxCount !== undefined) {
       throw new WorkspaceToolError("show accepts only optional rev and path arguments.");
     }
-    subArgs = ["show", "--no-ext-diff", "--no-textconv", "--no-color", rev ?? "HEAD", "--", safePath];
+    const verified = await runGitBounded(workspaceRoot, [...flags, "rev-parse", "--verify", "--end-of-options",
+      `${rev ?? "HEAD"}^{commit}`], { maxBytes: 128 });
+    const commit = verified.stdout.trim();
+    if (verified.timedOut) throw new WorkspaceToolError("Git commit verification timed out.");
+    if (verified.code !== 0 || verified.capped || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) {
+      throw new WorkspaceToolError("The requested revision does not resolve to a locally available commit.");
+    }
+    subArgs = ["show", "--no-ext-diff", "--no-textconv", "--no-color", commit, "--", safePath];
   }
 
-  const res = await runGitBounded(workspaceRoot, [...GIT_SAFE_FLAGS, ...subArgs], { maxBytes: GIT_READ_MAX_BYTES });
+  const res = await runGitBounded(workspaceRoot, [...flags, ...subArgs], {
+    maxBytes: GIT_READ_MAX_BYTES,
+    attrSource: args.op === "status" || args.op === "diff" || args.op === "show"
+  });
   if (res.timedOut) throw new WorkspaceToolError(`git ${args.op} timed out after 10s.`);
   if (!res.capped && res.code !== 0) {
+    if (/unable to read|could not (?:read|fetch)|bad object|missing (?:blob|tree|object)|invalid object|promisor remote|unable to find/i.test(res.stderr)) {
+      throw new WorkspaceToolError(`Git object unavailable locally: ${res.stderr}`);
+    }
     throw new WorkspaceToolError(res.stderr || `git ${args.op} failed with exit code ${res.code}.`);
   }
   return res.capped ? `${res.stdout}\n[truncated: output exceeded 64 KiB cap]` : res.stdout;
@@ -382,7 +641,7 @@ export async function workspaceGitRead(args, workspaceRoot) {
 export async function callWorkspaceReadTool(name, args, workspaceRoot) {
   try {
     let text;
-    if (name === "workspace_list") text = workspaceList(args, workspaceRoot);
+    if (name === "workspace_list") text = await listWithDeadline(args, workspaceRoot);
     else if (name === "workspace_grep") text = await workspaceGrep(args, workspaceRoot);
     else if (name === "workspace_git_read") text = await workspaceGitRead(args, workspaceRoot);
     else throw new WorkspaceToolError(`Unknown workspace tool: ${name}`);

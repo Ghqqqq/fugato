@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -7,7 +8,7 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { spawnOwned } from "../plugins/codex/scripts/lib/process.mjs";
 import { legacyStateRoots, resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
 
 // Earlier releases stored jobs under CLAUDE_PLUGIN_DATA (whose value followed the
@@ -208,7 +209,7 @@ test("SessionEnd after an upgrade still interrupts a session's job that lives in
     fs.writeFileSync(path.join(legacyDir, "jobs", `${id}.json`), JSON.stringify(record, null, 2));
     const legacyState = f.readState(legacyDir); legacyState.jobs.unshift({ ...record }); fs.writeFileSync(path.join(legacyDir, "state.json"), JSON.stringify(legacyState, null, 2));
     // First contact with this workspace comes from the hook itself.
-    const hook = new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url).pathname;
+    const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
     const end = run(process.execPath, [hook, "SessionEnd"], { cwd: f.repo, env: f.env, input: JSON.stringify({ session_id: "fixture-session", cwd: f.repo }) });
     assert.equal(end.status, 0, end.stderr);
     const legacyRecord = JSON.parse(fs.readFileSync(path.join(legacyDir, "jobs", `${id}.json`)));

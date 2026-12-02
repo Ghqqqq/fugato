@@ -111,7 +111,9 @@ export function valueOf(text) {
     if (!t) throw new Error("Missing TOML tool value.");
     if (t.string) return t.value;
     if (t.value === "true" || t.value === "false") return t.value === "true";
-    if (/^\d+$/.test(t.value)) return Number(t.value);
+    if (/^(?:[+-]?(?:0|[1-9](?:_?\d)*)|0x[\da-fA-F](?:_?[\da-fA-F])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)$/.test(t.value)) {
+      return Number(t.value.replaceAll("_", ""));
+    }
     if (/^[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*(?:[eE][+-]?\d(?:_?\d)*)?|[eE][+-]?\d(?:_?\d)*)$/.test(t.value)) {
       const number = Number(t.value.replaceAll("_", ""));
       if (Number.isFinite(number)) return number;
@@ -275,19 +277,23 @@ function cuaDiff(before, after) {
   });
 }
 
+function configEntry(file) {
+  const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (entry?.isSymbolicLink()) throw new Error("Tool sync refuses symlinked config.toml files.");
+  if (entry && !entry.isFile()) throw new Error("Tool sync requires regular config.toml files.");
+  return entry;
+}
+
 /** @param {{ env?: NodeJS.ProcessEnv, dryRun?: boolean, cuaTemplate?: string, chatgptResources?: string, profile?: string, replaceCua?: boolean }} [options] */
 export function syncToolConfig({ env = process.env, dryRun = false, cuaTemplate, chatgptResources, profile = "chrome", replaceCua = false } = {}) {
   if (!["chrome", "codex-app"].includes(profile)) throw new Error("--profile must be chrome or codex-app.");
   if (profile === "codex-app" && chatgptResources) throw new Error("--chatgpt-resources is only supported by the chrome profile.");
   const paths = configPaths(env);
   // Refuse aliases of config files as well as overlapping home directories.
-  for (const file of [paths.source, paths.destination]) {
-    if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) throw new Error("Tool sync refuses symlinked config.toml files.");
-  }
-  if (fs.existsSync(paths.destination) && fs.statSync(paths.destination).nlink > 1) throw new Error("Tool sync refuses hard-linked destination config.toml files.");
-  if (fs.existsSync(paths.source) && fs.existsSync(paths.destination)) {
-    const a = fs.statSync(paths.source), b = fs.statSync(paths.destination);
-    if (a.dev === b.dev && a.ino === b.ino) throw new Error("Tool sync refuses overlapping config files.");
+  const sourceEntry = configEntry(paths.source), destinationEntry = configEntry(paths.destination);
+  if (destinationEntry?.nlink > 1) throw new Error("Tool sync refuses hard-linked destination config.toml files.");
+  if (sourceEntry && destinationEntry && sourceEntry.dev === destinationEntry.dev && sourceEntry.ino === destinationEntry.ino) {
+    throw new Error("Tool sync refuses overlapping config files.");
   }
   const sourceText = readOptional(paths.source);
   const before = readOptional(paths.destination);
@@ -409,14 +415,21 @@ export function syncToolConfig({ env = process.env, dryRun = false, cuaTemplate,
   // Serialize writers and refuse a config modified since the read.
   const release = acquireConfigLock(paths.destination);
   const temporary = `${paths.destination}.${randomUUID()}.tmp`;
+  const checkDestination = () => {
+    const current = configEntry(paths.destination);
+    if (current?.dev !== destinationEntry?.dev || current?.ino !== destinationEntry?.ino ||
+        current?.nlink > 1 || readOptional(paths.destination) !== before) {
+      throw new Error("Config changed during tool sync; retry.");
+    }
+  };
   try {
-    if (readOptional(paths.destination) !== before) throw new Error("Config changed during tool sync; retry.");
-    if (fs.existsSync(paths.destination)) {
+    checkDestination();
+    if (destinationEntry) {
       report.backup = `${paths.destination}.backup-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}`;
       fs.writeFileSync(report.backup, before, { flag: "wx", mode: 0o600 });
     }
     fs.writeFileSync(temporary, `${base}${append}`, { flag: "wx", mode: 0o600 });
-    if (readOptional(paths.destination) !== before) throw new Error("Config changed during tool sync; retry.");
+    checkDestination();
     fs.renameSync(temporary, paths.destination);
   } finally {
     try { fs.rmSync(temporary, { force: true }); } finally { release(); }

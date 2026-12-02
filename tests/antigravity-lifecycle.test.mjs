@@ -154,12 +154,19 @@ test("a reused ACP PID leaves the unrelated process running and releases the tur
   const original = f.job(jobId);
   await killWorker(f, jobId);
   await waitForCondition(() => !alive(original.acpProcessPid), "ACP exit on EOF", 5000);
-  // A detached group leader with even the expected trailing arguments is
-  // unrelated: the executable is node -e, not the recorded agy script.
+  if (original.acpProcessStart?.startsWith("ps:")) {
+    const originalSecond = Math.floor(Date.parse(original.acpProcessStart.slice(3) + " GMT") / 1000);
+    await waitForCondition(() => Math.floor(Date.now() / 1000) > originalSecond, "later ps lstart second");
+  }
   const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", f.executable, "acp"],
     { detached: true, stdio: "ignore" });
   t.after(() => unrelated.kill("SIGKILL"));
   updateJob(f.repo, jobId, () => ({ acpProcessPid: unrelated.pid }));
+  // Changing the fixture PID records a fresh identity. Recovery would still
+  // hold the original proof when that numeric PID is reused in production.
+  updateJob(f.repo, jobId, () => ({
+    acpProcessRecordedAt: original.acpProcessRecordedAt, acpProcessStart: original.acpProcessStart
+  }));
   f.command(["cancel", jobId, "--json"], { status: 2 });
   assert.ok(alive(unrelated.pid));
   const lost = f.job(jobId);

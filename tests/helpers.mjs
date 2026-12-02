@@ -26,7 +26,7 @@ export async function requireLocalSockets(t) {
       });
       return null;
     } catch (error) {
-      if (!["EPERM", "EACCES"].includes(error.code)) throw error;
+      if (process.env.FUGATO_TEST_REQUIRE_SOCKETS === "1" || !["EPERM", "EACCES"].includes(error.code)) throw error;
       return `Local socket bind denied (${error.code}); rerun outside the sandbox.`;
     } finally {
       if (server.listening) await new Promise(resolve => server.close(resolve));

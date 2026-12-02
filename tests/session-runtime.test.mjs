@@ -1,4 +1,5 @@
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { makeTempDir, run, readyBroker } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
@@ -20,7 +21,7 @@ test("empty runtime endpoint falls back to saved workspace broker without needin
     assert.equal(getSessionRuntimeStatus(env, repo).mode, "shared");
   }
   assert.equal(getSessionRuntimeStatus({ CODEX_COMPANION_APP_SERVER_ENDPOINT: "unix:/fixture/override.sock" }, repo).endpoint, "unix:/fixture/override.sock");
-  const result = run(process.execPath, [new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname, "status", "--json"], { cwd: repo, env: buildEnv(bin) });
+  const result = run(process.execPath, [fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url)), "status", "--json"], { cwd: repo, env: buildEnv(bin) });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).sessionRuntime.mode, "shared");
   assert.equal(getSessionRuntimeStatus({ CODEX_COMPANION_APP_SERVER_ENDPOINT: "" }, makeTempDir()).mode, "direct");
@@ -52,7 +53,7 @@ test("SessionEnd cleans up despite retained stdin and malformed session entries"
   fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(record));
   const index = path.join(dir, "state.json"), bytes = JSON.stringify({ jobs: [null, false, 7, "bad", [], record] });
   fs.writeFileSync(index, bytes);
-  const stopped = run(process.execPath, [new URL("../plugins/codex/scripts/stop-review-gate-hook.mjs", import.meta.url).pathname], {
+  const stopped = run(process.execPath, [fileURLToPath(new URL("../plugins/codex/scripts/stop-review-gate-hook.mjs", import.meta.url))], {
     cwd: f.repo, env: f.env, input: JSON.stringify({ session_id: sessionId, cwd: f.repo }) });
   assert.equal(stopped.status, 0, stopped.stderr);
   assert.equal(fs.readFileSync(index, "utf8"), bytes, "inventory reads never rewrite malformed entries");

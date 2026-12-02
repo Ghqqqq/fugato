@@ -28,3 +28,12 @@ export async function ours($, id) {
   return guard && (!startedType || nativeIdentity({ spawnType, bindingType: guard.type, classicType: startedType, isTeammate: guard.isTeammate }))
     ? { id, type: guard.type, isTeammate: guard.isTeammate } : null;
 }
+
+// A dispatch stays in its originating session after adoption. Legacy records
+// without dispatchSessionId still carry their nonce and owner rotation history.
+export const sameDispatch = (state, job) => job.dispatchNonce === state.intent.nonce
+  && (job.dispatchSessionId === undefined ? job.sessionId : job.dispatchSessionId) === state.session;
+export function originalOwner(state, job) {
+  const expected = state.intent?.ownerId || state.ownerId;
+  return expected ? job.ownerId === expected : !job.retiredOwnerIds?.length;
+}

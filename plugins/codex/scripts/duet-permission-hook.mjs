@@ -194,10 +194,10 @@ export function approveDuet(input, env = process.env) {
   if (verb === "runtime" && !flags.has("help") && (positionals.length !== 1 || !["status", "restart"].includes(positionals[0]))) return {};
   const needsTarget = ["answer", "wait"].includes(verb) || (verb === "cancel" && !cancelAll) || (verb === "result" && !flags.has("thread"));
   if ((!forumReadOnly && positionals.length > (["task", "doctor"].includes(verb) ? 0 : 1)) || (needsTarget && !flags.has("help") && positionals.length !== 1)) return {};
-  if ((flags.has("fast") && flags.has("normal")) || ["to", "thread", "fresh"].filter(key => flags.has(key)).length > 1) return {};
+  if (["fast", "normal", "ultrafast"].filter(key => flags.has(key)).length > 1 || ["to", "thread", "fresh"].filter(key => flags.has(key)).length > 1) return {};
   if (flags.get("fork") && threadSelectors.some(key => flags.has(key))) return {};
   if (flags.has("source") && !flags.get("fork")) return {};
-  if (flags.has("continue") && ["backend", "to", "thread", "fresh", "resume", "resume-last", "sandbox", "model", "effort", "fast", "normal"].some(key => flags.has(key))) return {};
+  if (flags.has("continue") && ["backend", "to", "thread", "fresh", "resume", "resume-last", "sandbox", "model", "effort", "fast", "normal", "ultrafast"].some(key => flags.has(key))) return {};
   if (flags.has("help") && (heredoc || [...flags.keys()].some(key => !["help", "session", "cwd"].includes(key)))) return {};
   if (executable === launcherName && !trustedLauncher(env, input.cwd, launcherName)) return {};
   // Re-emit validated words literally: unquoted arguments (including our own

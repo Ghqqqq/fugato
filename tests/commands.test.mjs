@@ -15,11 +15,30 @@ function read(relativePath) {
 }
 
 test("hooks keep session-end cleanup and stop gating enabled", () => {
-  const source = read("hooks/hooks.json");
-  assert.match(source, /SessionStart/);
-  assert.match(source, /SessionEnd/);
-  assert.match(source, /stop-review-gate-hook\.mjs/);
-  assert.match(source, /session-lifecycle-hook\.mjs/);
+  const { hooks } = JSON.parse(read("hooks/hooks.json"));
+  const commands = event => hooks[event].filter(group => !group.matcher)
+    .flatMap(group => group.hooks.filter(hook => hook.type === "command").map(hook => hook.command));
+  for (const event of ["SessionStart", "SessionEnd"]) {
+    assert.deepEqual(commands(event), ['node "${CLAUDE_PLUGIN_ROOT}/scripts/session-lifecycle-hook.mjs" ' + event], event);
+  }
+  const stop = commands("Stop");
+  assert.deepEqual(stop, ['node "${CLAUDE_PLUGIN_ROOT}/scripts/stop-review-gate-hook.mjs"'], "Stop");
+
+  const repo = makeTempDir(), bin = makeTempDir();
+  initGitRepo(repo);
+  installFakeCodex(bin);
+  const env = { ...buildEnv(bin), CODEX_COMPANION_HOME: path.join(bin, "isolated"), CLAUDE_PLUGIN_ROOT: PLUGIN_ROOT };
+  for (const enabled of [true, false]) {
+    const flag = enabled ? "--enable-review-gate" : "--disable-review-gate";
+    const setup = run(process.execPath, [path.join(PLUGIN_ROOT, "scripts/codex-companion.mjs"), "setup", flag, "--json"], { cwd: repo, env });
+    assert.equal(setup.status, 0, setup.stderr);
+    assert.equal(JSON.parse(setup.stdout).reviewGateEnabled, enabled);
+    const result = run("sh", ["-c", stop[0]], { cwd: repo, env, input: JSON.stringify({ cwd: repo }) });
+    assert.equal(result.status, 0, result.stderr);
+    if (enabled) assert.match(JSON.parse(result.stdout).systemMessage, /Skipping Codex stop-time review: no workspace changes/);
+    else assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "");
+  }
 });
 
 test("fugato and duet share state through PATH symlinks, forward stdin and preserve exit codes", () => {

@@ -23,45 +23,45 @@ function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
 }
 
-function makeVersionFixture() {
+function makeVersionFixture(version = "1.0.2") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "duet-bump-version-"));
   fixtures.push(root);
 
   writeJson(path.join(root, "package.json"), {
     name: "@openai/codex-plugin-cc",
-    version: "1.0.2"
+    version
   });
   writeJson(path.join(root, "package-lock.json"), {
     name: "@openai/codex-plugin-cc",
-    version: "1.0.2",
+    version,
     lockfileVersion: 3,
     packages: {
       "": {
         name: "@openai/codex-plugin-cc",
-        version: "1.0.2"
+        version
       }
     }
   });
   writeJson(path.join(root, "plugins", "codex", ".claude-plugin", "plugin.json"), {
     name: "fugato",
-    version: "1.0.2"
+    version
   });
   writeJson(path.join(root, "plugins", "codex-live", ".claude-plugin", "plugin.json"), {
     name: "fugato-live",
-    version: "1.0.2"
+    version
   });
   writeJson(path.join(root, ".claude-plugin", "marketplace.json"), {
     metadata: {
-      version: "1.0.2"
+      version
     },
     plugins: [
       {
         name: "fugato",
-        version: "1.0.2"
+        version
       },
       {
         name: "fugato-live",
-        version: "1.0.2"
+        version
       }
     ]
   });
@@ -138,4 +138,39 @@ test("bump-version locates marketplace plugins by name", () => {
   }
   const check = run("node", [SCRIPT, "--root", root, "--check"], { cwd: ROOT });
   assert.equal(check.status, 0, check.stderr);
+});
+
+test("bump and both check modes require valid SemVer identifiers", () => {
+  for (const version of ["1.2.3-01", "1.2.3-alpha..1", "1.2.3+.", "1.2.3+", "1.2.3+build..meta", "01.2.3"]) {
+    const root = makeVersionFixture(version);
+    for (const args of [[version], ["--check", version], ["--check"]]) {
+      const result = run(process.execPath, [SCRIPT, "--root", root, ...args], { cwd: ROOT });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Expected a SemVer version/, JSON.stringify(args));
+    }
+  }
+  const root = makeVersionFixture(), valid = "1.2.3-alpha.0.01a-x+001.build-2";
+  for (const args of [[valid], ["--check", valid], ["--check"]]) {
+    const result = run(process.execPath, [SCRIPT, "--root", root, ...args], { cwd: ROOT });
+    assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test("a malformed release target leaves every manifest untouched", () => {
+  const manifests = ["package.json", "package-lock.json", "plugins/codex/.claude-plugin/plugin.json",
+    "plugins/codex-live/.claude-plugin/plugin.json", ".claude-plugin/marketplace.json"];
+  for (const file of manifests) {
+    const root = makeVersionFixture(), target = path.join(root, file), malformed = readJson(target);
+    if (file === ".claude-plugin/marketplace.json") malformed.plugins.pop();
+    else if (file === "package-lock.json") delete malformed.packages[""];
+    else delete malformed.version;
+    writeJson(target, malformed);
+    const files = manifests.map(name => path.join(root, name));
+    for (const manifest of files) fs.utimesSync(manifest, 1, 1);
+    const snapshot = () => files.map(manifest => [fs.readFileSync(manifest, "utf8"), fs.statSync(manifest).mtimeMs]);
+    const before = snapshot();
+    const result = run(process.execPath, [SCRIPT, "--root", root, "1.2.3"], { cwd: ROOT });
+    assert.equal(result.status, 1, file);
+    assert.deepEqual(snapshot(), before, file);
+  }
 });

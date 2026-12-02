@@ -131,8 +131,12 @@ New opt-in settings (all default to `off`) live in the shared Fugato config:
   budgets. Positive minutes may be fractional; tokens require an integer.
   These two flags may combine with each other, separately from other changes:
   `fugato setup --default-max-minutes 10 --default-max-tokens 100000`.
-  Reset either with `off`. Task/header `--max-minutes` / `--max-tokens` override
-  the defaults; a limit interrupts with `budget_exceeded`. Running time excludes
+  Reset either with `off`. Task/header `--max-minutes` (Codex and Gemini) and
+  `--max-tokens` (Codex only; Gemini refuses explicit `--max-tokens` and ignores
+  a saved default token limit) override the defaults; reaching a limit while
+  running interrupts with `budget_exceeded`, whereas a crossing first observed
+  during final accounting preserves `completed` with a `budgetNote` and no
+  blocker. Running time excludes
   queueing and parked questions; tokens can overshoot by one usage update.
 - `--agent-memory on|off` enables bounded per-workspace, per-role memory without
   granting write access; `fugato setup --agent-memory on` enables it.

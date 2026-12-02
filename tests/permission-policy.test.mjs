@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { approvalArtifactDir } from "../plugins/codex/scripts/lib/approval-artifacts.mjs";
@@ -12,7 +13,7 @@ import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mj
 import { JobRuntime, directReport, askParentQuestion, answerQuestion } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 import { writeJobFile, readJobFile, resolveJobFile, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 function fixture(behavior = "review-ok") {
   const dir = makeTempDir(); installFakeCodex(dir, behavior);
   const repo = path.join(dir, "repo"); fs.mkdirSync(repo); initGitRepo(repo);

@@ -1,5 +1,77 @@
 # Changelog
 
+## 1.12.0
+
+- `/fugato:ultra` replaces `/fugato:ultra-codex` as the main orchestration
+  command and works across worker backends: Codex, Gemini and Claude subagents.
+  `/fugato:ultra-codex` and `fugato ultra-codex` remain as aliases with the same
+  controls and saved mode. `fugato setup --role-model <id>=claude` marks a role
+  for a Claude subagent; dispatching that role through Fugato is refused with
+  guidance, and roundtable seats keep their Codex model.
+- Add an explicit `--ultrafast` speed tier for Codex workers (`serviceTier:
+  "ultrafast"`) on tasks, native `DUET:` headers and roundtable seats. It is
+  used only when the user names it, conflicts with `--fast` and `--normal`,
+  is refused for Gemini, and fails before launch when the model's cached
+  catalog lists service tiers without `ultrafast`.
+- Dispatch and recovery are durable at every step. A queued job publishes its
+  request, workspace and owner before it can be claimed. A launcher that dies
+  before spawn, a failed detached spawn or a reversed adoption no longer strands
+  a queued job. A native `--fork` retry reuses the persisted import, and journal
+  linkage is written under one lock so a run cannot close as passed while a
+  linked job is queued.
+- Cancellation and ownership hold through crashes. An accepted stop survives a
+  worker that dies before interrupting, recovery that reports `completed` or
+  `notStarted`, and a missing Gemini result. A retired owner's wait or answer
+  can no longer stop its replacement's turn, and a stop recorded before a turn
+  is submitted prevents that turn from starting.
+- Codex capture follows only the root thread and its spawned children, takes
+  the final answer from the terminal snapshot when the item event is missing,
+  orders broker cleanup ahead of queued interrupts, scans large JSONL frames
+  once, and keeps token enforcement active when a usage counter regresses.
+- Budgets stop counting at the confirmed end of the root turn, so slow cleanup
+  cannot turn a completed job into `budget_exceeded`. Abandoned questions no
+  longer suspend the wall clock, and lease expiry never overwrites an accepted
+  cancellation. A child ended by a signal is reported as failed.
+- A dead review wrapper after `turn/start` is reported as `failed` with a
+  `review_wrapper_exited` blocker and an unknown turn outcome, and its
+  concurrency slot is reclaimed.
+- Native agents fence each fresh spawn from a recycled agent ID's previous job,
+  thread and question; a refused fresh admission clears the predecessor. A
+  same-turn redelivery after reload reconciles instead of spawning twice. Plan
+  mode applies a temporary read-only turn sandbox without lowering the job's
+  sandbox ceiling, and answers are pinned to the question they were written
+  for.
+- Report and display text strip whole terminal control sequences, including
+  OSC titles and hyperlinks, while JSON keeps the worker's text. Compact
+  reports count omitted blockers and keep action-approval cards within limits.
+- Gemini workers: shell operands resolve from the command's own working
+  directory, so a relative path into a sibling worktree or protected home is
+  denied locally. On Windows a submitted slot is released only after the ACP
+  process tree is confirmed gone, and PID reuse is never mistaken for an owned
+  process. ACP process-group recovery handles a reused leader PID.
+- Workspace tools check the workspace root by device and inode, read Git
+  attributes from an empty tree, refuse symlinks and dangling symlink
+  pathspecs, and never replace an existing file when creating one.
+- State and retention: verified legacy migrations release old rollout
+  references; damaged retention or migration bookkeeping recovers instead of
+  blocking every start; a private record with a mismatched job ID is never
+  used for repair; one rejected `thread/delete` no longer stops the pass;
+  turn submission and ownership changes are written durably. The workspace
+  index keeps compact outcome fields (`turnEnded`, `interruptionConfirmed`).
+- Setup and doctor: `fugato models` saves a verified live catalog snapshot
+  that offline setup accepts alongside the model cache; Gemini models are
+  refused for Codex defaults; doctor classifies failures, redacts URL
+  credentials and tokens, and survives unreadable directories.
+- Roundtable and modes: a stale `off` cannot erase a newer mode; a crashed
+  launcher cannot strand a seat; notifications survive interrupted rooms and
+  resumed sessions; forum cursors and posts commit once.
+- `fugato-live` keeps an unresolved interrupted task visible when its private
+  record is unreadable, and fixes narrow-width questions, forum paging and
+  scrolling, stale room listings and wide-character layout.
+- Docs, commands, agent definitions, skills and protocols now match current
+  behavior, including report status precedence, steering delivery, budgets,
+  `--details` limits and the tools each mode command may run.
+
 ## 1.11.1
 
 - Resume a Gemini session up to twice per turn when agy stops silently after
@@ -66,8 +138,9 @@
   `fugato-live` header shows room approval and token totals without starting
   any process. Codex approval cards render verbatim.
 - Shorten mode reminders to about 250 characters. Journal verdicts accept
-  criterion ordinals (`1`, `#1`) and ASCII `...` prefixes, and a
-  continuation's verdict clears its predecessor's open item.
+  criterion ordinals (`1`, `#1`) and ASCII `...` prefixes, and a later
+  accepting verdict on a linked continuation or follow-up clears its
+  predecessor's open item.
 - `npm run test:runtime` runs about 45% faster with the same tests, split into
   smaller files. `npm run test:hooks` and `npm run test:fast` give a quick
   hook check, and `npm run test:native` fails when the committed replay

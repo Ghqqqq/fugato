@@ -2,7 +2,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-const { statePath, behavior, version, serverRequests, mcpPermissionRequests, turnUpdates, loadPermission, promptUsage, modelIds, currentModel, currentEffort, sessionGate, promptGate } = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[1]), "antigravity-config.json"), "utf8"));
+const { statePath, behavior, version, serverRequests, mcpPermissionRequests, turnUpdates, loadPermission, promptUsage, modelIds, currentModel, currentEffort, sessionGate, promptGate, gateTimeoutMs: configuredGateTimeoutMs } = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[1]), "antigravity-config.json"), "utf8"));
+const envGateTimeoutMs = Number(process.env.FUGATO_FAKE_ACP_GATE_TIMEOUT_MS);
+const gateTimeoutMs = Number.isFinite(configuredGateTimeoutMs) && configuredGateTimeoutMs > 0
+  ? configuredGateTimeoutMs
+  : Number.isFinite(envGateTimeoutMs) && envGateTimeoutMs > 0
+    ? envGateTimeoutMs
+    : 30_000;
 const read = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
 const save = change => {
   const value = read(); change(value);
@@ -56,8 +62,21 @@ const configs = () => [
 ];
 const update = (data, id = sessionId) => send({ method: "session/update", params: { sessionId: id, update: data } });
 const configNotification = () => ({ method: "session/update", params: { sessionId, update: { sessionUpdate: "config_option_update", configOptions: configs() } } });
-function sessionReply(id, loaded = false) {
-  if (sessionGate && !fs.existsSync(sessionGate)) { setTimeout(() => sessionReply(id, loaded), 10); return; }
+function failGateTimeout(id, gateName, gatePath) {
+  const message = `Fake Antigravity timed out after ${gateTimeoutMs}ms waiting for ${gateName} (${gatePath}).`;
+  if (id !== undefined) send({ id, error: { code: -32001, message } });
+  process.stderr.write(`${message}\n`);
+  output.finally(() => process.exit(1));
+}
+function sessionReply(id, loaded = false, startedAt = Date.now()) {
+  if (sessionGate && !fs.existsSync(sessionGate)) {
+    if (Date.now() - startedAt >= gateTimeoutMs) {
+      failGateTimeout(id, "sessionGate", sessionGate);
+      return;
+    }
+    setTimeout(() => sessionReply(id, loaded, startedAt), 10);
+    return;
+  }
   const suffix = loaded ? "load" : "new";
   const response = { id, result: { ...(loaded ? {} : { sessionId }), configOptions: configs() } };
   if (["config-after-" + suffix, "config-before-" + suffix, "config-before-new-only"].includes(behavior)) {
@@ -96,9 +115,17 @@ function requestDenialCall(index) {
   send({ id: "denial-" + index, method: "session/request_permission", params: { sessionId, toolCall: { sessionUpdate: "tool_call", ...activeDenial, status: "pending" },
     options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
 }
-function finish(stopReason = "end_turn") {
+function finish(stopReason = "end_turn", startedAt = Date.now()) {
   if (!promptRequest) return;
-  if (stopReason === "end_turn" && promptGate && !fs.existsSync(promptGate)) { setTimeout(() => finish(), 10); return; }
+  if (stopReason === "end_turn" && promptGate && !fs.existsSync(promptGate)) {
+    if (Date.now() - startedAt >= gateTimeoutMs) {
+      const request = promptRequest; promptRequest = null;
+      failGateTimeout(request.id, "promptGate", promptGate);
+      return;
+    }
+    setTimeout(() => finish(stopReason, startedAt), 10);
+    return;
+  }
   if (stopReason === "end_turn" && turnUpdates) {
     for (const frame of turnUpdates) update(frame);
   } else if (stopReason === "end_turn") {
@@ -335,7 +362,17 @@ function handleGrantReply(message) {
   return true;
 }
 async function runSteerBridge() {
-  while (promptGate && !fs.existsSync(promptGate)) await new Promise(resolve => setTimeout(resolve, 10));
+  const startedAt = Date.now();
+  while (promptGate && !fs.existsSync(promptGate)) {
+    if (!promptRequest) return;
+    if (Date.now() - startedAt >= gateTimeoutMs) {
+      const request = promptRequest; promptRequest = null;
+      failGateTimeout(request.id, "promptGate", promptGate);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  if (!promptRequest) return;
   const server = mcpServers[0];
   if (!server) { finish(); return; }
   const { spawn } = await import("node:child_process");
@@ -343,17 +380,31 @@ async function runSteerBridge() {
   const child = spawn(server.command, server.args ?? [], { env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map();
   let nextId = 1;
-  readline.createInterface({ input: child.stdout }).on("line", line => {
+  let bridgeError = null;
+  const failBridge = error => {
+    if (bridgeError) return;
+    bridgeError = error;
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  };
+  child.once("exit", (code, signal) => failBridge(new Error(`Steer bridge exited (${signal ?? code})`)));
+  child.once("error", failBridge);
+  const bridgeReader = readline.createInterface({ input: child.stdout });
+  bridgeReader.on("line", line => {
     try {
       const msg = JSON.parse(line);
       const waiter = pending.get(msg.id);
-      if (waiter) { pending.delete(msg.id); waiter(msg); }
+      if (waiter) { pending.delete(msg.id); waiter.resolve(msg); }
     } catch {}
   });
   const call = (method, params = {}) => new Promise((resolve, reject) => {
+    if (bridgeError) { reject(bridgeError); return; }
     const id = nextId++;
     const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Bridge timeout: ${method}`)); }, 10000);
-    pending.set(id, msg => { clearTimeout(timer); resolve(msg); });
+    pending.set(id, {
+      resolve: msg => { clearTimeout(timer); resolve(msg); },
+      reject: error => { clearTimeout(timer); reject(error); }
+    });
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
   });
   try {
@@ -362,8 +413,9 @@ async function runSteerBridge() {
     const second = await call("tools/call", { name: "workspace_list", arguments: { depth: 1 } });
     save(value => { value.steerBridgeReplies = [first.result, second.result]; });
   } finally {
+    bridgeReader.close();
     try { child.stdin.end(); } catch {}
-    try { child.kill(); } catch {}
+    try { child.kill("SIGKILL"); } catch {}
   }
   finish();
 }

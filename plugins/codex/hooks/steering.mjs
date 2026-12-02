@@ -3,6 +3,8 @@
 // it is not our interception point while turn.step owns that turn's wait.
 import { FRESH_ROLE_ERROR } from '../scripts/lib/command-options.mjs';
 import { cleanDisplayText } from '../scripts/lib/display-text.mjs';
+import { keyFor, originalOwner, ours, sameDispatch } from './native-identity.mjs';
+import { bindMailbox } from './lifecycle-hooks.mjs';
 import { GEMINI_AGENT_TYPE, isNativeType } from './presets.mjs';
 export const GEMINI_BUSY = 'This Gemini worker is in the middle of a turn and cannot take new instructions. Wait for its report, then send again.';
 const GEMINI_RESERVED_ANSWER = /^Answer\s+\S+/;
@@ -23,30 +25,77 @@ async function resolveJob($, state) {
   if (result.exitCode !== 0 || result.isStdoutTruncated) return;
   const snapshot = JSON.parse(result.stdout);
   const jobs = [...(snapshot.running ?? []), snapshot.latestFinished, ...(snapshot.recent ?? [])].filter(Boolean);
-  const matches = jobs.filter(job => job.sessionId === state.session && job.dispatchNonce === state.intent.nonce);
-  if (matches.length === 1) Object.assign(state, { jobId: matches[0].id, ownerId: matches[0].ownerId });
+  const matches = jobs.filter(job => sameDispatch(state, job));
+  if (matches.length === 1 && matches[0].sessionId === state.session && originalOwner(state, matches[0])) Object.assign(state, { jobId: matches[0].id, ownerId: matches[0].ownerId });
+}
+const MESSAGE_HEADER = '[Fugato queued ';
+const BRIEF_HEADER = MESSAGE_HEADER + 'brief]\n';
+function queueText(text, jobId, questionId) {
+  if (jobId && questionId) return `${MESSAGE_HEADER}answer ${encodeURIComponent(jobId)} ${encodeURIComponent(questionId)}]\n${text}`;
+  return text.startsWith(MESSAGE_HEADER) || text.startsWith('The coordinator sent a message while you were working:\n')
+    ? BRIEF_HEADER + text : text;
+}
+export function queuedMessage(text) {
+  if (text.startsWith(BRIEF_HEADER)) return { text: text.slice(BRIEF_HEADER.length) };
+  const header = /^\[Fugato queued answer (\S+) (\S+)\]\n/.exec(text);
+  if (!header) return { text };
+  return { text: text.slice(header[0].length), jobId: decodeURIComponent(header[1]), questionId: decodeURIComponent(header[2]) };
+}
+// Completed agents can disappear from the live roster while their displayed
+// question is still answerable by name or id. Never steer a durable-only row.
+async function recipients($, to) {
+  const agents = await $.agent.list().catch(() => []);
+  const matches = agents.filter(agent => agent.id === to || agent.name?.toLowerCase() === to.toLowerCase());
+  if (matches.length) return matches;
+  // Completed agents may disappear from discovery while their binding still
+  // owns a displayed question. Probe the direct binding key first so
+  // id-addressed sends and store mocks without keys() never scan the store.
+  const session = await $.session.id();
+  const direct = await $.store.get(keyFor(session, to));
+  if (direct?.agentId === to) {
+    const agent = await ours($, to);
+    return agent ? [{ ...agent, name: direct.name || agent.name, status: 'idle' }] : [];
+  }
+  let keys;
+  try { keys = await $.store.keys(); } catch { return []; }
+  const prefix = keyFor(session, ''), durable = [];
+  for (const key of keys) if (key.startsWith(prefix)) {
+    const state = await $.store.get(key);
+    if (!state || key !== keyFor(session, state.agentId) || state.name?.toLowerCase() !== to.toLowerCase()) continue;
+    const agent = await ours($, state.agentId);
+    if (agent) durable.push({ ...agent, name: state.name || agent.name, status: 'idle' });
+  }
+  return durable;
 }
 export function registerSteering(on, hasRoleHeader) {
   on('session.send', async ($, e, next) => {
-    let attempted = false, label = 'Codex';
+    let attempted = false, bindingDelivery = false, label = 'Codex';
     try {
-      const agents = await $.agent.list();
-      const matches = agents.filter(agent => agent.id === e.to || agent.name?.toLowerCase() === e.to.toLowerCase());
-      if (matches.length !== 1 || !isNativeType(matches[0].type) || matches[0].status !== 'running') return next(e);
+      const matches = await recipients($, e.to);
+      if (matches.length !== 1 || !isNativeType(matches[0].type)) return next(e);
       const isGemini = matches[0].type === GEMINI_AGENT_TYPE;
       label = isGemini ? 'Gemini' : 'Codex';
       // A running Gemini worker keeps refusing anything it cannot steer, as before
       // mid-turn steering; only `Answer <id>` reaches the ordinary queue.
-      const ordinary = () => isGemini ? { isDelivered: false, reason: GEMINI_BUSY } : next(e);
-      // Only the main conversation steers. Subagent and teammate sends keep the
-      // ordinary queue, where the teammate mailbox guard judges them.
+      if (isGemini && matches[0].status !== 'running') return next(e);
       if (isGemini && typeof e.text === 'string' && GEMINI_RESERVED_ANSWER.test(e.text.split(/\r?\n/, 1)[0].trim())) return next(e);
-      if (e.agentId || typeof e.text !== 'string' || !e.text.trim() || e.text.length > 65536) return ordinary();
-      if (isGemini && !cleanDisplayText(e.text).trim()) return ordinary();
       const session = await $.session.id();
+      bindingDelivery = !isGemini;
       const state = await $.store.get(`native:v2:${session}:${matches[0].id}`);
       const parkedAtQuestion = state?.answer?.status === 'needs_answer'
         || (state?.status === 'needs_answer' && !(isGemini && state.intent?.kind === 'answer' && !state.answer));
+      // Snapshot the displayed id before any asynchronous steer or host queue
+      // operation. A deferred steer always keeps its original brief intent.
+      const questionId = !state?.bindingPending && state?.session === session && parkedAtQuestion
+        ? state.questionId : undefined;
+      const ordinary = async () => {
+        if (isGemini) return { isDelivered: false, reason: GEMINI_BUSY };
+        await bindMailbox($, session, matches[0].id);
+        const text = typeof e.text === 'string' ? queueText(e.text, state?.jobId, questionId) : e.text;
+        return next(text === e.text ? e : { ...e, text });
+      };
+      if (matches[0].status !== 'running' || e.agentId || typeof e.text !== 'string' || !e.text.trim() || e.text.length > 65536) return ordinary();
+      if (isGemini && !cleanDisplayText(e.text).trim()) return ordinary();
       if (!state || state.session !== session || state.bindingPending || parkedAtQuestion) return ordinary();
       if (hasRoleHeader(e.text)) return { isDelivered: false, reason: FRESH_ROLE_ERROR };
       // An early send can precede the progress lookup that publishes jobId.
@@ -73,7 +122,8 @@ export function registerSteering(on, hasRoleHeader) {
     } catch {
       // After process launch a lost receipt is ambiguous. Never release that
       // text to the host queue, which could start a second turn.
-      return attempted ? { isDelivered: false, reason: unknownReason(label) } : next(e);
+      if (attempted) return { isDelivered: false, reason: unknownReason(label) };
+      return bindingDelivery ? { isDelivered: false, reason: 'Could not bind the message to this native worker.' } : next(e);
     }
   }).catch(() => ({ isDelivered: false, reason: unknownReason() }));
 }

@@ -1,5 +1,6 @@
 import "./test-environment.mjs";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -13,7 +14,7 @@ import * as forum from "../plugins/codex/scripts/lib/forum.mjs";
 import { resolveRoster } from "../plugins/codex/scripts/lib/roundtable-personas.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
-const companion = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 
 
 function makeFixture(acpOptions = "normal") {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { lifecycleHarness } from './fake-codex-fixture.mjs';
 import { buildWorkerReport } from '../plugins/codex/scripts/lib/worker-report.mjs';
 import { directReport } from '../plugins/codex/scripts/lib/job-runtime.mjs';
+import { readTomlField } from '../plugins/codex/scripts/lib/setup-config.mjs';
 import { sendBrokerShutdown } from '../plugins/codex/scripts/lib/broker-lifecycle.mjs';
 const {
   fs, path, makeTempDir, resolveStateDir, delay, run, browserOriginSetup, transportSetup, redactActivity, itemActivity, activityReader, formatActivity, writeJobFile, upsertJob, readJobFile, resolveJobFile, resolveSessionMarkersRoot, script, alive, fixture, json, direct, directError, waitUntil, patchJob
@@ -52,12 +53,26 @@ test("browser origin allow/revoke merges global settings and removes exact stale
   const f = fixture(), browser = path.join(f.env.CODEX_COMPANION_HOME, "browser"), sessions = path.join(browser, "sessions"); fs.mkdirSync(sessions, { recursive: true });
   const global = path.join(browser, "config.toml"), session = path.join(sessions, "fixture-thread.toml");
   const before = '# retained\n[origins]\nallowed = ["https://other.example"] # preserved comment\ndenied = ["https://EXAMPLE.COM:443"]\n[other]\nkeep = "value"\n';
-  fs.writeFileSync(global, before); fs.writeFileSync(session, '[origins]\nallowed = []\ndenied = ["https://example.com", "https://child.example.com"]\n[other]\nkeep = true\n');
+  const first = "https://example.com", second = "https://second.example", child = "https://child.example.com";
+  const threadBefore = `[origins]\nallowed = ["${first}"]\ndenied = ["${first}", "${second}", "${child}"]\n[other]\nkeep = true\n`;
+  fs.writeFileSync(global, before); fs.writeFileSync(session, threadBefore);
+  const settings = file => ["allowed", "denied"].map(key => readTomlField(fs.readFileSync(file, "utf8"), ["origins", key]));
+  for (const flag of ["--allow-browser-origin", "--revoke-browser-origin"]) {
+    const invalid = f.call("setup", flag, second, flag, "https://bad.example/path", "--json");
+    assert.equal(invalid.status, 1); assert.match(invalid.stderr, /requires an HTTP/);
+    assert.equal(fs.readFileSync(global, "utf8"), before); assert.equal(fs.readFileSync(session, "utf8"), threadBefore);
+  }
   assert.equal(browserOriginSetup({ allow: ["HTTPS://EXAMPLE.COM:443"], env: f.env, dryRun: true }).changedFiles.length, 2); assert.equal(fs.readFileSync(global, "utf8"), before);
-  const result = browserOriginSetup({ allow: ["https://example.com"], env: f.env }); assert.equal(result.changedFiles.length, 2); assert.equal(result.backups.length, 2);
+  const result = json(f.call("setup", "--allow-browser-origin", "HTTPS://EXAMPLE.COM:443", "--allow-browser-origin", second, "--json")).browserOrigins;
+  assert.deepEqual(settings(global), [["https://other.example", first, second], []], "CLI allow must persist both normalized grants");
+  assert.deepEqual(settings(session), [[first], [child]], "CLI allow must remove both exact thread denies");
+  assert.equal(result.changedFiles.length, 2); assert.equal(result.backups.length, 2);
   assert.match(fs.readFileSync(global, "utf8"), /# preserved comment/); assert.match(fs.readFileSync(session, "utf8"), /child.example.com/); assert.match(fs.readFileSync(session, "utf8"), /keep = true/);
   assert.deepEqual(browserOriginSetup({ allow: ["https://example.com"], env: f.env }).changedFiles, []);
-  const revoked = browserOriginSetup({ revoke: ["https://example.com"], env: f.env }); assert.ok(revoked.denied.includes("https://example.com")); assert.ok(!revoked.allowed.includes("https://example.com"));
+  const revoked = json(f.call("setup", "--revoke-browser-origin", first, "--revoke-browser-origin", second, "--json")).browserOrigins;
+  assert.deepEqual(settings(global), [["https://other.example"], [first, second]], "CLI revoke must persist both global denies");
+  assert.ok(revoked.denied.includes(first)); assert.ok(!revoked.allowed.includes(first));
+  assert.deepEqual(settings(session), [[first], [child]], "global revocation takes precedence over a saved thread allow");
   assert.ok(json(f.call("setup", "--list-browser-origins", "--json")).browserOrigins.denied.includes("https://example.com"));
   assert.throws(() => browserOriginSetup({ allow: ["https://example.com/path"], env: f.env }), /requires an HTTP/);
 });
@@ -101,7 +116,7 @@ test("activity truncation preserves whole graphemes in capture and formatted pro
     const prefix = "node " + "x".repeat(153), command = prefix + grapheme + "/tail.mjs";
     const event = itemActivity({ type: "commandExecution", command, status: "completed", exitCode: 0 }, "completed", new Map(), "unicode")[0];
     assert.equal(event.command, prefix + "…");
-    assert.equal(formatActivity({ ...event, seq: 1 }).isWellFormed(), true);
+    assert.doesNotMatch(formatActivity({ ...event, seq: 1 }), /\p{Surrogate}/u, "formatted activity must contain no lone surrogate");
     const message = itemActivity({ type: "agentMessage", text: "x".repeat(599) + grapheme + "/tail" }, "completed", new Map(), "message")[0];
     assert.equal(message.text, "x".repeat(599));
   }

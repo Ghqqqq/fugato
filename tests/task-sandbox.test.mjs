@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +10,7 @@ import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 function fixture(options) {
   const dir = makeTempDir(); installFakeCodex(dir, undefined, options);
   const repo = path.join(dir, "repo"); fs.mkdirSync(repo); initGitRepo(repo);
-  const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+  const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
   const env = { ...buildEnv(dir), CLAUDE_PLUGIN_DATA: path.join(dir, "data") };
   const call = (...args) => run(process.execPath, [script, ...args], { cwd: repo, env });
   return { call, dir, repo, env, script, state: () => JSON.parse(fs.readFileSync(path.join(dir, "fake-codex-state.json"))) };
@@ -28,7 +29,7 @@ test("sandbox defaults apply to fresh tasks; named and thread follow-ups inherit
   assert.equal(json(f.call("task", "--write", "--json", "investigate")).sandbox, "workspace-write");
   assert.equal(f.state().lastTurnStart.sandboxPolicy.type, "workspaceWrite");
   const other = path.join(f.dir, "other-workspace"); fs.mkdirSync(other); initGitRepo(other);
-  const duet = new URL("../plugins/codex/bin/duet", import.meta.url).pathname;
+  const duet = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
   const invoke = (args, cwd = f.repo) => run(duet, args, { cwd, env: f.env, input: "Synthetic follow-up brief." });
   const direct = result => { assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout.trim().split("\n").at(-1)); };
   const stored = id => json(f.call("result", id, "--json")).storedJob;
@@ -95,7 +96,7 @@ test("task cwd and follow-ups stay in the requested directory while state, snaps
     fs.appendFileSync(${JSON.stringify(path.join(f.repo, "root-edited.txt"))}, "edit\\n");
     fs.appendFileSync(path.join(ensureThread(state, message.params.threadId).cwd, "cwd-edited.txt"), "edit\\n");`));
   f.env.CODEX_COMPANION_SESSION_ID = "subdirectory-session";
-  const duet = new URL("../plugins/codex/bin/duet", import.meta.url).pathname;
+  const duet = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
   const json = result => {
     assert.equal(result.status, 0, result.stderr);
     try { return JSON.parse(result.stdout); }

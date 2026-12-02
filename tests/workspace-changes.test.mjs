@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -113,7 +114,7 @@ test("task reports 26 shell-edited files in an already dirty repository without 
   for (let i = 0; i < 26; i++) f.write(`file-${i}.txt`, "pre-existing edit\n");
   f.write("untouched.txt", "pre-existing untouched\n");
   const bin = makeTempDir(); installFakeCodex(bin, "dirty-workspace-task");
-  const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+  const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
   const result = run(process.execPath, [script, "task", "--write", "--report", "--json", "edit files"], { cwd: f.repo, env: buildEnv(bin) });
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
@@ -160,7 +161,7 @@ test("task reports warn about overlapping writable workers without attributing t
   const binary = path.join(bin, "codex");
   fs.writeFileSync(binary, fs.readFileSync(binary, "utf8").replace('if (BEHAVIOR === "dirty-workspace-task") {',
     'if (BEHAVIOR === "dirty-workspace-task" && prompt.startsWith("Shared:")) {'));
-  const env = buildEnv(bin), script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+  const env = buildEnv(bin), script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
   const call = (...args) => run(process.execPath, [script, ...args], { cwd: f.repo, env });
   const task = name => {
     const response = call("task", "--direct", "--quiet", "--name", name, "--sandbox", "workspace-write", `${name}: Complete the fixture work.`);

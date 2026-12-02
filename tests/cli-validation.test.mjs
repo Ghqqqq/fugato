@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
@@ -7,8 +8,8 @@ import { makeTempDir, initGitRepo } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
-const cli = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
-const launcher = new URL("../plugins/codex/bin/duet", import.meta.url).pathname;
+const cli = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
+const launcher = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
 
 function snapshot(file) {
   if (!fs.existsSync(file)) return null;

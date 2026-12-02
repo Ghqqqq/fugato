@@ -78,6 +78,7 @@ export type CodexLiveJob = {
   usage?: CodexLiveUsage;
   effort: string;
   fast: boolean;
+  speed?: 'normal' | 'fast' | 'ultrafast';
   sandbox: string;
   workspaceRoot?: string;
   question: { text: string; options: string[]; createdAt?: string; expiresAt?: number } | null;
@@ -120,6 +121,8 @@ export type CodexLiveFeedView = {
   surface?: string;
   anchor?: { source: string; offset: number };
   seenItems?: Record<string, { length: number; hash: number }>;
+  // Forum posts are immutable and their sequence numbers increase on append.
+  seenPostSeq?: number;
 };
 
 export type ForumPost = {
@@ -157,6 +160,7 @@ export type ForumRoom = {
 
 export type CodexLiveState = {
   forumRooms?: ForumRoom[];
+  forumDiscovery?: 'scanning' | 'unavailable';
   jobs: CodexLiveJob[];
   // Thread session ID, or a legacy/unthreaded job ID.
   selectedId: string | null;

@@ -6,8 +6,8 @@ participant **inherits the session model and consumes the owner's Claude
 quota**, in addition to Codex usage. The Codex party uses the role for its
 assignment: `implement` for the builder, `verify` for the breaker or
 `architect` for design and analysis. Use `--normal` unless the user asks for
-fast speed. Apply the [high-stakes rule](ultra-codex.md#worker-roles) and honor
-explicit user model and effort choices. The mode reminder shows default or overridden role settings. Change a role with `fugato setup --role-model id=model[:effort]`.
+fast speed. Apply the [high-stakes rule](ultra.md#worker-roles) and honor
+explicit user model and effort choices. The mode reminder prints `roles: default` when `implement`, `verify` and `architect` use built-ins, or lists only overridden tuples; check `fugato models` or `fugato duel status` for the full effective role table. Change a role with `fugato setup --role-model id=model[:effort]`.
 
 Claude's main loop plans, relays every substantive exchange, verifies evidence
 and arbitrates. The two participants retain their identities across rounds;
@@ -21,7 +21,7 @@ done substantive work, or the unstarted round otherwise; it never raises the
 round cap. A user-stopped participant continues only with the user's consent.
 
 Back to the [README](../README.md). Compare [pair](pair.md) for one executor and
-[ultra](ultra-codex.md) for broad independent work.
+[ultra](ultra.md) for broad independent work.
 
 ## Commands and round budget
 
@@ -148,7 +148,8 @@ Duel mode (max <rounds> rounds; roles: default; Gemini <on|off>). Apply core.md@
 
 Round limits are advisory protocol rules, not runtime counters. Native/Bash,
 consent and journal mechanics are unchanged. CLI switching/off reports only
-Codex jobs: an empty list does **not** prove the Claude participant has stopped.
+active Fugato jobs (Codex and Gemini): an empty list does **not** prove the
+Claude participant has stopped.
 Claude must also report that tracked agent's state in prose and settle
 conflicting writes before new assignments. User stop ends new dispatch
 immediately; cancelling jobs or continuing user-stopped work requires consent.

@@ -9,6 +9,8 @@ const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.
 const CREATE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
 const SAME_UID = stat => !process.getuid || stat.uid === process.getuid();
 
+const hasPrivateMode = stat => process.platform === "win32" || (stat.mode & 0o7777) === 0o600;
+
 function assertValidJobId(jobId) {
   if (typeof jobId !== "string" || !JOB_ID_PATTERN.test(jobId)) {
     throw new Error("Invalid approval artifact job ID.");
@@ -40,7 +42,7 @@ function readVerifiedFile(filePath, expectedLength = null) {
   const fd = fs.openSync(filePath, READ_FLAGS);
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || !SAME_UID(stat)) return null;
+    if (!stat.isFile() || stat.nlink !== 1 || !SAME_UID(stat) || !hasPrivateMode(stat)) return null;
     const named = fs.lstatSync(filePath);
     if (!named.isFile() || named.isSymbolicLink() || named.dev !== stat.dev || named.ino !== stat.ino) return null;
     if (expectedLength !== null && stat.size !== expectedLength) return null;
@@ -55,7 +57,7 @@ function readVerifiedFile(filePath, expectedLength = null) {
       chunks.push(Buffer.from(chunk.subarray(0, read)));
     }
     const after = fs.fstatSync(fd);
-    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || total !== stat.size) return null;
+    if (!hasPrivateMode(after) || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || total !== stat.size) return null;
     return Buffer.concat(chunks, total);
   } finally {
     fs.closeSync(fd);
@@ -111,7 +113,7 @@ export function verifyApprovalArtifact(artifact) {
     const fd = fs.openSync(filePath, READ_FLAGS);
     try {
       const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1 || !SAME_UID(stat)) return false;
+      if (!stat.isFile() || stat.nlink !== 1 || !SAME_UID(stat) || !hasPrivateMode(stat)) return false;
       const named = fs.lstatSync(filePath);
       if (!named.isFile() || named.isSymbolicLink() || named.dev !== stat.dev || named.ino !== stat.ino) return false;
       if (artifact.bytes !== undefined && stat.size !== artifact.bytes) return false;
@@ -125,7 +127,7 @@ export function verifyApprovalArtifact(artifact) {
         hash.update(chunk.subarray(0, read));
       }
       const after = fs.fstatSync(fd);
-      if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || total !== stat.size) return false;
+      if (!hasPrivateMode(after) || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || total !== stat.size) return false;
       return hash.digest("hex") === sha256;
     } finally {
       fs.closeSync(fd);

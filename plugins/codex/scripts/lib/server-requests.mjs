@@ -189,6 +189,19 @@ function stagedActionApproval(message, policy, item, exactQuestion, staging = {}
   return { question: card, artifact };
 }
 
+// These are the four variants of the app-server CommandAction wire type.
+function validCommandAction(action) {
+  if (!object(action) || typeof action.command !== "string") return false;
+  switch (action.type) {
+    case "read": return typeof action.name === "string" && typeof action.path === "string";
+    case "listFiles": return action.path === null || typeof action.path === "string";
+    case "search": return (action.path === null || typeof action.path === "string") &&
+      (action.query === null || typeof action.query === "string");
+    case "unknown": return true;
+    default: return false;
+  }
+}
+
 export function actionApprovalRequest(message, context, policy, item, staging = {}) {
   if (!policy || !isActionApproval(message)) return null;
   const p = message.params;
@@ -206,6 +219,8 @@ export function actionApprovalRequest(message, context, policy, item, staging = 
     // Codex 0.166 also sends kind, availableDecisions and the "local" environment.
     if (!only(p, ["threadId", "turnId", "itemId", "startedAtMs", "approvalId", "environmentId", "reason", "networkApprovalContext", "command", "cwd", "commandActions", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments", "kind", "availableDecisions"]) ||
         typeof p.command !== "string" || !p.command || typeof p.cwd !== "string" || !p.cwd || (p.environmentId != null && p.environmentId !== "local") ||
+        (p.approvalId != null && typeof p.approvalId !== "string") ||
+        (p.commandActions != null && (!Array.isArray(p.commandActions) || !p.commandActions.every(validCommandAction))) ||
         (p.kind !== undefined && p.kind !== "command")) return denied;
     question = `Codex command approval. Command: ${operationText(p.command)}\nCwd: ${operationText(p.cwd)}`;
   } else {

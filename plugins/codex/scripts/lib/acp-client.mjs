@@ -9,11 +9,13 @@ const rpcError = (message, code = "ACP_TRANSPORT_CLOSED", extra = {}) => Object.
 // particular, handling a server request must not block reading its next frame.
 // https://agentclientprotocol.com/protocol/v1/transports
 export class AcpClient {
-  constructor(command, cwd, { env = process.env, onNotification = null, onRequest = null, timeoutMs = 30000, exitGraceMs = 2000 } = {}) {
+  constructor(command, cwd, { env = process.env, onNotification = null, onRequest = null, timeoutMs = 30000, exitGraceMs = 2000, platform = undefined, runCommandImpl = undefined, now = Date.now } = {}) {
     this.timeoutMs = timeoutMs;
     this.exitGraceMs = exitGraceMs;
     this.onNotification = onNotification;
     this.onRequest = onRequest;
+    this.platform = platform;
+    this.runCommandImpl = runCommandImpl;
     this.pending = new Map();
     this.serverRequests = new Map();
     this.nextId = 1;
@@ -24,8 +26,10 @@ export class AcpClient {
     this.hasExited = false;
     this.closed = false;
     this.closePromise = null;
+    this.leaderStartedAt = now();
     // spawnOwned keeps argv literal and handles Windows .cmd/.bat shims.
     this.child = spawnOwned(command, ["acp"], { cwd, env, detached: true, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    this.leaderPid = this.child.pid ?? null;
     this.exit = new Promise(resolve => {
       let drainTimer;
       const observeExit = () => {
@@ -196,11 +200,15 @@ export class AcpClient {
     finally { clearTimeout(timer); }
   }
 
-  close() {
+  close(closeOptions = {}) {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
     this.closePromise = Promise.resolve().then(async () => {
       let error = null;
+      const platform = closeOptions.platform ?? this.platform ?? process.platform;
+      // Only Windows confirms the tree; POSIX keeps leader exit as cleanup evidence.
+      let treeConfirmed = platform !== "win32";
+      const runCommandImpl = closeOptions.runCommandImpl ?? this.runCommandImpl;
       try {
         this.fail(rpcError("Antigravity ACP connection closed."));
         this.child.stdin.end();
@@ -208,8 +216,17 @@ export class AcpClient {
       } catch (cause) { error = cause; }
       try {
         // The owned group can still contain descendants after a graceful exit.
-        await stopOwnedProcessGroup(this.child, 100);
-      } catch (cause) { error ??= cause; }
+        await stopOwnedProcessGroup(this.child, 100, {
+          confirmTree: true,
+          platform,
+          ...(runCommandImpl ? { runCommandImpl } : {}),
+          leaderStartedAt: this.leaderStartedAt
+        });
+        treeConfirmed = true;
+      } catch (cause) {
+        if (cause?.code === "ACP_TREE_UNCONFIRMED") error = cause;
+        else error ??= cause;
+      }
       if (!this.hasExited) await this.waitForExit(1000);
       if (!this.hasExited) {
         // Even a failed cleanup must release the worker's event loop.
@@ -217,8 +234,8 @@ export class AcpClient {
         for (const stream of this.child.stdio) stream?.destroy();
         error ??= rpcError("Antigravity ACP process did not exit after cleanup.", "ACP_CLEANUP_FAILED");
       }
-      return { exited: this.hasExited, error };
-    }).catch(error => ({ exited: this.hasExited, error }));
+      return { exited: this.hasExited, treeConfirmed, error };
+    }).catch(error => ({ exited: this.hasExited, treeConfirmed: false, error }));
     return this.closePromise;
   }
 }

@@ -230,23 +230,31 @@ export async function restartBrokerRuntime(cwd, options = {}) {
   const session = loadBrokerSession(cwd);
   if (!session) return { status: "not_running", reason: null, broker: null,
     detail: "No shared broker is recorded for this workspace. The next task starts a fresh broker." };
-  const probe = await inspectBrokerRuntime(session.endpoint, { ...options, restart: true });
-  if (probe.shutdown) {
+  const release = await acquireBrokerLock(cwd, options);
+  if (!release) return { status: "refused", reason: "busy", broker: null, detail: "Broker startup or retirement is in progress." };
+  try {
     const current = loadBrokerSession(cwd);
-    if (current?.endpoint === session.endpoint && current?.pid === session.pid) clearBrokerSession(cwd);
-  }
-  return { status: probe.shutdown ? "retired" : "refused", reason: probe.reason,
-    broker: brokerStatus(session, probe), detail: probe.detail };
+    if (current?.endpoint !== session.endpoint || current?.pid !== session.pid) {
+      return { status: "refused", reason: "runtime_changed", broker: null, detail: "The recorded broker changed during restart." };
+    }
+    const probe = await inspectBrokerRuntime(session.endpoint, { ...options, restart: true });
+    if (probe.shutdown) {
+      teardownBrokerSession(session);
+      clearBrokerSession(cwd);
+    }
+    return { status: probe.shutdown ? "retired" : "refused", reason: probe.reason,
+      broker: brokerStatus(session, probe), detail: probe.detail };
+  } finally { release(); }
 }
 
 async function probeBrokerRuntime(endpoint, { env = process.env, timeoutMs = 1000 } = {}) {
   if (!endpoint || timeoutMs <= 0) return null;
   const home = resolveIsolatedCodexHome(env), runtimeIdentity = resolveCodexRuntimeIdentity(env);
   return new Promise(resolve => {
-    let socket, reachable = false, stale = false, buffer = "";
+    let socket, reachable = false, matches = false, buffer = "";
     const finish = () => {
       clearTimeout(timer); socket?.destroy();
-      resolve(reachable ? { stale } : null);
+      resolve(reachable ? { matches } : null);
     };
     const timer = setTimeout(finish, timeoutMs);
     try { socket = connectToEndpoint(endpoint); }
@@ -265,10 +273,11 @@ async function probeBrokerRuntime(endpoint, { env = process.env, timeoutMs = 100
         try { message = JSON.parse(line); } catch { finish(); return; }
         if (message?.id === 1) {
           const identity = message.result;
-          if (identity?.codexCompanionHome !== home || identity.codexCompanionRuntime === runtimeIdentity) {
+          if (message.error || identity?.codexCompanionHome !== home || typeof identity.codexCompanionRuntime !== "string") {
             finish(); return;
           }
-          stale = true;
+          matches = identity.codexCompanionRuntime === runtimeIdentity;
+          if (matches) { finish(); return; }
           // Older brokers forward unknown controls to Codex. Only inspect
           // their identity, then leave the task to use its private runtime.
           if (!Array.isArray(identity.codexCompanionBrokerControls) || !identity.codexCompanionBrokerControls.includes("shutdownIfIdle")) {
@@ -285,8 +294,7 @@ async function probeBrokerRuntime(endpoint, { env = process.env, timeoutMs = 100
   });
 }
 
-export async function ensureBrokerSession(cwd, options = {}) {
-  const budget = ms => Math.max(0, Math.min(ms, (options.connectDeadline ?? Infinity) - Date.now()));
+async function acquireBrokerLock(cwd, options) {
   const home = resolveIsolatedCodexHome(options.env ?? process.env);
   // Keep the lock beside, not inside, workspace state: a failed spawn must not
   // create a workspace record.
@@ -300,15 +308,25 @@ export async function ensureBrokerSession(cwd, options = {}) {
     if (remaining <= 0) return null;
     await new Promise(resolve => setTimeout(resolve, Math.min(50, remaining)));
   }
+  return release;
+}
+
+export async function ensureBrokerSession(cwd, options = {}) {
+  const budget = ms => Math.max(0, Math.min(ms, (options.connectDeadline ?? Infinity) - Date.now()));
+  const release = await acquireBrokerLock(cwd, options);
+  if (!release) return null;
   try {
     // Re-read only after admission: another caller may have published a broker.
     const existing = loadBrokerSession(cwd);
     if (existing) {
-      const probe = await probeBrokerRuntime(existing.endpoint, { env: options.env, timeoutMs: budget(1000) });
+      // Reserve part of a short connection budget for private initialization.
+      const timeoutMs = Math.min(1000, Math.floor(budget(Infinity) / 2));
+      if (timeoutMs <= 0) return null;
+      const probe = await probeBrokerRuntime(existing.endpoint, { env: options.env, timeoutMs });
       if (probe) {
         // An idle stale broker has been asked to retire; a busy one stays alive.
         // This task uses a private runtime, and a later ensure can start a broker.
-        return probe.stale ? null : existing;
+        return probe.matches ? existing : null;
       }
     }
     if (!budget(Infinity)) return null;

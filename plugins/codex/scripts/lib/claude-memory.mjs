@@ -259,12 +259,13 @@ export function scanClaudeInstructions(cwd, env = process.env) {
           || autoMemory(path.resolve(root, path.relative(tree, file)), user)
           || [...memoryRoots].some(memory => inside(memory, file))) return;
       const stat = fs.statSync(file);
-      if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return;
-      const exhausted = files.length >= 256 || bytes >= 1000000;
+      if (!stat.isFile()) return;
+      const exhausted = stat.size > 4 * 1024 * 1024 || files.length >= 256 || bytes >= 1000000;
       let raw = "";
       if (exhausted) {
         // Omission accounting needs eligibility, not the remaining contents.
         // Rules only need a small prefix to exclude paths: frontmatter.
+        fs.accessSync(file, fs.constants.R_OK);
         if (rule) {
           const descriptor = fs.openSync(file, "r");
           try {

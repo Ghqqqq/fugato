@@ -6,13 +6,13 @@ export const NON_FRESH_ROLE_FLAGS = ["to", "thread", "resume", "resume-last", "c
 export const COMMAND_ALIASES = { C: "cwd" };
 export const COMMAND_OPTIONS = {
   // Host-hook only; the permission hook's public verb allowlist excludes it.
-  "reserve-name": { valueOptions: [], internalValueOptions: ["session-cwd", "preferred"], booleanOptions: [] },
+  "reserve-name": { valueOptions: [], internalValueOptions: ["session-cwd", "preferred", "release-token"], booleanOptions: [] },
   task: {
     valueOptions: ["backend", "model", "effort", "role", "cwd", "name", "prompt-file", "thread", "to", "continue", "run", "source", "sandbox", "lease-sec", "question-timeout-sec", "owner", "timeout-sec", "feed-limit", "max-minutes", "max-tokens", "roundtable", "persona"],
     // Companion-only values: the permission hook does not auto-approve these.
-    internalValueOptions: ["session-cwd", "dispatch-nonce", "tool-use-id", "agent-name"],
+    internalValueOptions: ["session-cwd", "dispatch-nonce", "tool-use-id", "agent-name", "turn-sandbox"],
     repeatableOptions: ["approve-browser-origin", "approve-computer-app"],
-    booleanOptions: ["high-stakes", "json", "report", "write", "resume-last", "resume", "fresh", "fork", "background", "detached", "follow", "direct", "quiet", "fast", "normal", "no-claude-md"],
+    booleanOptions: ["high-stakes", "json", "report", "write", "resume-last", "resume", "fresh", "fork", "background", "detached", "follow", "direct", "quiet", "fast", "normal", "ultrafast", "no-claude-md"],
     uniqueOptions: ["role", "high-stakes"],
     bareOptions: ["high-stakes"],
     aliasMap: { m: "model" }
@@ -49,7 +49,7 @@ export const COMMAND_OPTIONS = {
     booleanOptions: ["json", "all", "wait"]
   },
   runtime: { valueOptions: ["cwd"], booleanOptions: ["json"] },
-  cancel: { valueOptions: ["cwd"], booleanOptions: ["json", "all"] },
+  cancel: { valueOptions: ["cwd"], internalValueOptions: ["session", "owner"], booleanOptions: ["json", "all"] },
   doctor: { valueOptions: ["cwd"], booleanOptions: ["json", "offline"] }
 };
 

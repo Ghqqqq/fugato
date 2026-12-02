@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -11,8 +12,8 @@ import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { claudeSnapshotFile, readClaudeSnapshot, writeClaudeSnapshot, scanClaudeInstructions, prepareClaudeInstructions, renderClaudeInstructions, EXECUTOR_FRAMING, INSTRUCTION_LIMIT } from "../plugins/codex/scripts/lib/claude-memory.mjs";
 import { resolveClaudeSessionPath, snapshotClaudeSession } from "../plugins/codex/scripts/lib/claude-session-transfer.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
-const duet = new URL("../plugins/codex/bin/duet", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
+const duet = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
 function put(file, text) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
 function fixture() {
   const dir = makeTempDir(); installFakeCodex(dir);

@@ -1,10 +1,10 @@
-import { leaseSnapshot, leaseExpiryReport } from "./job-runtime.mjs";
+import { leaseSnapshot, leaseExpiryReport, OWNER_GRACE_MS } from "./job-runtime.mjs";
 import fs from "node:fs";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
 import { formatActivity, snippet } from "./activity.mjs";
 import { summarizeUsage } from "./run-journal.mjs";
-import { getConfig, importLegacyJob, listJobs, readJobFile, resolveJobFile, unresolvedTask, visibleJobs, withoutPrivateActivity } from "./state.mjs";
+import { getConfig, importLegacyJob, listJobs, readJobFile, resolveJobFile, unresolvedTask, updateJob, visibleJobs, withoutPrivateActivity } from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -217,6 +217,161 @@ export function summarizeJobUsage(workspaceRoot, jobs) {
 
 const referenceMatches = (job, reference) => job.id === reference || job.threadId === reference || job.id.startsWith(reference);
 
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code !== "ESRCH"; }
+}
+
+function hasLiveReviewOwner(job, now = Date.now()) {
+  const hasWaitPid = Number.isInteger(job.ownerWaitPid) && job.ownerWaitPid > 0;
+  if (hasWaitPid && processAlive(job.ownerWaitPid)) return true;
+  if (job.ownerAttached) {
+    if (hasWaitPid) return false;
+    if (Number.isFinite(job.leaseRenewedAt) && now - job.leaseRenewedAt >= OWNER_GRACE_MS) return false;
+    return true;
+  }
+  return false;
+}
+
+export function isDeadReviewWrapper(job, now = Date.now()) {
+  if (!job || job.jobClass !== "review" || !["queued", "running"].includes(job.status) || job.recovered) return false;
+  const pids = [job.pid, job.launcherPid, job.executionClaim?.pid].filter(pid => Number.isInteger(pid) && pid > 0);
+  if (!pids.length) return false;
+  if (pids.some(processAlive)) return false;
+  return !hasLiveReviewOwner(job, now);
+}
+
+function deadReviewWrapperPatch(latest) {
+  const now = new Date().toISOString();
+  const reason = latest.result?.interruptionReason ?? latest.cancelRequested?.reason ?? null;
+  const status = reason ? (reason === "cancelled_by_user" ? "cancelled" : "interrupted") : "failed";
+  const notStarted = latest.turnSubmission === null && !latest.turnId;
+  const turnResolution = notStarted ? "notStarted" : "unknown";
+  const handles = [latest.threadId && `thread ${latest.threadId}`, latest.turnId && `turn ${latest.turnId}`].filter(Boolean).join(", ");
+  const detail = notStarted
+    ? "Review wrapper exited before submitting its turn."
+    : `Review wrapper exited before its turn outcome was recorded${handles ? ` (${handles})` : ""}. Turn outcome is unknown; inspect the handles or start a fresh review.`;
+  const blocker = {
+    code: "review_wrapper_exited",
+    message: detail,
+    ...(latest.threadId ? { threadId: latest.threadId } : {}),
+    ...(latest.turnId ? { turnId: latest.turnId } : {}),
+    ...(latest.logFile ? { logFile: latest.logFile } : {})
+  };
+  const recovery = {
+    status: "recovered",
+    source: "review-wrapper-liveness",
+    threadId: latest.threadId ?? null,
+    turnId: latest.turnId ?? null,
+    turnStatus: turnResolution,
+    detail,
+    ...(latest.logFile ? { logFile: latest.logFile } : {}),
+    ...(latest.rawOutputFile ? { rawOutputFile: latest.rawOutputFile } : {}),
+    ...(latest.resultFile ? { resultFile: latest.resultFile } : {})
+  };
+  const result = {
+    status: 1,
+    threadId: latest.threadId ?? null,
+    turnId: latest.turnId ?? null,
+    turnEnded: notStarted,
+    turnResolution,
+    errorCode: "review_wrapper_exited",
+    error: detail,
+    rawOutput: detail,
+    blockers: [blocker],
+    recovered: true,
+    recoveredAt: now,
+    recovery,
+    ...(reason ? { workerStatus: status, interruptionReason: reason, interruptionConfirmed: false } : {}),
+    ...(latest.rawOutputFile ? { rawOutputFile: latest.rawOutputFile } : {}),
+    ...(latest.resultFile ? { resultFile: latest.resultFile } : {})
+  };
+  const report = {
+    status,
+    jobId: latest.id,
+    threadId: latest.threadId ?? null,
+    turnId: latest.turnId ?? null,
+    exitCode: 1,
+    summary: detail,
+    errorCode: "review_wrapper_exited",
+    error: detail,
+    turnEnded: notStarted,
+    turnResolution,
+    recovered: true,
+    recoveredAt: now,
+    recovery,
+    blockers: [blocker],
+    ...(reason ? { interruptionReason: reason, interruptionConfirmed: false } : {}),
+    ...(latest.logFile ? { logFile: latest.logFile } : {}),
+    rawOutputFile: latest.rawOutputFile ?? null,
+    resultFile: latest.resultFile ?? null
+  };
+  try {
+    if (latest.rawOutputFile && !fs.existsSync(latest.rawOutputFile)) {
+      fs.writeFileSync(latest.rawOutputFile, `${detail}\n`, { flag: "wx", mode: 0o600 });
+    }
+    if (latest.resultFile && !fs.existsSync(latest.resultFile)) {
+      fs.writeFileSync(latest.resultFile, `${JSON.stringify(result, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    }
+  } catch { /* Preserve terminal publication if artifact paths are absent or unavailable. */ }
+  return {
+    status,
+    phase: status,
+    pid: null,
+    completedAt: latest.completedAt ?? now,
+    recovered: true,
+    recoveredAt: now,
+    turnEnded: notStarted,
+    turnResolution,
+    errorCode: "review_wrapper_exited",
+    errorMessage: detail,
+    summary: detail,
+    blockers: [blocker],
+    recovery,
+    result,
+    report
+  };
+}
+
+export function reconcileDeadReviewWrapper(workspaceRoot, job, stored = undefined) {
+  const candidate = stored ? { ...job, ...stored } : job;
+  if (!isDeadReviewWrapper(candidate)) return null;
+  let reconciled = false;
+  const updated = updateJob(workspaceRoot, job.id, latest => {
+    if (!isDeadReviewWrapper(latest)) return null;
+    reconciled = true;
+    return deadReviewWrapperPatch(latest);
+  });
+  return reconciled ? updated : null;
+}
+
+function repairActiveJob(workspaceRoot, job, stored) {
+  if (["queued", "running"].includes(job.status) && stored?.status && !["queued", "running"].includes(stored.status)) {
+    // Recheck under the publication lock and use only the public index fields.
+    updateJob(workspaceRoot, job.id, () => null);
+    return listJobs(workspaceRoot).find(row => row.id === job.id) ?? job;
+  }
+  if (stored !== undefined && reconcileDeadReviewWrapper(workspaceRoot, job, stored)) {
+    return listJobs(workspaceRoot).find(row => row.id === job.id) ?? job;
+  }
+  return job;
+}
+
+function statusTurnEnded(job, stored) {
+  const current = stored ?? job;
+  const status = current.status ?? job.status;
+  if (["queued", "running"].includes(status)) return false;
+  if (current.turnSubmission === null && !current.turnId) return true;
+  const ended = current.result?.turnEnded ?? current.turnEnded ?? job.turnEnded;
+  if (typeof ended === "boolean") return ended;
+  // Older terminal reports predate turnEnded. Preserve their disposition,
+  // including the transport-failure exception used for exact-turn recovery.
+  if (["completed", "needs_input", "blocked"].includes(status)) return true;
+  if (status === "failed") return Boolean(current.recovered || (current.result && !current.pid && !unresolvedTask(current)));
+  return ["cancelled", "interrupted"].includes(status) && current.interruptionConfirmed === true;
+}
+
 // The job list, extended from legacy state locations when a requested
 // reference is not known to the current one.
 function listJobsFor(workspaceRoot, reference) {
@@ -254,21 +409,31 @@ function matchJobReference(jobs, reference, predicate = () => true) {
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
+  const turnEnds = new Map();
+  const storedRecords = new Map();
   const recordForJob = job => {
-    if (job.jobClass !== "task") return job;
-    try { return readStoredJob(workspaceRoot, job.id) ?? job; }
-    catch { return job; }
+    let record;
+    try { record = readStoredJob(workspaceRoot, job.id); storedRecords.set(job.id, record); }
+    catch { storedRecords.set(job.id, undefined); /* Keep listing the index entry if a private record is unreadable. */ }
+    turnEnds.set(job.id, statusTurnEnded(job, record));
+    return record ?? job;
   };
   // Tasks need their private record to be observable. Keep legacy index-only
   // review listings; retention removes dangling entries under the state lock.
   const workspaceJobs = listJobs(workspaceRoot).filter(job =>
     job.jobClass !== "task" || !["queued", "running"].includes(job.status) || fs.existsSync(resolveJobFile(workspaceRoot, job.id)));
   const scopedJobs = options.all ? workspaceJobs : filterJobsForCurrentSession(workspaceJobs, options);
-  const jobs = sortJobsNewestFirst(visibleJobs(scopedJobs, recordForJob));
+  const repaired = scopedJobs.map(job => {
+    if (!["queued", "running"].includes(job.status)) return job;
+    recordForJob(job);
+    return repairActiveJob(workspaceRoot, job, storedRecords.get(job.id));
+  });
+  const jobs = sortJobsNewestFirst(visibleJobs(repaired, recordForJob));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
   const statusJob = (job) => {
-    const enriched = enrichJob(job, { maxProgressLines });
+    const turnEnded = turnEnds.get(job.id) ?? statusTurnEnded(job, recordForJob(job));
+    const enriched = enrichJob({ ...job, turnEnded }, { maxProgressLines });
     if (options.all) {
       const sessionId = (job.sessionId === undefined ? job.ownerId : job.sessionId) || "unknown";
       enriched.sessionLabel = sessionId.length > 13 ? `${sessionId.slice(0, 8)}…${sessionId.slice(-4)}` : sessionId;
@@ -308,23 +473,29 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
     throw new Error(`No job found for "${reference}". Run /fugato:status to inspect known jobs.`);
   }
 
+  let stored = readStoredJob(workspaceRoot, selected.id);
+  const indexed = repairActiveJob(workspaceRoot, selected, stored);
+  if (indexed !== selected) stored = readStoredJob(workspaceRoot, selected.id);
   return {
     workspaceRoot,
-    job: enrichJob({ ...selected, activity: readStoredJob(workspaceRoot, selected.id)?.activity }, { maxProgressLines: options.maxProgressLines })
+    job: enrichJob({ ...indexed, turnEnded: statusTurnEnded(indexed, stored), activity: stored?.activity }, { maxProgressLines: options.maxProgressLines })
   };
 }
 
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reference ? listJobsFor(workspaceRoot, reference) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
-  const selected = reference ? matchJobReference(jobs, reference) : jobs.find(job => !["queued", "running"].includes(job.status));
+  const jobs = reference ? sortJobsNewestFirst(listJobsFor(workspaceRoot, reference)) : filterJobsForCurrentSession(listJobs(workspaceRoot));
+  const repair = job => ["queued", "running"].includes(job.status)
+    ? repairActiveJob(workspaceRoot, job, readStoredJob(workspaceRoot, job.id)) : job;
+  const selected = reference ? repair(matchJobReference(jobs, reference))
+    : sortJobsNewestFirst(jobs.map(repair)).find(job => !["queued", "running"].includes(job.status));
 
   if (selected) {
     if (["queued", "running"].includes(selected.status)) throw new Error(`Job ${selected.id} is still ${selected.status}. Check /fugato:status and try again once it finishes.`);
     return { workspaceRoot, job: selected };
   }
 
-  const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
+  const active = matchJobReference(sortJobsNewestFirst(jobs), reference, (job) => job.status === "queued" || job.status === "running");
   if (active) {
     throw new Error(`Job ${active.id} is still ${active.status}. Check /fugato:status and try again once it finishes.`);
   }

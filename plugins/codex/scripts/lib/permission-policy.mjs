@@ -27,12 +27,24 @@ export function pathWithin(root, file) {
   return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
+function worktreeMarker(parts, i) {
+  if (!parts[i + 2]) return false;
+  if (parts[i] === ".claude" && parts[i + 1] === "worktrees") return true;
+  if (parts[i].toLowerCase() !== ".claude" || parts[i + 1].toLowerCase() !== "worktrees") return false;
+  const actual = parts.slice(0, i + 2).join(path.sep);
+  const standard = path.join(path.dirname(path.dirname(actual)), ".claude", "worktrees");
+  const marker = fs.statSync(standard, { throwIfNoEntry: false });
+  if (!marker) return false;
+  const observed = fs.statSync(actual);
+  return marker.dev === observed.dev && marker.ino === observed.ino;
+}
+
 /** @param {string} cwd @param {{ hostCwd?: string, isolation?: string, worktree?: string }} [options] */
 export function permissionWorktree(cwd, { hostCwd = cwd, isolation, worktree } = {}) {
   const host = fs.realpathSync(hostCwd);
   const roots = [];
   for (const candidate of [path.resolve(hostCwd), host]) {
-    const parts = candidate.split(path.sep), marker = parts.reduce((found, part, i) => part === ".claude" && parts[i + 1] === "worktrees" && parts[i + 2] ? i : found, -1);
+    const parts = candidate.split(path.sep), marker = parts.reduce((found, _, i) => worktreeMarker(parts, i) ? i : found, -1);
     if (marker >= 0) roots.push(fs.realpathSync(parts.slice(0, marker + 3).join(path.sep)));
   }
   // A lexical alias and the canonical path can name different nested worktrees:

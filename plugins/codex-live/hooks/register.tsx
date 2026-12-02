@@ -27,26 +27,31 @@ export const register: Register = on => {
   on('command.run', { command: 'fugato-live' }, async ($, e) => {
     if (!['composer', 'bridge', 'sdk'].includes(e.origin.kind)) return { text: 'Open Fugato activity by running /fugato-live yourself.' };
     const target = e.args.trim();
+    let requestedJob: string | undefined;
     if (/^forum(?:\s|$)/.test(target)) {
       await poll?.(true);
       const session = await $.session.id();
       const id = target.slice(5).trim();
       const state = checkedView($, await read($, view));
-      const room = id ? await readForumRoom($, await isolatedHome($), session, id)
-        : visibleForums(state).filter(room => room.sessionId === session).sort(forumOrder)[0];
+      if (!id && state.forumDiscovery === 'scanning') return { text: 'Roundtable discovery is still in progress. Try again shortly.' };
+      if (!id && state.forumDiscovery === 'unavailable') return { text: 'Roundtable discovery is incomplete because some metadata is unreadable.' };
+      const { room, warning } = id ? await readForumRoom($, await isolatedHome($), session, id)
+        : { room: visibleForums(state).filter(room => room.sessionId === session).sort(forumOrder)[0], warning: undefined };
+      if (warning) return { text: warning };
       if (!room) return { text: id ? `Roundtable ${limitChars(id, 128)} was not found in this Claude session.`
         : 'No roundtables in this Claude session yet.' };
       const selectedId = forumId(room);
       if (!await writeView($, latest => ({ ...latest, selectedId,
         forumRooms: [...visibleForums(latest).filter(old => old.roomId !== room.roomId).sort(forumOrder).slice(0, 3),
-          { ...room, viewedPosts: room.postCount }],
+          { ...room, viewedPosts: latest.forumRooms?.find(old => old.roomId === room.roomId)?.viewedPosts }],
         feeds: { ...latest.feeds, [selectedId]: latest.feeds?.[selectedId] ?? { feedOffset: 0, following: true, seenLines: 0 } } }))) {
         return { text: 'Roundtable could not be selected.' };
       }
     } else if (target) {
       const activity = await nativeActivity($, target).catch(() => undefined);
       if (!activity) return { text: `No unique Fugato activity found for ${limitChars(target, 100)}.` };
-      const selectedId = activity.threadId ? `thread:${activity.threadId}` : activity.jobId;
+      const selectedId = activity.jobId;
+      requestedJob = selectedId;
       if (!await writeView($, latest => ({ ...latest, selectedId, openedJobId: activity.jobId,
         feeds: { ...latest.feeds, [selectedId]: { feedOffset: 0, following: true, seenLines: 0 } } }))) {
         return { text: 'Fugato activity could not be selected.' };
@@ -54,6 +59,12 @@ export const register: Register = on => {
     }
     await $.ui.open({ id: 'fugato-live', title: 'Fugato', focus: true });
     await poll?.(true);
+    if (requestedJob) {
+      const state = checkedView($, await read($, view));
+      if (!visibleSessions(state).some(session => session.id === state.selectedId && session.turns.some(job => job.id === requestedJob))) {
+        return { text: 'Fugato activity could not be selected.' };
+      }
+    }
     return { text: 'Fugato pane opened.' };
   });
 
@@ -153,8 +164,7 @@ export const register: Register = on => {
     };
     const select = async (id: string) => {
       await writeView($, latest => (visibleSessions(latest).some(job => job.id === id) || visibleForums(latest).some(room => forumId(room) === id))
-        ? normalizeSessions({ ...latest, selectedId: id, forumRooms: latest.forumRooms?.map(room => forumId(room) === id
-          ? { ...room, viewedPosts: room.postCount } : room), feeds: { ...latest.feeds,
+        ? normalizeSessions({ ...latest, selectedId: id, feeds: { ...latest.feeds,
           [id]: latest.feeds?.[id] ?? { feedOffset: 0, following: true, seenLines: 0 } } }) : latest);
       await poll?.(true);
     };
@@ -190,8 +200,8 @@ export const register: Register = on => {
       {(header.toggle || header.clear) && <Box key="header-toggle" flexDirection="row" height={1} flexShrink={0} overflow="hidden">
         {headerToggle && <Button key="toggle-jobs" plain hotkey={compactToggle ? 'j' : undefined} onPress={async () => {
           await writeView($, latest => {
-            const current = selectedJob(latest);
-            const pages = paneLayout(latest, current, bodyRows).header.pageCount ?? 1;
+            const current = selectedForum(latest) ?? selectedJob(latest);
+            const pages = paneLayout(latest, current, bodyRows, !!updateFailure() || !!latest.discoveryWarning, columns).header.pageCount ?? 1;
             const nextPage = (latest.historyPage ?? 0) + 1;
             return !latest.jobsExpanded ? { ...latest, jobsExpanded: true, historyPage: 0 }
               : nextPage < pages ? { ...latest, historyPage: nextPage } : { ...latest, jobsExpanded: false, historyPage: 0 };

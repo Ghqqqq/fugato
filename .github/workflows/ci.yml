@@ -12,6 +12,10 @@ jobs:
   runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18.18.0', '22', '24']
 
     steps:
       - name: Check out repository
@@ -20,7 +24,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
 
       - name: Install dependencies
@@ -36,7 +40,36 @@ jobs:
         run: npm run build
 
       - name: Run runtime tests
-        run: npm run test:runtime
+        env:
+          FUGATO_TEST_REQUIRE_SOCKETS: "1"
+        shell: bash
+        run: |
+          # Node 18.18 predates --test-concurrency. Its runner picks a host-based default.
+          options=()
+          if [[ "${{ matrix.node }}" != '18.18.0' ]]; then options+=(--test-concurrency=6); fi
+          node --test --test-reporter=tap "${options[@]}" tests/*.test.mjs | tee "$RUNNER_TEMP/runtime.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/runtime.tap"
+
+      - name: Check offline doctor startup without competing tests
+        if: matrix.node == '24'
+        env:
+          FUGATO_TEST_DOCTOR_PERF: "1"
+        run: node --test --test-name-pattern='doctor --offline --json' tests/doctor.test.mjs
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24
+
+      - name: Run portable process and endpoint tests
+        run: node --test tests/process.test.mjs tests/acp-process.test.mjs tests/broker-endpoint.test.mjs
 
   live:
     runs-on: ubuntu-latest

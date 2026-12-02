@@ -42,7 +42,7 @@ test("leader exit drains a buffered response and settles pending requests with i
   assert.equal(await client.request("last", {}), "final frame");
   await pending;
   assert.ok(performance.now() - exitTime < 1000, "a descendant holding stdout must not delay failure until EOF");
-  assert.deepEqual(await client.close(), { exited: true, error: null });
+  assert.deepEqual(await client.close(), { exited: true, treeConfirmed: true, error: null });
 });
 
 test("close allows a child to save on EOF and escalates when a child stays alive", async t => {
@@ -52,7 +52,7 @@ test("close allows a child to save on EOF and escalates when a child stays alive
     receive(({ id }) => send({ id, result: "ready" }));
   `);
   await cooperative.client.request("ready", {});
-  assert.deepEqual(await cooperative.client.close(), { exited: true, error: null });
+  assert.deepEqual(await cooperative.client.close(), { exited: true, treeConfirmed: true, error: null });
   assert.equal(fs.readFileSync(path.join(cooperative.cwd, "saved"), "utf8"), "on EOF");
   assert.equal(cooperative.client.child.exitCode, 0);
 
@@ -64,7 +64,7 @@ test("close allows a child to save on EOF and escalates when a child stays alive
   `, { exitGraceMs: 100 });
   await stubborn.client.request("ready", {});
   const start = performance.now();
-  assert.deepEqual(await stubborn.client.close(), { exited: true, error: null });
+  assert.deepEqual(await stubborn.client.close(), { exited: true, treeConfirmed: true, error: null });
   assert.ok(performance.now() - start < 2000, "the configured grace period bounds shutdown");
   assert.ok(fs.existsSync(path.join(stubborn.cwd, "eof")));
   if (process.platform !== "win32") {

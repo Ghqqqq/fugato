@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { unresolvedTask } from "./state.mjs";
+import { unresolvedTask, journalFinishPending } from "./state.mjs";
 
 const safeId = id => typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id);
 function integer(value) {
@@ -22,7 +22,8 @@ function regularStat(file) {
 }
 
 // Match workspaceKey's trimmed ASCII slug and 16 lowercase SHA-256 digits.
-const workspaceKeyPattern = /^[A-Za-z0-9._](?:[A-Za-z0-9._-]*[A-Za-z0-9._])?-[a-f0-9]{16}$/;
+export const WORKSPACE_KEY_PATTERN = /^[A-Za-z0-9._](?:[A-Za-z0-9._-]*[A-Za-z0-9._])?-[a-f0-9]{16}$/;
+const workspaceKeyPattern = WORKSPACE_KEY_PATTERN;
 const uuid = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
 const lockOwner = new RegExp(`^owner-[1-9][0-9]*-${uuid}$`);
 const stateTemporary = new RegExp(`^\\.(?:state\\.json|\\.legacy-migration\\.json)\\.[1-9][0-9]*\\.${uuid}\\.tmp$`);
@@ -49,7 +50,7 @@ function indexlessProvenance(workspace) {
         owned = dir && ["jobs", "runs", ".state-lock"].includes(name) || file && [".legacy-migration.json", "state.json", "broker.json"].includes(name);
         if (dir && name.startsWith(".") && lockOwner.test(name.slice(1)) || file && stateTemporary.test(name)) { owned = true; pending = true; }
       } else if (parts.length === 1 && parts[0] === "jobs") {
-        owned = file && /^[A-Za-z0-9_-]+\.(?:json|log|output\.txt|result\.json)$/.test(name);
+        owned = file && /^[A-Za-z0-9_-]+\.(?:json|log|output\.txt|result\.json|steering\.json)$/.test(name);
         if (file && jobTemporary.test(name)) { owned = true; pending = true; }
       } else if (parts.length === 1 && (parts[0] === ".state-lock" || lockOwner.test(parts[0].slice(1)))) {
         owned = file && lockOwner.test(name);
@@ -101,11 +102,17 @@ export function inertIndexlessWorkspace(workspace, { minAgeMs = 86400000, cutoff
       let value;
       try { value = JSON.parse(text); } catch { /* Unparsable job artifacts are inert. */ }
       if (livePid(value) || /(?:^|\.)pid$/.test(entry.name) && alive(integer(text))) keep("pid-alive");
+      if (relative === "jobs" && entry.name.endsWith(".steering.json")) {
+        if (value?.version !== 1 || !Array.isArray(value.deliveries) ||
+            value.deliveries.some(row => typeof row?.deliveryId !== "string" || !row.deliveryId ||
+              !["queued", "submitting", "applied", "deferred", "failed", "unknown"].includes(row.status))) keep("unknown-content");
+        else if (value.deliveries.some(row => ["queued", "submitting"].includes(row.status))) keep("pending-steering");
+      }
       // A parsed file without a job id cannot describe a job; like unparsable
       // artifacts it is inert. Job-shaped records must be terminal and settled.
       if (name.startsWith(`jobs${path.sep}`) && safeId(value?.id)) {
         if (!["completed", "failed", "cancelled", "interrupted"].includes(value.status)) keep("nonterminal-or-unknown-job");
-        else if (value.ownerAttached || unresolvedTask(value)) keep("unresolved-or-attached-job");
+        else if (value.ownerAttached || journalFinishPending(value) || unresolvedTask(value)) keep("unresolved-or-attached-job");
       }
       if (name === ".legacy-migration.json" && value?.pending?.length) keep("pending-legacy");
     }

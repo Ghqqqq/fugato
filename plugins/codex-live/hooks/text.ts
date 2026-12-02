@@ -5,7 +5,7 @@ export function clusters(text: string): string[] {
 }
 function pointWidth(char: string): number {
   const cp = char.codePointAt(0) ?? 0;
-  if (/\p{Mark}/u.test(char) || cp === 0x200d) return 0;
+  if (/[\p{Mark}\p{Cf}]/u.test(char)) return 0;
   if (/\p{Emoji_Presentation}/u.test(char)) return 2;
   return cp >= 0x1100 && (cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
     (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) ||
@@ -13,7 +13,7 @@ function pointWidth(char: string): number {
     (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || cp >= 0x1f000) ? 2 : 1;
 }
 export function cells(cluster: string): number {
-  if (/[\u200d\ufe0f\u20e3]/u.test(cluster)) return 2;
+  if (cluster.length > 1 && /[\u200d\ufe0f\u20e3]/u.test(cluster)) return 2;
   let n = 0;
   for (const char of cluster) n = Math.max(n, pointWidth(char));
   return n;

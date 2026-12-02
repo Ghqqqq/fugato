@@ -111,7 +111,7 @@ For a standalone read-only review of uncommitted or branch changes, run
 Fugato dispatches workers by role from a default table with Sol for routine
 work, Astra for hard and high-stakes work, and Gemini rows when `agy` is
 installed. Run `fugato models` to see the effective table and
-`fugato setup --role-model` to change a role.
+`fugato setup --role-model id=model[:effort]` to change a role (or `id=default` to reset).
 
 Run a command with a task to use a mode once, or add `on` (as in
 `/fugato:pair on`) to keep it for the session.
@@ -125,9 +125,9 @@ Run a command with a task to use a mode once, or add `on` (as in
 </picture>
 </td>
 <td>
-<b><a href="docs/ultra-codex.md">Ultra</a></b><br>
-Broad tasks fanned out across many bounded Codex workers, from reading and design through review and verification.<br>
-<code>/fugato:ultra-codex &lt;task&gt;</code>
+<b><a href="docs/ultra.md">Ultra</a></b><br>
+Broad tasks fanned out across bounded Codex, Gemini and Claude workers, from reading and design through review and verification.<br>
+<code>/fugato:ultra &lt;task&gt;</code>
 </td>
 </tr>
 <tr>
@@ -183,7 +183,7 @@ with judges, one implementer per disjoint area, area × lens reviews and
 adversarial verification. Accepted items advance as slots open. After one failed
 live fix, competing hypotheses and a separate live diagnostic come before
 another fix. `--quick` and `--thorough` set the depth; `--max-workers` caps
-concurrency, never coverage. [More](docs/ultra-codex.md).
+concurrency, never coverage. [More](docs/ultra.md).
 
 ### Pair
 
@@ -226,7 +226,7 @@ Claude chairs and accepts a reviewed candidate on evidence. Choose `light`
 (2 seats), `standard` (3), `deep` (5) or `full` (6), or pick any nonempty subset
 with `--roles` (a reviewed final selection needs a finding from a non-author
 member, so use at least two seats for that); redefine a persona's model with
-`fugato setup --persona-model`, where a `gemini-*` model seats that persona on
+`fugato setup --persona-model id=model[:effort]` (or `id=default` to reset), where a `gemini-*` model seats that persona on
 Gemini. [More](docs/roundtable.md).
 
 ## Inside a worker
@@ -251,8 +251,9 @@ pane shows the posts as an index; press one to read it.
 ## Highlights
 
 - **Native subagents.** `fugato:codex-native` and `fugato:gemini-native` run
-  workers like Claude Code subagents. `SendMessage` follows up or answers
-  questions (and steers running Codex turns); `/tasks` stops them.
+  workers like Claude Code subagents. `SendMessage` follows up, answers
+  questions, or steers running turns (directly on Codex, and queued for
+  parent-bridge tool boundaries or denial resumes on Gemini); `/tasks` stops them.
 - **Evidence over claims.** Captured commands are kept apart from what a worker
   says it ran, so acceptance rests on what was observed.
 - **A journal that survives compaction.** Goal, criteria, verdicts and linked
@@ -287,7 +288,7 @@ pane shows the posts as an index; press one to read it.
 | --- | --- |
 | Commands and CLI | [Commands](docs/commands.md) |
 | Google Gemini workers | [Antigravity ACP setup](docs/antigravity.md#set-up) · [Terms and sign-in](docs/antigravity.md#terms-and-sign-in) |
-| Modes | [Ultra](docs/ultra-codex.md) · [Pair](docs/pair.md) · [Duel](docs/duel.md) · [Roundtable](docs/roundtable.md) |
+| Modes | [Ultra](docs/ultra.md) · [Pair](docs/pair.md) · [Duel](docs/duel.md) · [Roundtable](docs/roundtable.md) |
 | Dispatch, reports, questions and recovery | [Direct mode](docs/direct-mode.md) · [Worker lifecycle](docs/worker-lifecycle.md) |
 | Settings, sandbox, browser and Computer Use | [Configuration](docs/configuration.md) · [Browser](docs/browser-approvals.md) · [Computer Use](docs/computer-use-approvals.md) |
 | Run journal | [Run journal](docs/run-journal.md) |

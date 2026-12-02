@@ -20,7 +20,7 @@ dispatch, without waiting for a readiness notice, unless a recent native-unavail
 observation selects Bash guidance. `--dispatch bash` selects background
 `fugato task` immediately; `native` keeps native guidance and `default` resets to
 `auto`. An observation records a missing native turn start and is honored for
-24 hours after the last observation, or until `fugato setup --dispatch` is run
+24 hours after the last observation, or until `fugato setup --dispatch auto` (or another route) is run
 without `--dry-run`. Explicit native calls remain possible with any route. See
 [worker dispatch](configuration.md#worker-dispatch).
 
@@ -32,7 +32,7 @@ DUET: --role investigate --sandbox read-only --normal
 <brief: objective, context, owned paths, constraints, acceptance criteria>
 ```
 
-The header also accepts `--cwd`, `--fork`, `--max-minutes` and `--max-tokens`.
+The header also accepts `--fast`, `--ultrafast`, `--cwd`, `--fork`, `--max-minutes` and `--max-tokens`.
 A `--cwd <repo>/sub` starts or resumes
 the Codex thread in that subdirectory; broker and job state stay at the repository
 root. On a fresh dispatch, `--role <id>` supplies the model and effort, and
@@ -45,7 +45,7 @@ effort, then the companion default. Follow-ups inherit recorded settings.
 Follow-ups, `--to`, `--thread`, `--resume`, `--resume-last`,
 `--continue`, `--fork` and roundtable seats refuse both role flags.
 Native calls can be foreground or background. See the
-[role table and high-stakes rule](ultra-codex.md#worker-roles).
+[role table and high-stakes rule](ultra.md#worker-roles).
 Role presets use `fugato:codex-reviewer` / `fugato:codex-investigator` (read-only)
 or `fugato:codex-implementer` (workspace-write), retaining the usual model/effort
 and speed settings. Conflicting sandbox headers get `native_preset_sandbox`.
@@ -92,8 +92,8 @@ Remote isolation gets `native_remote_isolation`. Local worktrees are supported;
 opt-in [permission mapping](configuration.md#claude-permission-mapping-opt-in)
 adds sandbox confinement. See [roles and teams](worker-operations.md#native-roles-and-agent-teams).
 
-Live progress appears under the Agent row in the main transcript (three latest
-entries, name, model, effort, speed and elapsed time) and under each turn's prompt
+Live progress appears under the Agent row in the main transcript (header row
+plus up to three latest rows, including the status row) and under each turn's prompt
 row in the agent view (up to 40 entries). Each log is bound to the row's appended
 `uuid`, keeping identical briefs separate; same-title starts and completions
 merge FIFO. Unobserved rows, including after reload, render without a log.
@@ -102,9 +102,11 @@ fold into one `Explored · N commands` row (a chained command folds only when ev
 segment is read-only and names a bare or system `bin` program; an incomplete
 excerpt, an assignment word or quoting the display does not model stays visible), other events take one row with a status cell (`✓`, `✗ exit N`,
 `… running`, `✓ new · N lines` for a completed add), and Codex messages wrap to four rows.
-The spinner shows `<worker> · running · <elapsed>`. The `DUET:` flag line draws as
-a compact `Codex · model · effort · speed · sandbox · folder` header, with only
-supplied settings and `fork` when requested. Completion lines use colours matching
+The header row draws as `<worker> · <role> · <model> <effort> · read-only · <folder>`
+(shortened model; `read-only` only for read-only sandboxes; absent fields
+omitted), and the `DUET:` flag line is stripped from the displayed prompt. The
+spinner and status row show `<status> · <elapsed>` plus total tokens and
+`/fugato-live <worker>` when available. Completion lines use colours matching
 `fugato-live`; the agent view renders the report as readable markdown. These bounded projections
 leave the recorded report and Claude's hand-back unchanged. Command-start lines
 are live only; other progress remains in durable notices, capped at 200 per turn
@@ -133,7 +135,7 @@ Use `fugato task --help` for task flags; help starts no job. The installed plugi
 adds `bin/` to PATH, and SessionStart supplies the session ID and the Bash
 recipe according to the saved [worker dispatch](configuration.md#worker-dispatch)
 route: `bash` selects Bash immediately, while `auto` prefers it for 24 hours after
-the last native-unavailable observation, or until `fugato setup --dispatch` is run
+the last native-unavailable observation, or until `fugato setup --dispatch auto` (or another route) is run
 without `--dry-run`. Otherwise SessionStart names
 `fugato:codex-native` without waiting for registration evidence;
 an unavailable adapter reports its fallback condition. After registration the adapter adds a
@@ -204,7 +206,9 @@ Invalid or closed runs fail before
 a worker starts. Follow-ups do not inherit this choice. See [run journal](run-journal.md).
 
 Report v2 starts with `status`, `worker`, `jobId`, `summary`. The summary is capped
-at 8000 characters (`summaryTruncated` when cut); the rest fits within 2000 bytes.
+at 8000 characters (`summaryTruncated` when cut); the rest fits within 2000 bytes,
+except inline `action-approval` `question.text`, which has a separate 16 KiB raw
+UTF-8 byte cap.
 Nonempty fields include `blockers`, `question`, `changedFiles`, `checks.ran`
 (captured commands), `checks.claimed` (Codex's account), `checks.failed` (the
 number of failed captured commands, only when nonzero; also in `--details`), `assumptions`,
@@ -279,7 +283,7 @@ are inherited only from the original dispatch in the same Claude session;
 runtime-only approvals and foreign dispatches after adoption are excluded.
 Explicit flags override inherited settings and eligible request grants; restate
 `--sandbox read-only` when narrowing
-access and `--normal` when resetting fast mode. `--thread <id>` also inherits
+access and `--normal` when resetting fast or ultrafast mode. `--thread <id>` also inherits
 recorded settings. Settings come from this Claude session's newest started
 attempt on the thread; only when this session has none does `--thread` fall
 back to the thread's newest started attempt from another session. Another
@@ -451,12 +455,12 @@ lease otherwise.
 | --- | --- | --- |
 | Model and effort | Effective row for `--role <id>`, or roleless defaults | `setup --role-model id=model[:effort]` saves a row. Explicit `--model` or `--effort` overrides it for a dispatch. |
 | High stakes | `gpt-6.2-astra` / `xhigh` | Use `--high-stakes` on a fresh Codex dispatch. |
-| Speed | normal | `--fast` requests the fast tier; `--normal` resets inherited speed |
+| Speed | normal | `--fast` requests the fast (`priority`) tier; `--ultrafast` is an explicit opt-in for Codex models only when the user names ultrafast; `--normal` resets inherited speed |
 | Direct-mode timeout | 3600 s | `--timeout-sec <seconds>` (maximum 3600) |
 | Owner lease | 1800 s in direct mode; 180 s otherwise | `--lease-sec <seconds>` |
 | Codex sandbox | `danger-full-access` (full access, like the Codex app's own full-access mode) | Lower the default with `setup --default-sandbox read-only\|workspace-write` (stored in `~/.claude/codex-isolated/duet/config.toml`); narrow or widen one call with `task --sandbox <mode>`; `--write` is a floor (at least `workspace-write`), `--write=false` an explicit read-only call |
 | Approval policy | With permission mapping off: `never+elicitations` on owned jobs (command/sandbox/rule prompts rejected; Computer Use app requests forwarded); `never` on a compatibility non-direct companion task | `setup --permission-mapping claude` opts native agents into the [mode table](configuration.md#claude-permission-mapping-opt-in) |
-| Task budgets | time and tokens off | `--max-minutes`, `--max-tokens`; `setup --default-max-minutes <n\|off>`, `--default-max-tokens <n\|off>` |
+| Task budgets | time and tokens off | `--max-minutes`, `--max-tokens` (Codex only); `setup --default-max-minutes <n\|off>`, `--default-max-tokens <n\|off>` (Codex only) |
 | Agent memory · concurrency cap | off · off | `setup --agent-memory on`, `--max-concurrent <n\|off>` |
 | Git dispatch context | bounded preamble on | `CODEX_COMPANION_GIT_CONTEXT=0` |
 | Browser | unrestricted: any website, no per-origin prompt (`approval_mode = "never_ask"` is mirrored into the isolated browser runtime before every task); sandbox network access stays on when permission mapping is off | `setup --browser-approval ask` restores the runtime's ordinary origin checks (saved in `duet/config.toml`); `setup --browser-approval never-ask` returns to the default |

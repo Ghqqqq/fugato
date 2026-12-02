@@ -36,10 +36,23 @@ export function classifyBrowserBlocker(value) {
 
 // Signatures emitted by node_repl's computer-use-policy.js.
 const COMPUTER_USE = [
-  { code: "computer_use_app_not_approved", pattern: /Computer Use was not approved to use (?:the app )?['"“]?([^'"”\n]{1,120}?)['"”]?(?=[.,;:!\n]|\s*$|\s*(?:\*\*|\)|\]))/g },
-  { code: "computer_use_app_blocked_by_policy", pattern: /Computer Use is blocked from using the app ['"“]([^'"”\n]{1,120})['"”]/g },
-  { code: "computer_use_app_forbidden", pattern: /Computer Use is not allowed to use the app ['"“]([^'"”\n]{1,120})['"”]/g }
+  { code: "computer_use_app_not_approved", message: "Computer Use was not approved to use", pattern: /Computer Use was not approved to use (?:the app )?['"“]?([^'"”\n]{1,120}?)['"”]?(?=[.,;:!\n]|\s*$|\s*(?:\*\*|\)|\]))/g },
+  { code: "computer_use_app_blocked_by_policy", message: "Computer Use is blocked from using the app", pattern: /Computer Use is blocked from using the app ['"“]([^'"”\n]{1,120})['"”]/g },
+  { code: "computer_use_app_forbidden", message: "Computer Use is not allowed to use the app", pattern: /Computer Use is not allowed to use the app ['"“]([^'"”\n]{1,120})['"”]/g }
 ];
+
+const namedTab = /\btab(?:\s*id)?\s*[:#]?\s*`?(\d+)\b/i;
+function cleanupState(line, tabId) {
+  let failed = false, succeeded = false;
+  for (const clause of line.split(/[.!?;,|]|\b(?:and|but)\b/i)) {
+    const target = namedTab.exec(clause)?.[1];
+    if (target && target !== tabId) continue;
+    const affirmative = clause.replace(/\b(?:could not (?:be )?closed?|cannot (?:be )?closed?|failed to close|not (?:successfully )?closed|unable to close|closed? failed)\b/gi, "");
+    if (affirmative !== clause) failed = true;
+    if (/\b(?:tab(?:\s+`?\d+`?)?\s+(?:(?:was|is)\s+)?closed|closed (?:the tab|successfully))\b|^\s*closed\s*$/i.test(affirmative)) succeeded = true;
+  }
+  return failed === succeeded ? null : succeeded;
+}
 
 function debuggerBlockers(value) {
   const body = text(value);
@@ -49,11 +62,12 @@ function debuggerBlockers(value) {
   // "tab 128187414 (session codex-shots) ... Debugger unattached".
   for (const line of body.split(/\r?\n/)) {
     if (!/Debugger (?:unattached|is not attached)/i.test(line)) continue;
-    const tabId = /\b(?:tab(?:\s*id)?\s*[:#]?\s*)?`?(\d{3,})`?/i.exec(line)?.[1] ?? null;
+    const tabId = namedTab.exec(line)?.[1]
+      ?? /^\s*\|\s*`?(\d+)`?\s*\|/.exec(line)?.[1] ?? null;
     const sessionId = /\bsession(?:\s*name)?\s*[:=]?\s*`?([A-Za-z0-9][A-Za-z0-9_.-]{0,80})`?/i.exec(line)?.[1]
       ?? (tabId ? /`\d{3,}`\s*\|\s*`?([A-Za-z0-9][A-Za-z0-9_.-]{0,80})`?\s*\|/.exec(line)?.[1] ?? null : null);
-    const closed = /\b(?:closed successfully|closed\b(?! *:)|was closed)/i.test(line) ? true : /\b(?:could not close|cannot close|failed to close|not closed|unable to close|close(?:d)? failed)/i.test(line) ? false : null;
-    blockers.push({ code: "browser_tab_debugger_unattached", tabId, sessionId, closed, message: compact(line).slice(0, 240) });
+    const closed = cleanupState(line, tabId);
+    blockers.push({ code: "browser_tab_debugger_unattached", tabId, sessionId, closed, message: "Debugger unattached" });
   }
   if (!blockers.length) blockers.push({ code: "browser_tab_debugger_unattached", tabId: null, sessionId: null, closed: null, message: "Debugger unattached" });
   // A line naming the tab supersedes prose that only mentions the error.
@@ -78,8 +92,11 @@ export function classifyKnownBlockers(value) {
   const body = text(value), found = [];
   const browser = classifyBrowserBlocker(body);
   if (browser) found.push({ code: browser.kind, tabId: browser.tabId, sessionId: browser.sessionId, message: `tab ${browser.tabId}; session ${browser.sessionId}` });
-  for (const { code, pattern } of COMPUTER_USE) {
-    for (const match of body.matchAll(pattern)) found.push({ code, app: compact(match[1]).replace(/^`|`$/g, ""), message: compact(match[0]).slice(0, 240) });
+  for (const { code, pattern, message } of COMPUTER_USE) {
+    for (const match of body.matchAll(pattern)) {
+      const app = compact(match[1]).replace(/^`|`$/g, "");
+      found.push({ code, app, message: `${message} ${app}` });
+    }
   }
   found.push(...debuggerBlockers(body));
   const declared = reportedBlocked(body);
@@ -99,14 +116,20 @@ export function dedupeBlockers(blockers) {
   return out;
 }
 
-// Scan one completed MCP tool call for the fixed signatures above. Returns
+// Scan one MCP tool call for the fixed signatures above. Returns
 // structured blockers only; arguments and payloads are not retained.
 export function toolCallBlockers(item) {
   if (!item || item.type !== "mcpToolCall") return [];
-  const parts = [item.error?.message];
-  for (const entry of Array.isArray(item.result?.content) ? item.result.content : []) {
-    if (entry && typeof entry.text === "string") parts.push(entry.text);
+  const explicitRuntimeError = item.runtimeError ?? item.runtime_error
+    ?? item.result?.runtimeError ?? item.result?.runtime_error;
+  const classifyToolError = item.status === "failed" || item.status === "error"
+    || item.result?.isError === true || explicitRuntimeError !== undefined;
+  const parts = classifyToolError ? [item.error?.message] : [];
+  if (classifyToolError) {
+    for (const entry of Array.isArray(item.result?.content) ? item.result.content : []) {
+      if (entry && typeof entry.text === "string") parts.push(entry.text);
+    }
+    if (typeof item.result?.structuredContent?.error === "string") parts.push(item.result.structuredContent.error);
   }
-  if (typeof item.result?.structuredContent?.error === "string") parts.push(item.result.structuredContent.error);
   return classifyKnownBlockers(parts.filter(Boolean).join("\n")).filter(blocker => blocker.code !== "reported_blocked");
 }

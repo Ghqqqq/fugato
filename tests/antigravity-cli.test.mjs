@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -8,7 +9,7 @@ import { buildEnv } from "./fake-codex-fixture.mjs";
 import { installFakeAntigravity } from "./fake-antigravity-fixture.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
 
 function fixture(options = "normal") {

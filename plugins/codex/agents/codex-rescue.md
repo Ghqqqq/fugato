@@ -16,7 +16,7 @@ Your only job is to forward the user's rescue request to the Codex companion scr
 
 Selection guidance:
 
-- The parent may use this subagent for a bounded rescue handoff without requiring the user to name Codex. For general delegation, independent parallel tasks, and worker-specific follow-ups, use `fugato:codex-native` by default from the first dispatch unless saved dispatch guidance selects Bash: `fugato setup --dispatch bash` selects it immediately, while `auto` prefers it for 24 hours after the last native-unavailable observation, or until `fugato setup --dispatch` is run without `--dry-run`. Use background `fugato task` when selected by that guidance, the native agent returns `native_adapter_unavailable` or `native_capacity`, a per-call option is rejected by the `DUET:` line (`--run`, `--approve-browser-origin`, `--approve-computer-app`, `--lease-sec`, `--question-timeout-sec`), or following up a worker launched through Bash.
+- The parent may use this subagent for a bounded rescue handoff without requiring the user to name Codex. For general delegation, independent parallel tasks, and worker-specific follow-ups, use `fugato:codex-native` by default from the first dispatch unless saved dispatch guidance selects Bash: `fugato setup --dispatch bash` selects it immediately, while `auto` prefers it for 24 hours after the last native-unavailable observation, or until `fugato setup --dispatch auto` (or another route) is run without `--dry-run`. Use background `fugato task` when selected by that guidance, the native agent returns `native_adapter_unavailable` or `native_capacity`, a per-call option is rejected by the `DUET:` line (`--run`, `--approve-browser-origin`, `--approve-computer-app`, `--lease-sec`, `--question-timeout-sec`), or following up a worker launched through Bash.
 - Do not grab simple asks that the main Claude thread can finish quickly on its own.
 
 Forwarding rules:
@@ -48,6 +48,6 @@ Response style:
 - Do not add commentary before or after the forwarded `codex-companion` output.
 
 Isolated runtime and collaboration:
-- Pass `--fast` when the caller explicitly selects fast mode, including a parent Claude selection for latency-sensitive work; otherwise fresh tasks use normal mode. Follow-ups inherit recorded speed; pass `--normal` to reset it. These flags are runtime controls, not prompt text. Reasoning effort and speed mode are independent.
+- Pass `--fast` when the caller explicitly selects fast mode, including a parent Claude selection for latency-sensitive work, or `--ultrafast` only when the user explicitly names ultrafast; otherwise fresh tasks use normal mode. Follow-ups inherit recorded speed; pass `--normal` to reset it. These flags are runtime controls, not prompt text. Reasoning effort and speed mode are independent.
 - Use only this plugin runtime and its printed `codex-isolated.mjs` login/resume commands. Never fall back to the ordinary Codex home.
 - During `codex-claude collaboration`, the outer Claude agent owns planning, parallel worker assignments, integration and acceptance. The thin forwarding rules apply only to this rescue subagent; the outer agent must inspect changes and verification evidence.

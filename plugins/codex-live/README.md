@@ -9,13 +9,13 @@ headings, lists and links; fenced code and tables stay on one row per source lin
 Status colours follow your theme. Select a session row to view its conversation.
 
 Each detailed turn shows its assignment prompt (up to 20,000 characters),
-collapsed to three rows with click-to-expand/collapse.
+collapsed to one content row plus a click-to-expand/collapse toggle when longer.
 Resolved `ask_parent` calls show the parent's answer (up to 2,000 characters),
 matched only by call ID, never by order. On fresh and resumed threads, the parent
 bridge preserves Codex's `_meta.callId` for matching. Answers without a valid
 call ID, including older stored answers, are not shown.
 
-Jobs in this Claude session that share a Codex `threadId` appear as one session,
+Jobs in this Claude session that share a backend and `threadId` appear as one session,
 including `fugato task --to`, `--thread` and `--continue` follow-ups. Its row shows the
 lifecycle owner's summary, status and elapsed time, plus a turn count when it fits.
 Any active turn keeps the session active; an active turn with a pending question
@@ -38,7 +38,8 @@ active job appears.
 Rooms chaired by the current Claude session appear in the pane's list alongside
 jobs. Select a room to see its posts in order: kind, author, mentions, replies,
 title, body and refs. Long bodies start collapsed and can be expanded. The
-view follows new posts as they arrive.
+view follows new posts as they arrive. Closing the pane preserves the selected
+room and its unread count. Reopening the room marks the displayed posts as viewed.
 
 ```text
 /fugato-live forum
@@ -46,7 +47,9 @@ view follows new posts as they arrive.
 ```
 
 The first command opens this session's newest open room, or its newest room if
-none are open; the second opens a specific room.
+none are open. During initial discovery it can ask you to retry after the scan.
+The second command looks up a specific room immediately. Room metadata can be
+up to 4 MiB, and the pane keeps up to 10,000 characters of the goal.
 Only rooms this session chairs are visible. The forum view is read-only: it
 cannot post, start members or change room state. The chair continues to use
 `fugato forum read` and `fugato forum post`; see the
@@ -62,16 +65,19 @@ invalid, the poller caches the time it first observed the job ended. That fallba
 time is cached and persisted with session identity so reloads preserve the grace period. Eligibility updates on poll ticks, including when
 no jobs are active. At two minutes an unselected ended job moves into history;
 selection, its transcript and the retained jobs are unchanged.
-Unanswered questions/approvals, unresolved turns and uncleared blocked/needs-input results override this recency order with `?`/`!` markers and status-line attention while preserving selection; active rows show the pending question or current operation and quiet time after one minute.
+Unanswered questions/approvals, unresolved turns and uncleared blocked/needs-input results override this recency order with attention markers and status-line attention while preserving selection; active rows show a pending question (`asks: ...`) or the worker's role and model/effort (plus provider for Antigravity) along with elapsed time.
 Terminal-attention protection is bounded by `ATTENTION_SESSION_LIMIT` (40) and
 the state budget below. The status line counts questions for Claude, results
 needing your attention and unknown outcomes separately. The attention count
 includes omitted terminal-attention sessions and reports their count and the
 cap. Clear removes ended attention
 and resets that count, without changing job records.
-When the empty pane contains hidden finished jobs, it says: “Finished jobs are
-hidden. Their records follow your Fugato cleanup settings.”
-New workers preserve the selected conversation and its scroll position, showing `• new` until selected; returning to a viewed conversation restores its saved scroll position.
+When no workers or rooms are visible (including after clearing finished ones),
+the empty pane shows `No workers yet. They enter here when Claude starts one.`
+New workers preserve the selected conversation and its scroll position,
+highlighting their elapsed time in the suggestion colour until selected (unread
+rooms highlight their post count the same way); returning to a viewed
+conversation restores its saved scroll position.
 
 `+N more` counts omitted sessions. Its first press expands up to ten rows: active
 sessions first, the collapsed rows, then the remaining history newest first. Further
@@ -81,35 +87,39 @@ all sessions fit, `− Show fewer` collapses immediately. Very short panes put a
 At narrow widths, header navigation can also shorten to `j`; Clear finished
 shortens to `Clear` or `c`. Clear never displaces the history navigation control.
 Selecting history keeps that session in the collapsed header. A rule
-separates the list from the feed; with one single-turn session its identity
-appears in the footer instead. Unless a discovery warning takes priority, the footer shows the selected job's status,
-age and tool count (waiting jobs show who they await). Running jobs animate once
-per second while the pane is open. Queued jobs say `Queued` with a stationary
-ellipsis and have their own status-line count. Within a resolved turn, terminal
-status or completion time wins over a stale unanswered question. An active
-question says `Question for Claude`; a non-question wait still says
-`Waiting for Claude`. Both `needs_input` and `blocked` say `Needs your attention`,
-using the warning and error colours respectively in rows, headers and footer; the
-footer appends the first blocker code when one is recorded, for example
-`Needs your attention (provider_refused)`. An unanswered question disappears once
+separates the list from the feed. Unless a discovery or update warning takes
+priority, the worker footer shows the selected session's status (`running`,
+`queued`, `needs answer`, `done`, `failed`, `blocked`, `stopped`, or `unknown`,
+with `· details unavailable` or `· stale` when applicable), tool count, elapsed
+time, and known token total. Running jobs update elapsed time once
+per second while the pane is open. Queued jobs use a stationary `…` marker and
+have their own `queued` count in the host status line. Within a resolved turn,
+terminal status or completion time wins over a stale unanswered question.
+In the host status line, active questions count as `question(s) for Claude`,
+non-question waits as `waiting for answer`, `needs_input` and `blocked` as
+`needs your attention`, and unresolved turns as `outcome unknown`. In the pane,
+`needs_input` and `blocked` use the warning and error colours respectively, and
+the turn header inside the feed shows `Needs attention · <code>` when a first
+blocker code is recorded. An unanswered question disappears once
 its deadline passes, even if no file changes, matching the companion.
-An unresolved turn shows `Outcome unknown` with `!` attention instead of a finished
+An unresolved turn shows `unknown` in the footer (`outcome unknown` in the host
+status line) with `!` attention instead of a finished
 failure or stop. It mirrors the companion's unresolved-turn checks for missing
 results, transport loss and an interrupt whose turn end is unconfirmed. Such a
 turn stays visible until its outcome is resolved; the pane does not resolve it.
-When the selected worker's name ends in `-N` and the pane has more than one body
-row, a line above the footer explains: `-N: name reused after this session used every name`.
+When the selected worker's name ends in `-N` and the pane has more than two body
+rows (`bodyRows > 2`), a line above the footer explains: `-N: name reused after this session used every name`.
 Tool counts prefer the stored `activityTotals.toolUses`; older records fall back
 to counting paired retained events.
 
 The plugin scrolls the feed itself. Wheel/arrows move by rows, page keys by the
 feed window's height, and Home/End go to its start/end. Wheels over the pinned
 header or footer leave the feed alone. Scrolling up stops following; the footer's
-`↓ N new · Jump to bottom` button (hotkey `b` while focused) resumes it. Selecting
+`↓ N new` button (hotkey `b` while focused) resumes it. Selecting
 a previously viewed session restores its saved scroll position; a new selection
 starts following. A plain hotkey button has the engine's `b: ` prefix;
-the layout reserves those cells. Narrow footers shorten status before shortening
-the button, down to `↓ Jump`.
+the layout reserves those cells. Narrow footers shorten the left status before
+truncating the button label.
 
 Retention keeps the newest 20 sessions plus any active, unresolved or selected
 sessions outside that group, and the newest 40 uncleared terminal-attention
@@ -146,9 +156,11 @@ exceed its 8 MiB budget, the cache keeps the pane's bounded transcript instead. 
 state update shows `Pane update failed · <reason>` in the pinned footer until a
 successful write and logs the failure at debug level.
 
-Stopped windows use item/character anchors and content snapshots, so retention,
+Stopped worker windows use item/character anchors and content snapshots, so retention,
 plan replacement and width changes clamp safely. New-row counts use content
 identity; elapsed-time text and different wrapping do not add unseen content.
+Stopped forum windows keep the post sequence and reading position across new
+posts and width changes.
 Surface measurements are separate and anchors work across surfaces. Rendering
 normalizes immediately without writing state; the next scroll or poll persists
 the clamp. Reaching the bottom resumes following. Session identity, selection,
@@ -183,8 +195,8 @@ on all four surfaces, docked and inline, with offsets 0, 1 and 5. They check the
 footer's position, unchanged job rows, following and stopped feeds, page and
 wheel scrolling, the footer's jump control and polling at the smaller height.
 Very short panes reduce the job list; a one-row body shows only the footer,
-and a two-row body shows the name-reuse hint when applicable, otherwise one
-transcript row above the footer.
+a two-row body shows one transcript row above the footer, and bodies with more
+than two rows add the footer rule and the name-reuse hint when applicable.
 
 Known limitation: while Claude Code's slash-command suggestions are open, they cover
 the lower rows of a docked pane, including its footer, until the menu closes. The
@@ -202,15 +214,19 @@ Fugato companion in `CODEX_COMPANION_HOME` (default `~/.claude/codex-isolated`).
 It never writes job or room files, calls the companion, answers questions,
 starts/cancels jobs, invokes a model or appends session messages. Polling and
 rendering cost no model tokens.
-The explicit slash command returns only the required `Codex pane opened.`
-acknowledgement. The pane uses only Box, Text and Button on terminal, desktop, VS Code and mobile.
+The slash command reports `Fugato pane opened.` on success. A named open
+reports when it cannot select the requested activity. The pane uses only Box,
+Text and Button on terminal, desktop, VS Code and mobile.
 
 Polling runs every second, or every five seconds with no active jobs and no open
-pane. Immutable markers are read once while present; job JSON is read after its mtime
-changes or when selection needs details discarded from the private cache.
+pane. Immutable markers are read once while present. Job JSON is read when its
+size, modification time or available file identity changes, or when selection
+needs details discarded from the private cache. Active and unresolved jobs
+are rechecked after a minute even with identical file stamps. Finished records
+become eligible for a recheck after five minutes, one per poll.
 Unchanged selected details are reused. Finished jobs are stat-checked every ten seconds for recovery rewrites.
 Failed marker/job reads retry after five seconds, without consuming the marker
-or mtime. A failed read keeps the last good view and a pinned
+or file stamp. A failed read keeps the last good view and a pinned
 `⚠ stale · last update <age> ago` warning. Reload-time marker failures also keep
 the valid persisted view. Directory listing and new-marker failures have a
 separate discovery warning, even with no selected job or with healthy cached

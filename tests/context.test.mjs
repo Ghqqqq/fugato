@@ -1,5 +1,6 @@
 import "./test-environment.mjs";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -17,7 +18,7 @@ import { once } from "node:events";
 
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
 function fixture(t) {
   const root = makeTempDir("duet-context-"), repo = path.join(root, "repo");

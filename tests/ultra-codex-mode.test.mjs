@@ -14,7 +14,7 @@ const promptHook = new URL("../plugins/codex/scripts/ultra-codex-hook.mjs", impo
 const lifecycleHook = new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url).pathname;
 const SESSION = "11111111-aaaa-4bbb-8ccc-000000000001";
 const MODES = [
-  { name: "ultra", verb: "ultra-codex", flags: ["--thorough", "--max-workers", "4"], options: { scale: "thorough", maxWorkers: 4 } },
+  { name: "ultra", verb: "ultra", flags: ["--thorough", "--max-workers", "4"], options: { scale: "thorough", maxWorkers: 4 } },
   { name: "pair", verb: "pair", flags: [], options: {} },
   { name: "duel", verb: "duel", flags: ["--rounds", "2"], options: { rounds: 2 } },
   { name: "roundtable", verb: "roundtable", flags: ["--intensity", "deep", "--roles", "steward,critic,improver"], options: { intensity: "deep", roles: ["steward", "critic", "improver"] } }
@@ -98,7 +98,9 @@ test("modes switch on and off across workspaces while reminders and lifecycle st
     assert.ok(reminder.length <= 280, `${mode.name} reminder exceeded 280 chars (${reminder.length}): ${reminder}`);
     assert.ok(reminder.includes(`core.md@${core.version}`));
     assert.ok(reminder.includes(`${mode.name}.md@${active.version}`));
-    assert.ok(reminder.includes(PROTOCOL_DIR));
+    const locator = `paths from fugato ${mode.name === "ultra" ? "ultra" : mode.name} status --for-command`;
+    const expanded = reminder.replace(locator, PROTOCOL_DIR);
+    assert.ok(reminder.includes(expanded.length <= 280 ? PROTOCOL_DIR : locator));
     assert.match(reminder, /^.+\. Apply core\.md@\w+ \+ \w+\.md@\w+ \(.+\) to substantive tasks; re-read unless full text is in context\.$/);
     for (const otherMode of MODE_NAMES.filter(name => name !== mode.name)) {
       assert.equal(reminder.includes(protocolFile(otherMode)), false, `${mode.name} reminder must not name ${otherMode}`);
@@ -147,7 +149,7 @@ test("ultra reminder stays compact and updates when agy becomes available", () =
     "high-stakes astra/xhigh; Gemini off (Codex fallbacks)";
   const start = f.json(f.lifecycle("SessionStart", { source: "startup" }));
   assert.ok(start.hookSpecificOutput.additionalContext.split("\n").includes(`Worker roles: ${fallbackSummary}.`));
-  for (const verb of ["ultra-codex", "pair", "duel"]) {
+  for (const verb of ["ultra", "ultra-codex", "pair", "duel"]) {
     const status = f.call(verb, "status");
     assert.equal(status.status, 0, status.stderr);
     assert.ok(status.stdout.split("\n").includes(`models: roles ${fallbackSummary}; roleless default gpt-6-astra/xhigh`));
@@ -212,7 +214,9 @@ test("compact reminderText stays <= 280 chars for all four modes with a >=100-ch
       const [core, active] = protocolParts(mode.name, longDir);
       const text = reminderText(mode, longDir, table);
       assert.ok(text.length <= 280, `${mode.name} (${geminiState}) length ${text.length} > 280: ${text}`);
-      assert.ok(text.includes(longDir), `${mode.name} must name protocol directory`);
+      const locator = `paths from fugato ${mode.name === "ultra" ? "ultra" : mode.name} status --for-command`;
+      const expanded = text.replace(locator, longDir);
+      assert.ok(text.includes(expanded.length <= 280 ? longDir : locator), `${mode.name} must locate the protocol directory`);
       assert.ok(text.includes(`core.md@${core.version}`), `${mode.name} must name core.md and its hash`);
       assert.ok(text.includes(`${mode.name}.md@${active.version}`), `${mode.name} must name ${mode.name}.md and its hash`);
       assert.ok(text.includes(geminiState), `${mode.name} must reflect ${geminiState}`);

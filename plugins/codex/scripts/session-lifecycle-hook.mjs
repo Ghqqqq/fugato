@@ -30,7 +30,7 @@ async function sessionStartContext(cwd) {
       ? 'The saved dispatch preference is bash: dispatch through background Bash `fugato task`; load the `fugato:native-fallback` skill and follow it. Do not use fugato:codex-native.'
       : `Native dispatch was unavailable on this host at ${unavailable.at} (missing turn start); prefer background Bash \`fugato task\` through the \`fugato:native-fallback\` skill. This observation is honored for 24 hours after the last observation, or until \`fugato setup --dispatch\` is run without \`--dry-run\`.`
   ] : [
-    'Dispatch natively by default from the first dispatch: use Agent(subagent_type: "fugato:codex-native", prompt: "<brief>") for Codex rows and fugato:gemini-native for Gemini rows (see the fugato:models skill). A valid free caller name is kept; otherwise the result gives the assigned scientist name. Use SendMessage to the named agent for follow-ups and answers.',
+    'Dispatch natively by default from the first dispatch: use Agent(subagent_type: "fugato:codex-native", prompt: "<brief>") for Codex rows, fugato:gemini-native for Gemini rows, and a Claude subagent with the Agent tool for Claude rows (see the fugato:models skill). A valid free caller name is kept; otherwise the result gives the assigned scientist name. Use SendMessage to the named agent for follow-ups and answers.',
     "If native dispatch returns `native_adapter_unavailable` or `native_capacity`, needs a per-call option the `DUET:` line rejects, or you must follow up a worker launched through Bash, load the `fugato:native-fallback` skill and follow it."
   ];
   return [
@@ -38,9 +38,9 @@ async function sessionStartContext(cwd) {
     ...(workerRoles ? [workerRoles] : []),
     "When delegating outside an orchestration mode, choose a role for each fresh dispatch.",
     bash
-      ? "Use `fugato task --role <id> --normal` for a Codex row or `fugato task --backend antigravity --role <id> --normal` for a Gemini row."
-      : "Start the agent prompt with `DUET: --role <id> --normal`.",
-    "Use `--high-stakes` when the rule in the fugato:models skill applies. Set explicit `--model` or `--effort` for user choices only and omit `--high-stakes` in that case. Use `--fast` only for Codex rows and only when requested. For enforced read-only work, use a Codex row and `--sandbox read-only`. Active mode reminders and protocols take precedence.",
+      ? "Use `fugato task --role <id> --normal` for a Codex row or `fugato task --backend antigravity --role <id> --normal` for a Gemini row; dispatch Claude rows as Claude subagents with the Agent tool and no DUET header."
+      : "Start the agent prompt with `DUET: --role <id> --normal` for Codex or Gemini rows; dispatch Claude rows as Claude subagents with the Agent tool and no DUET header.",
+    "Use `--high-stakes` when the rule in the fugato:models skill applies. Set explicit `--model` or `--effort` for user choices only and omit `--high-stakes` in that case. Use `--fast` only for Codex rows when requested, and `--ultrafast` only for Codex rows when the user explicitly names ultrafast. For enforced read-only work, use a Codex row and `--sandbox read-only`. Active mode reminders and protocols take precedence.",
     `Use a fresh ${bash ? "worker" : "native agent"} per independent job; never run two jobs on one thread at once. Concurrent edits need disjoint owned paths or separate worktrees.`,
     "Briefs state the objective, owned paths, numbered acceptance criteria and verification commands.",
     "Accept only on evidence: read the actual diff and rerun checks. A success message, launch receipt or `running` payload is not completion; never simulate a worker report or notification."
@@ -130,19 +130,26 @@ async function main() {
   const jobs = inventory().filter(job => ACTIVE.has(job.status));
   // Wake the owning workers through their control records. Never signal a PID
   // from historical state or shut down a broker serving another Claude session.
-  for (const job of jobs) {
-    if (Date.now() >= deadline) break;
-    try { requestCancel(job.workspaceRoot, job.id, "session_end", {
-      lockTimeoutMs: 0,
-      expect: current => (current.sessionId === undefined ? current.ownerId : current.sessionId) === session
-    }); }
-    catch { process.stderr.write(`SessionEnd interruption unconfirmed for ${job.id}; owner lease remains the fallback.\n`); }
-  }
+  const pending = new Set(jobs);
   while (jobs.length && Date.now() < deadline) {
-    if (!inventory().some(job => jobs.some(owned => owned.id === job.id) && ACTIVE.has(job.status))) break;
+    for (const job of pending) {
+      if (Date.now() >= deadline) break;
+      try {
+        requestCancel(job.workspaceRoot, job.id, "session_end", {
+          lockTimeoutMs: 0,
+          expect: current => (current.sessionId === undefined ? current.ownerId : current.sessionId) === session
+        });
+      } catch (error) {
+        if (error.code === "ERR_CODEX_STATE_BUSY") continue;
+        process.stderr.write(`SessionEnd interruption unconfirmed for ${job.id}; owner lease remains the fallback.\n`);
+      }
+      pending.delete(job);
+    }
+    if (!pending.size && !inventory().some(job => jobs.some(owned => owned.id === job.id) && ACTIVE.has(job.status))) break;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await new Promise(resolve => setTimeout(resolve, Math.min(100, remaining)));
   }
+  for (const job of pending) process.stderr.write(`SessionEnd interruption unconfirmed for ${job.id}; owner lease remains the fallback.\n`);
 }
 main().catch(error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });

@@ -67,6 +67,7 @@ export function spawnOwned(command, args, options = {}) {
 // the target. spawnOwned runs in the launcher to ledger the real target PID.
 export function spawnDetached(command, args = [], options = {}) {
   if (process.env.CODEX_COMPANION_TEST_MODE === "1") options = { ...options, env: { ...process.env, ...options.env } };
+  let firstSpawnFailed = false;
   try {
     /** @type {import("node:child_process").StdioOptions} */
     const launcherStdio = ["ignore", "pipe", "pipe"];
@@ -84,7 +85,10 @@ export function spawnDetached(command, args = [], options = {}) {
       import { spawnOwned } from ${JSON.stringify(import.meta.url)};
       const { command, args, options } = JSON.parse(process.argv[1]);
       const child = spawnOwned(command, args, options);
-      child.once("error", () => { process.exitCode = 1; });
+      child.once("error", () => {
+        if (!child.pid) fs.writeSync(1, "not-started\\n");
+        process.exitCode = 1;
+      });
       child.once("spawn", () => {
         child.unref();
         fs.writeSync(1, String(child.pid) + "\\n");
@@ -94,23 +98,192 @@ export function spawnDetached(command, args = [], options = {}) {
       command, args, options: { ...options, env: undefined, detached: true, stdio: targetStdio }
     })], { env: options.env, stdio: launcherStdio, encoding: "utf8", timeout: 1500, killSignal: "SIGKILL", windowsHide: true });
     const pid = Number(result.stdout?.trim());
+    const launcherError = /** @type {NodeJS.ErrnoException} */ (result.error);
+    firstSpawnFailed = (!launcherError && result.status === 1 && result.stdout?.trim() === "not-started") ||
+      (!result.pid && ["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ENOEXEC", "E2BIG"].includes(launcherError?.code));
     if (result.error || result.status !== 0 || !Number.isSafeInteger(pid) || pid <= 0) throw new Error("Detached launcher failed");
     return { pid };
   } catch {
     try { fs.writeSync(2, "codex-companion: detached launcher failed; using direct detached spawn.\n"); } catch { /* a closed stderr must not prevent fallback */ }
-    const child = spawnOwned(command, args, { ...options, detached: true, stdio: options.stdio ?? "ignore" });
+    let child;
+    try { child = spawnOwned(command, args, { ...options, detached: true, stdio: options.stdio ?? "ignore" }); }
+    catch (error) {
+      if (firstSpawnFailed && error.syscall?.startsWith("spawn")) error.firstSpawnFailed = true;
+      throw error;
+    }
     // Failed spawns emit error asynchronously even when no PID was returned.
     child.once("error", () => {});
-    if (!child.pid) throw new Error("Detached fallback spawn failed");
+    if (!child.pid) throw Object.assign(new Error("Detached fallback spawn failed"), firstSpawnFailed ? { firstSpawnFailed: true } : {});
     child.unref();
     return { pid: child.pid };
   }
 }
 
-export async function stopOwnedProcessGroup(child, graceMs = 500) {
+const WINDOWS_PROCESS_LIST_QUERY =
+  "$ErrorActionPreference = 'Stop'; $rows = @(Get-CimInstance Win32_Process | ForEach-Object { @{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; CreationDate = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { $null } } }); ConvertTo-Json -InputObject $rows -Compress";
+
+function parseWindowsTimestamp(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+  if (typeof value !== "string") return NaN;
+  const trimmed = value.trim();
+  if (!trimmed) return NaN;
+  const wcf = /^\/Date\((-?\d+)(?:[+-]\d+)?\)\/$/.exec(trimmed);
+  if (wcf) return Number(wcf[1]);
+  return Date.parse(trimmed);
+}
+
+/**
+ * Enumerate running Windows processes via one PowerShell CIM query.
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, runCommandImpl?: (command: string, args?: string[], options?: any) => any, timeoutMs?: number }} [options]
+ * @returns {{ pid: number, ppid: number, createdAt: number }[]}
+ */
+export function enumerateWindowsProcesses(options = {}) {
+  const env = options.env ?? process.env;
+  const runCommandImpl = options.runCommandImpl ?? runCommand;
+  const systemRoot = windowsEnv(env, "SYSTEMROOT") || "C:\\Windows";
+  const powershell = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const result = runCommandImpl(powershell, ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROCESS_LIST_QUERY], {
+    cwd: options.cwd,
+    env,
+    timeoutMs: options.timeoutMs ?? 5000
+  });
+  if (!result || result.error || result.status !== 0) {
+    if (result?.error) throw result.error;
+    throw new Error(result ? formatCommandFailure(result) : "Windows process enumeration returned no result.");
+  }
+  const raw = String(result.stdout ?? "").trim();
+  if (!raw) throw new Error("Windows process enumeration returned empty output.");
+  const parsed = JSON.parse(raw);
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && (Object.hasOwn(parsed, "ProcessId") || Object.hasOwn(parsed, "pid"))
+      ? [parsed]
+      : null;
+  if (!rows) throw new Error("Windows process enumeration returned unexpected JSON.");
+  return rows.map(row => {
+    if (!row || typeof row !== "object") throw new Error("Windows process enumeration contained an invalid row.");
+    return {
+      pid: Number(row.ProcessId ?? row.pid),
+      ppid: Number(row.ParentProcessId ?? row.ppid),
+      createdAt: parseWindowsTimestamp(row.CreationDate ?? row.created ?? row.started)
+    };
+  });
+}
+
+/**
+ * Recursively collect descendants whose ParentProcessId chain starts at leaderPid
+ * and whose creation time is not earlier than leaderStartedAt.
+ * @param {{ pid: number, ppid: number, createdAt: number }[]} processes
+ * @param {number} leaderPid
+ * @param {number} leaderStartedAt
+ */
+export function findWindowsDescendants(processes, leaderPid, leaderStartedAt, { leaderExited = true } = {}) {
+  if (!Number.isSafeInteger(leaderPid) || leaderPid <= 0 || !Number.isFinite(leaderStartedAt)) {
+    throw Object.assign(new Error("Missing leader identity for Windows process tree lookup."), { code: "ACP_TREE_UNCONFIRMED" });
+  }
+  const byParent = new Map();
+  for (const proc of processes) {
+    if (!Number.isSafeInteger(proc?.pid) || proc.pid <= 0) continue;
+    if (!Number.isSafeInteger(proc?.ppid) || proc.ppid <= 0) continue;
+    let children = byParent.get(proc.ppid);
+    if (!children) {
+      children = [];
+      byParent.set(proc.ppid, children);
+    }
+    children.push(proc);
+  }
+  // Once the leader has exited, a live process holding its PID is a reuse.
+  // Children created after that reuse belong to the new process, not to us.
+  const reuse = leaderExited ? processes.find(proc => proc?.pid === leaderPid) : null;
+  if (reuse && !Number.isFinite(reuse.createdAt)) {
+    throw Object.assign(new Error(`Could not verify creation time for reused leader PID ${leaderPid}.`), { code: "ACP_TREE_UNCONFIRMED" });
+  }
+  const visited = new Set([leaderPid]);
+  const descendants = [];
+  const walk = (parentPid, parentCreatedAt, before) => {
+    const children = byParent.get(parentPid);
+    if (!children) return;
+    for (const proc of children) {
+      if (visited.has(proc.pid)) continue;
+      if (!Number.isFinite(proc.createdAt)) {
+        throw Object.assign(
+          new Error(`Could not verify creation time for Windows descendant PID ${proc.pid}.`),
+          { code: "ACP_TREE_UNCONFIRMED" }
+        );
+      }
+      // A true child starts after its parent; an older one names a previous holder of that PID.
+      if (proc.createdAt < parentCreatedAt || proc.createdAt >= before) continue;
+      visited.add(proc.pid);
+      descendants.push(proc);
+      walk(proc.pid, proc.createdAt, Infinity);
+    }
+  };
+  walk(leaderPid, leaderStartedAt, reuse ? reuse.createdAt : Infinity);
+  return descendants;
+}
+
+/**
+ * Stops an owned process group. With confirmTree, Windows cleanup must prove the
+ * whole tree is gone: taskkill /T on a live leader, or enumerated descendants
+ * after the leader exits; otherwise it throws ACP_TREE_UNCONFIRMED.
+ * @param {any} child
+ * @param {number} [graceMs]
+ * @param {{ confirmTree?: boolean, platform?: string, runCommandImpl?: (command: string, args?: string[], options?: any) => any, leaderStartedAt?: number | null, cwd?: string, env?: NodeJS.ProcessEnv }} [options]
+ */
+export async function stopOwnedProcessGroup(child, graceMs = 500, {
+  confirmTree = false,
+  platform = process.platform,
+  runCommandImpl = runCommand,
+  leaderStartedAt = null,
+  cwd = undefined,
+  env = undefined
+} = {}) {
   if (!child?.pid) return;
+  if (platform === "win32" && confirmTree) {
+    // taskkill /T needs the original live leader PID. Once Node observes the
+    // leader exit, enumerate surviving descendants anchored to the leader PID
+    // and start time, terminate them with taskkill /T /F, and re-query once.
+    const leaderAlive = child.exitCode == null && child.signalCode == null;
+    try {
+      if (leaderAlive) {
+        const outcome = terminateProcessTree(child.pid, { platform, runCommandImpl, cwd, env });
+        if (outcome.delivered && outcome.method === "taskkill") return;
+        if (outcome.method !== "taskkill") {
+          throw new Error("Windows taskkill was unavailable for process tree cleanup.");
+        }
+      }
+      if (!Number.isFinite(leaderStartedAt)) {
+        throw new Error("Could not confirm Windows process tree cleanup.");
+      }
+      const leaderExited = child.exitCode != null || child.signalCode != null;
+      const descendants = findWindowsDescendants(
+        enumerateWindowsProcesses({ runCommandImpl, cwd, env }),
+        child.pid,
+        leaderStartedAt,
+        { leaderExited }
+      );
+      if (descendants.length === 0) return;
+      for (const proc of descendants) {
+        const outcome = terminateProcessTree(proc.pid, { platform, runCommandImpl, cwd, env });
+        if (outcome.method !== "taskkill") {
+          throw new Error("Windows taskkill was unavailable for descendant cleanup.");
+        }
+      }
+      const remaining = findWindowsDescendants(
+        enumerateWindowsProcesses({ runCommandImpl, cwd, env }),
+        child.pid,
+        leaderStartedAt,
+        { leaderExited: child.exitCode != null || child.signalCode != null }
+      );
+      if (remaining.length === 0) return;
+      throw new Error(`Windows process tree cleanup left ${remaining.length} surviving descendant(s).`);
+    } catch (cause) {
+      if (cause?.code === "ACP_TREE_UNCONFIRMED") throw cause;
+      throw Object.assign(new Error("Windows process tree cleanup failed.", { cause }), { code: "ACP_TREE_UNCONFIRMED" });
+    }
+  }
   const signal = value => {
-    try { if (process.platform === "win32") terminateProcessTree(child.pid); else process.kill(-child.pid, value); }
+    try { if (platform === "win32") terminateProcessTree(child.pid, { platform, runCommandImpl, cwd, env }); else process.kill(-child.pid, value); }
     catch (e) {
       if (e.code === "ESRCH") return;
       if (e.code !== "EPERM") throw e;
@@ -144,7 +317,7 @@ export function runCommand(command, args = [], options = {}) {
   return {
     command,
     args,
-    status: result.status ?? 0,
+    status: result.status ?? 1,
     signal: result.signal ?? null,
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",
@@ -175,7 +348,8 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
     return { available: false, detail: result.error.message };
   }
   if (result.status !== 0) {
-    const detail = result.stderr.trim() || result.stdout.trim() || `exit ${result.status}`;
+    const output = result.stderr.trim() || result.stdout.trim();
+    const detail = result.signal ? [`signal=${result.signal}`, output].filter(Boolean).join(": ") : output || `exit ${result.status}`;
     return { available: false, detail };
   }
   return { available: true, detail: result.stdout.trim() || result.stderr.trim() || "ok" };

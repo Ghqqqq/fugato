@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -14,6 +15,20 @@ export function createTempDir(prefix = "codex-plugin-") {
 
 export function readJsonFile(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+// Recover only disposable metadata, and only under the caller's lock. An I/O
+// failure is not proof of corruption and must not authorize replacement.
+export function readBookkeeping(file, validate, { preserve = true } = {}) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error(`Unsafe bookkeeping file: ${file}`);
+  const bytes = fs.readFileSync(file, "utf8");
+  let value;
+  try { value = JSON.parse(bytes); } catch { /* preserve below */ }
+  if (value && typeof value === "object" && !Array.isArray(value) && validate(value)) return value;
+  if (preserve) fs.copyFileSync(file, `${file}.unreadable-${randomUUID()}`, fs.constants.COPYFILE_EXCL);
+  return null;
 }
 
 export function writeJsonFile(filePath, value) {

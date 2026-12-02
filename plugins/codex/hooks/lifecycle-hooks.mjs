@@ -48,6 +48,19 @@ export async function forgetLifecycle($, session, agentId) {
     return size(value);
   });
 }
+// Once this agent receives host-queued sends, only an explicitly addressed
+// envelope can answer a question. One durable bit covers concurrent deliveries,
+// even if an ordinary steer is queued before the question appears.
+export async function bindMailbox($, session, agentId) {
+  const key = lifecycleKey(session, agentId);
+  await serialized(key, async () => {
+    const value = await $.store.get(key);
+    if (!value?.boundMailbox) await $.store.set(key, { at: await $.clock.now(), ...value, boundMailbox: true });
+  });
+}
+export async function mailboxBound($, state) {
+  return (await $.store.get(lifecycleKey(state.session, state.agentId)))?.boundMailbox === true;
+}
 export async function pendingLifecycle($, state) {
   const stop = (await $.store.get(lifecycleKey(state.session, state.agentId)))?.stop;
   return !!stop && !stop.closed && stop.turnId === state.turnId && !!stop.pending
@@ -79,9 +92,20 @@ export async function lifecycleBrief($, state, brief) {
     const value = await $.store.get(key);
     const pending = value?.contexts?.filter(entry => !entry.delivered) || [];
     if (!pending.length) return brief;
-    for (const entry of pending) entry.delivered = true;
+    for (const entry of pending) entry.delivered = state.intent.nonce;
     await $.store.set(key, value);
     return `Context from SubagentStart hooks:\n${pending.map(entry => entry.text).join('\n\n')}\n\n${brief}`;
+  });
+}
+
+export async function releaseLifecycleBrief($, state) {
+  const key = lifecycleKey(state.session, state.agentId);
+  await serialized(key, async () => {
+    const value = await $.store.get(key);
+    const reserved = value?.contexts?.filter(entry => entry.delivered === state.intent.nonce);
+    if (!reserved?.length) return;
+    for (const entry of reserved) delete entry.delivered;
+    await $.store.set(key, value);
   });
 }
 

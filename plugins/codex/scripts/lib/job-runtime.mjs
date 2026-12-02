@@ -13,7 +13,7 @@ import { dedupeBlockers } from "./blockers.mjs";
 import { reportJobs, reportWorkerTarget } from "./worker-resolve.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 import { reserveAgentName } from "./agent-names.mjs";
-import { advanceBudget, budgetEnabled, budgetReason } from "./job-budget.mjs";
+import { advanceBudget, budgetEnabled, budgetReason, questionExpired } from "./job-budget.mjs";
 
 export const ACTIVE = new Set(["queued", "running"]);
 const INERT_INDEXLESS_MIN_AGE_MS = 24 * 60 * 60 * 1000;
@@ -176,6 +176,10 @@ export function pauseAdjustment(job, gapMs, now) {
   if (Number.isFinite(job.leaseExpiresAt)) patch.leaseExpiresAt = Math.min(job.leaseExpiresAt + gapMs, now + (job.leaseSec ?? 180) * 1000);
   // A suspended host does not consume a running-time budget either.
   if (Number.isFinite(job.budget?.runningSince)) patch.budget = { ...job.budget, runningSince: Math.min(job.budget.runningSince + gapMs, now) };
+  else if (budgetEnabled(job.budget) && !job.budget.exceeded && job.budget.turnEndedAt == null &&
+      job.status === "running" && job.turnId && questionExpired(job.pendingQuestion, now)) {
+    patch.budget = { ...job.budget, runningSince: Math.min(job.pendingQuestion.expiresAt + gapMs, now) };
+  }
   return patch;
 }
 export function renewLease(cwd, id, owner) {
@@ -369,6 +373,17 @@ const compactQuestion = question => ({ id: question.id ?? null, kind: question.k
   ...(question.optionsOmitted ? { optionsOmitted: question.optionsOmitted } : {}),
   expiresInSec: Number.isFinite(question.expiresAt) ? Math.max(0, Math.ceil((question.expiresAt - Date.now()) / 1000)) : question.expiresInSec ?? null });
 
+function nestedQuestion(blocker) {
+  const { question, predecessorJobId } = blocker;
+  if (question.kind !== "action-approval") return { question: compactQuestion(question) };
+  const ref = { question: { id: question.id ?? null, kind: question.kind } };
+  if (!predecessorJobId) return ref;
+  const answerCommand = blocker.answerCommand
+    ?? (question.id ? `fugato answer ${duetTarget(predecessorJobId)} --question ${quote(question.id)}` : null);
+  return { ...ref, details: `fugato result ${quote(predecessorJobId)} --details`,
+    ...(answerCommand ? { answerCommand } : {}) };
+}
+
 // Budget serialized UTF-8, not JS character counts: escaping and multibyte text
 // both count. Details always retains the unabridged report behind this view.
 function fitDirectEnvelope(report, checkPriorities) {
@@ -390,6 +405,7 @@ function fitDirectEnvelope(report, checkPriorities) {
       checkPriorities.splice(index, 1);
     } else object[key].pop();
     if (key === "changedFiles") report.changedFilesOmitted = (report.changedFilesOmitted ?? 0) + 1;
+    else if (key === "blockers") report.blockersOmitted = (report.blockersOmitted ?? 0) + 1;
     else if (key === "deniedActions") {
       report.deniedActionsOmitted = (report.deniedActionsOmitted ?? 0) + 1;
       if (!report.deniedActions.length) delete report.deniedActions;
@@ -415,8 +431,10 @@ function fitDirectEnvelope(report, checkPriorities) {
 export function directReport(payload, job = {}, env = process.env) {
   const full = fullReport(payload, job);
   if (full.budgetNote) full.summary = `${full.budgetNote}\n${full.summary ?? full.headline ?? ""}`;
-  // Only details expands stored blockers; retain the compact projection and its C2 field set.
-  full.blockers = payload.blockers;
+  // Stored results can predate the merged compact projection.
+  const blockers = dedupeBlockers([...(payload.blockers ?? []), ...(full.blockers ?? [])]);
+  full.blockers = blockers.slice(0, 3);
+  const blockersOmitted = Math.max(blockers.length, (payload.blockers?.length ?? 0) + (payload.blockersOmitted ?? 0)) - full.blockers.length;
   if (full.reason?.code === "budget_exceeded") full.blockers = [...(full.blockers ?? []), {
     code: "budget_exceeded", message: `Stopped at the ${full.reason.limit === "max_minutes" ? "running-time" : "token"} budget (${full.reason.limit}).`
   }];
@@ -444,9 +462,10 @@ export function directReport(payload, job = {}, env = process.env) {
     ...Object.fromEntries(blockerIdentifiers.filter(key => typeof blocker[key] === "string" && blocker[key])
       .map(key => [key, truncate(redactActivity(blocker[key]), 240)])),
     ...(typeof blocker.closed === "boolean" ? { closed: blocker.closed } : {}),
-    ...(blocker.code === "thread_busy" && blocker.question ? { question: compactQuestion(blocker.question) } : {}),
+    ...(blocker.code === "thread_busy" && blocker.question ? nestedQuestion(blocker) : {}),
     ...(blocker.code === "thread_busy" && blocker.cancelCommand ? { cancelCommand: blocker.cancelCommand } : {}),
     ...(blocker.code === "thread_busy" && blocker.recoveryCommand ? { recoveryCommand: blocker.recoveryCommand } : {}) }));
+  if (blockersOmitted > 0) report.blockersOmitted = blockersOmitted;
   if (full.question) {
     const question = typeof full.question === "string" ? { text: full.question } : full.question;
     report.question = compactQuestion(question);
@@ -483,7 +502,7 @@ export function directReport(payload, job = {}, env = process.env) {
     : Array.isArray(job.unconsumedSteers) ? job.unconsumedSteers : [];
   const validUnconsumed = rawUnconsumed
     .filter(entry => entry && typeof entry === "object" && typeof entry.id === "string" && typeof entry.text === "string")
-    .map(entry => ({ id: truncate(brief(entry.id), 64), text: brief(entry.text) }))
+    .map(entry => ({ id: truncate(brief(entry.id), 64), text: brief(entry.text), ...(entry.status === "unknown" ? { status: "unknown" } : {}) }))
     .filter(entry => /^[A-Za-z0-9._:-]{1,64}$/.test(entry.id) && entry.text.length > 0);
   const priorUnconsumedOmitted = Number.isSafeInteger(full.unconsumedSteersOmitted) && full.unconsumedSteersOmitted > 0
     ? full.unconsumedSteersOmitted : 0;
@@ -508,7 +527,8 @@ export function directReport(payload, job = {}, env = process.env) {
   const busy = full.blockers?.find(blocker => blocker.code === "thread_busy");
   const runtimeBlocker = full.status === "blocked" && full.blockers?.find(blocker =>
     ["context_window_exceeded", "provider_refused", "auth_required"].includes(blocker.code));
-  const nextCommand = target => busy ? busy.answerCommand ?? report.blockers.find(blocker => blocker.code === "thread_busy")?.recoveryCommand ?? null
+  const busyAnswer = report.blockers?.find(blocker => blocker.code === "thread_busy")?.answerCommand ?? busy?.answerCommand;
+  const nextCommand = target => busy ? busyAnswer ?? report.blockers.find(blocker => blocker.code === "thread_busy")?.recoveryCommand ?? null
     // Setup needs no thread, and a fresh task suits any task job, resumable or not.
     : runtimeBlocker && (runtimeBlocker.code === "auth_required" || job.jobClass === "task") ? runtimeBlocker.code === "auth_required" ? "fugato setup" : `fugato task --fresh${cwdOption}`
     : !target || ["completed", "ownership_moved"].includes(full.status) ? null
@@ -639,6 +659,7 @@ export function requestCancel(cwd, id, reason = "cancelled_by_user", { expect = 
   const result = updateJob(cwd, id, job => {
     if (!(ACTIVE.has(job.status) || unresolvedTask(job)) || (expect && !expect(job))) return null;
     applied = true;
+    if (job.cancelRequested) return null;
     return { cancelRequested: { reason, at: new Date().toISOString() },
       ...(budgetEnabled(job.budget) ? { budget: advanceBudget(job, Date.now(), { running: false }) } : {}) };
   }, options);
@@ -650,10 +671,14 @@ export function answerQuestion(cwd, id, questionId, answer, owner) {
   return updateJob(cwd, id, job => {
     if (ownershipNotice(job, owner)) return null;
     if (owner !== undefined && (!owner || job.ownerId !== owner)) throw new Error("Answer requires the current --owner; no answer was sent.");
-    if (!ACTIVE.has(job.status) || !job.pendingQuestion || job.pendingQuestion.id !== questionId || job.pendingQuestion.expiresAt <= Date.now() || job.pendingQuestion.answer !== undefined) throw new Error("Question is no longer pending; no answer was sent.");
+    if (!ACTIVE.has(job.status) || !answerableQuestion(job) || job.pendingQuestion.id !== questionId) throw new Error("Question is no longer pending; no answer was sent.");
     if (job.cancelRequested || (job.leaseExpiresAt && job.leaseExpiresAt <= Date.now())) throw new Error("Owner lease expired or job is stopping; no answer was sent.");
     return { pendingQuestion: { ...job.pendingQuestion, answer: answer.trim() } };
   });
+}
+export function answerableQuestion(job, now = Date.now()) {
+  const question = job.pendingQuestion;
+  return question && question.answer === undefined && !(now >= question.expiresAt) ? question : null;
 }
 export const ASK_PARENT = {
   type: "function", name: "ask_parent",
@@ -691,15 +716,30 @@ function questionCallerGone(previous, caller) {
 }
 // Opt-in jobs serialize all question kinds across the worker and MCP bridge.
 // Tickets keep the existing slot's ownership/answer-transfer rules unchanged.
+function questionPoll(signal) {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve(undefined);
+    };
+    const timer = setTimeout(done, 100);
+    if (signal?.aborted) done();
+    else signal?.addEventListener("abort", done, { once: true });
+  });
+}
 export async function askParentQuestion(cwd, id, question, context = {}) {
   const job = readJobFile(resolveJobFile(cwd, id));
-  if (job.request?.permissionPolicy?.mapping !== "claude" && job.request?.backend !== "antigravity") return askParentQuestionSlot(cwd, id, question, context);
+  const timeoutSec = job.questionTimeoutSec ?? 900;
+  const deadline = (context.receivedAt ?? Date.now()) + (context.receivedAt === undefined ? timeoutSec : Math.min(86400 - 120, timeoutSec)) * 1000;
+  const cancelled = () => context.cancelSignal?.aborted || context.cancelled?.();
+  const slotContext = { ...context, deadline, cancelled };
+  if (job.request?.permissionPolicy?.mapping !== "claude" && job.request?.backend !== "antigravity") return askParentQuestionSlot(cwd, id, question, slotContext);
   const caller = context.caller ?? questionCaller, ticketId = randomUUID();
   const turnId = context.turnId ?? job.turnId;
-  const deadline = Date.now() + (job.questionTimeoutSec ?? 900) * 1000;
   let admitted = false;
   try {
-    while (!context.signal?.aborted && !context.stopped?.() && !context.cancelled?.() && Date.now() < deadline) {
+    while (!context.signal?.aborted && !context.stopped?.() && !cancelled() && Date.now() < deadline) {
       let ready = false, ended = false, full = false;
       updateJob(cwd, id, current => {
         if (!ACTIVE.has(current.status) || current.cancelRequested || current.turnId !== turnId) { ended = true; return {}; }
@@ -719,16 +759,16 @@ export async function askParentQuestion(cwd, id, question, context = {}) {
       });
       if (ended) return { text: "Task stopped or permission context changed.", resolution: "interrupted" };
       if (full) return { text: "Parent question queue is full; no approval granted.", resolution: "busy" };
-      if (ready) return await askParentQuestionSlot(cwd, id, question, { ...context, caller, turnId });
-      await new Promise(resolve => setTimeout(resolve, 100));
+      if (ready) return await askParentQuestionSlot(cwd, id, question, { ...slotContext, caller, turnId });
+      await questionPoll(context.cancelSignal ?? context.signal);
     }
-    return { text: "No parent answer; no approval granted.", resolution: context.signal?.aborted || context.stopped?.() ? "interrupted" : context.cancelled?.() ? "cancelled" : "timeout" };
+    return { text: "No parent answer; no approval granted.", resolution: context.signal?.aborted || context.stopped?.() ? "interrupted" : cancelled() ? "cancelled" : "timeout" };
   } finally {
     if (admitted) updateJob(cwd, id, current => ({ questionQueue: (current.questionQueue ?? []).filter(entry => entry.id !== ticketId) }));
   }
 }
 
-async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "question", callId = null, binding = null }, { signal = null, onProgress = null, stopped = () => false, cancelled = () => false, caller = questionCaller, turnId = null } = {}) {
+async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "question", callId = null, binding = null }, { signal = null, cancelSignal = null, onProgress = null, stopped = () => false, cancelled, caller = questionCaller, turnId = null, deadline }) {
   let questionId = `${kind}-${randomUUID()}`;
   let askedAt = new Date(Date.now()).toISOString();
   // Tool call IDs come from the dynamic request or MCP _meta.callId. Approval
@@ -749,6 +789,7 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
   let admission;
   const admittedJob = updateJob(cwd, id, current => {
     let patch = {};
+    const now = Date.now();
     const previous = current.pendingQuestion;
     const callerGone = previous && questionCallerGone(previous.caller, caller);
     // Transfer an undelivered answer only to an exact call on the same turn.
@@ -763,7 +804,7 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
     }
     // A live caller still owns its accepted answer after expiry. A dead caller
     // that was not retried must not block every subsequent question forever.
-    if (previous && Date.now() >= previous.expiresAt && (previous.answer === undefined || callerGone)) {
+    if (previous && now >= previous.expiresAt && (previous.answer === undefined || callerGone)) {
       const resolution = previous.answer === undefined ? "expired" : "orphaned";
       const archived = {
         id: previous.id, callId: previous.callId ?? null, kind: previous.kind ?? "question",
@@ -771,6 +812,7 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
         answeredAt: null, answer: previous.answer?.slice(0, 2000) ?? null, resolution
       };
       patch = { pendingQuestion: null, phase: current.cancelRequested ? "interrupting" : "running",
+        ...(budgetEnabled(current.budget) ? { budget: advanceBudget(current, now) } : {}),
         lastQuestion: { id: previous.id, resolution },
         questionHistory: [...(current.questionHistory ?? []).slice(-19), archived],
         ...recordApprovalResolution(current, archived) };
@@ -781,9 +823,9 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
     else {
       const pending = { id: questionId, callId, kind, text: question, options, askedAt, caller, turnId: current.turnId ?? null,
         ...(binding ? { binding: { ...binding, jobId: id } } : {}),
-        expiresAt: Date.now() + (current.questionTimeoutSec ?? 900) * 1000 };
+        expiresAt: deadline };
       return { ...patch, pendingQuestion: pending, phase: "needs_answer",
-        ...(budgetEnabled(current.budget) ? { budget: advanceBudget(current, Date.now(), { running: false }) } : {}) };
+        ...(budgetEnabled(current.budget) ? { budget: advanceBudget(current, now, { running: false }) } : {}) };
     }
     return { ...patch, ...historyPatch(current, admission) };
   });
@@ -805,11 +847,11 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
       if (!ACTIVE.has(current.status) || current.cancelRequested) break;
       if (!ownsQuestion(current)) break;
       if (current.pendingQuestion.answer !== undefined) { text = current.pendingQuestion.answer; resolution = "answered"; break; }
-      await new Promise(resolve => setTimeout(resolve, 100));
+      await questionPoll(cancelSignal ?? signal);
     }
     const current = readJobFile(resolveJobFile(cwd, id));
     if (aborted() || !ACTIVE.has(current.status) || current.cancelRequested) { resolution = "interrupted"; text = "The owner cancelled this task. Stop work and report interrupted."; }
-    else if (cancelled()) { resolution = "cancelled"; text = "Approval request is no longer pending; no approval granted."; }
+    else if (cancelled()) { resolution = "cancelled"; text = kind === "question" ? "Parent question is no longer pending." : "Approval request is no longer pending; no approval granted."; }
     else if (ownsQuestion(current) && current.pendingQuestion.answer !== undefined) { text = current.pendingQuestion.answer; resolution = "answered"; }
     return { text, resolution };
   } finally {
@@ -841,6 +883,22 @@ export function isParentQuestion(message, policy) {
 const runtimeJobs = new WeakMap();
 const budgetRuntimes = new Set();
 const BUDGET_TICK_MS = 5000;
+/** Returns whether this runtime owns the queue wait and should arbitrate lease expiry. */
+export function supervisesQueueLease(signal, jobFile) {
+  return Boolean(jobFile && runtimeJobs.get(signal)?.jobFile === jobFile);
+}
+/** Freezes running-time accounting once the exact root turn has durably ended. */
+// Run the owner/cancellation checks now rather than at the next 250 ms tick.
+// Called immediately before a turn is submitted, so an owner stop that has
+// already been recorded can never be followed by a new turn.
+export function runtimeStopRequested(signal) {
+  const runtime = runtimeJobs.get(signal);
+  try { runtime?.pollStop?.(); } catch { /* the tick records its own failures */ }
+  return Boolean(signal?.aborted || runtime?.reason);
+}
+export function recordTurnBudgetEnd(signal, threadId, turnId) {
+  runtimeJobs.get(signal)?.recordTurnBudgetEnd(threadId, turnId);
+}
 // Called only after Codex validates and subtracts the thread's pre-turn usage.
 export function recordTurnTokenUsage(threadId, turnId, usage) {
   for (const runtime of budgetRuntimes) runtime.checkBudget(usage.totalTokens, { threadId, turnId });
@@ -856,19 +914,22 @@ export class JobRuntime {
     const startPpid = foreground ? parentPid ?? process.ppid : null;
     this.abort = new AbortController(); this.reason = null;
     runtimeJobs.set(this.abort.signal, this);
-    this.budgetActive = budgetEnabled(readJobFile(resolveJobFile(cwd, id)).budget);
+    this.jobFile = resolveJobFile(cwd, id);
+    const initial = readJobFile(this.jobFile);
+    this.budgetActive = budgetEnabled(initial.budget);
     this.budgetCheckedAt = 0;
-    if (this.budgetActive) budgetRuntimes.add(this);
+    this.turnEndedAt = initial.budget?.turnEndedAt ?? null;
+    if (this.budgetActive && this.turnEndedAt == null) budgetRuntimes.add(this);
     this.handlers = new Map();
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       const handler = () => this.stop(`signal_${signal.toLowerCase()}`);
       this.handlers.set(signal, handler); process.on(signal, handler);
     }
-    const foregroundOwner = foreground ? readJobFile(resolveJobFile(cwd, id)).ownerId : null;
+    const foregroundOwner = initial.ownerId;
+    const originalOwner = current => foreground && current.ownerId === foregroundOwner && !current.retiredOwnerIds?.length;
     let lastTickAt = Date.now();
     const tick = () => {
       if (this.reason) return;
-      if (foreground && process.ppid !== startPpid) { this.stop("parent_exit"); return; }
       const now = Date.now(), gap = now - lastTickAt;
       lastTickAt = now;
       const paused = gap > PAUSE_THRESHOLD_MS;
@@ -878,25 +939,47 @@ export class JobRuntime {
         const job = paused ? updateJob(cwd, id, current => pauseAdjustment(current, gap, now)) : readJobFile(resolveJobFile(cwd, id));
         const sameOwner = current => current.ownerId === job.ownerId && current.ownerAttachedAt === job.ownerAttachedAt;
         if (job.cancelRequested) this.stop(job.cancelRequested.reason);
+        else if (originalOwner(job) && process.ppid !== startPpid) this.stop("parent_exit", {
+          expect: current => !current.cancelRequested && originalOwner(current)
+        });
         // Evaluate every tick from this record; only persistence is throttled.
-        else if (this.budgetActive && this.checkBudget(undefined, null, job, now)) return;
+        else if (this.budgetActive && this.turnEndedAt == null && job.budget?.turnEndedAt == null && this.checkBudget(undefined, null, job, now)) return;
         else if (!paused && job.leaseExpiresAt && now >= job.leaseExpiresAt) this.stop("lease_expired", {
-          expect: current => sameOwner(current) && Boolean(current.leaseExpiresAt) && Date.now() >= current.leaseExpiresAt
+          expect: current => !current.cancelRequested && sameOwner(current) && Boolean(current.leaseExpiresAt) && Date.now() >= current.leaseExpiresAt
         });
         // owner_stopped: the owner marked its exit (user stopped the agent/wait).
         // owner_lost: the heartbeat went silent (killed outright or crashed).
-        else if (!paused && !foreground && ownerLost(job, now)) this.stop(job.ownerAttached ? "owner_lost" : "owner_stopped", {
-          expect: current => sameOwner(current) && current.ownerAttached === job.ownerAttached && ownerLost(current)
+        else if (!paused && !originalOwner(job) && ownerLost(job, now)) this.stop(job.ownerAttached ? "owner_lost" : "owner_stopped", {
+          expect: current => !current.cancelRequested && sameOwner(current) && current.ownerAttached === job.ownerAttached && ownerLost(current)
         });
-        else if (foreground && !this.reason) renewLease(cwd, id, foregroundOwner);
+        else if (originalOwner(job) && !this.reason) renewLease(cwd, id, foregroundOwner);
       } catch { this.stop("owner_state_unavailable"); }
     };
+    this.pollStop = tick;
     tick(); this.timer = setInterval(tick, 250);
   }
+  recordTurnBudgetEnd(threadId, turnId) {
+    if (!this.budgetActive || this.turnEndedAt != null || !threadId || !turnId) return;
+    const now = Date.now();
+    const updated = updateJob(this.cwd, this.id, job => {
+      if (job.threadId !== threadId || job.turnId !== turnId || job.budget?.turnEndedAt != null) return null;
+      const budget = advanceBudget(job, now, { running: false, tokens: this.budgetTokens });
+      return { budget: { ...budget, turnEndedAt: now } };
+    });
+    if (updated.budget?.turnEndedAt != null) {
+      this.turnEndedAt = updated.budget.turnEndedAt;
+      budgetRuntimes.delete(this);
+    }
+  }
   checkBudget(tokens = undefined, expected = null, current = null, now = Date.now()) {
-    if (!this.budgetActive) return false;
+    if (!this.budgetActive || this.turnEndedAt != null) return false;
     try {
       current ??= readJobFile(resolveJobFile(this.cwd, this.id));
+      if (current.budget?.turnEndedAt != null) {
+        this.turnEndedAt = current.budget.turnEndedAt;
+        budgetRuntimes.delete(this);
+        return false;
+      }
       const matches = job => !expected || (job.threadId === expected.threadId && job.turnId === expected.turnId);
       if (!matches(current)) return Boolean(this.reason);
       if (!this.budgetCheckedAt) this.budgetCheckedAt = now;
@@ -906,12 +989,18 @@ export class JobRuntime {
       let job = current;
       if (transition || now - this.budgetCheckedAt >= BUDGET_TICK_MS &&
           (budget.consumedMs !== current.budget.consumedMs || budget.consumedTokens !== current.budget.consumedTokens)) {
-        job = updateJob(this.cwd, this.id, latest => matches(latest) ? { budget: advanceBudget(latest, Date.now(), { tokens: this.budgetTokens }) } : null);
+        job = updateJob(this.cwd, this.id, latest => matches(latest) && latest.budget?.turnEndedAt == null
+          ? { budget: advanceBudget(latest, Date.now(), { tokens: this.budgetTokens }) } : null);
         this.budgetCheckedAt = now;
+      }
+      if (job.budget?.turnEndedAt != null) {
+        this.turnEndedAt = job.budget.turnEndedAt;
+        budgetRuntimes.delete(this);
+        return false;
       }
       if (job.cancelRequested) this.stop(job.cancelRequested.reason);
       else if (job.budget?.exceeded) this.stop(`budget_exceeded:${job.budget.exceeded}`, {
-        expect: current => !current.cancelRequested && current.budget?.exceeded === job.budget.exceeded
+        expect: current => !current.cancelRequested && current.budget?.turnEndedAt == null && current.budget?.exceeded === job.budget.exceeded
       });
     } catch { this.stop("owner_state_unavailable"); }
     return Boolean(this.reason);
@@ -920,7 +1009,9 @@ export class JobRuntime {
     if (this.abort.signal.aborted) return;
     if (!this.reason && expect) {
       try {
-        if (!requestCancel(this.cwd, this.id, reason, { expect })) {
+        const stopped = requestCancel(this.cwd, this.id, reason, { expect });
+        if (stopped) reason = stopped.cancelRequested.reason;
+        else {
           const competing = readJobFile(resolveJobFile(this.cwd, this.id)).cancelRequested;
           if (!competing) return;
           reason = competing.reason;
@@ -937,9 +1028,9 @@ export class JobRuntime {
       // A recorded reason can precede abort (including a reentrant stop).
       if (this.reason) return;
       this.reason = reason;
-      try { if (!expect) requestCancel(this.cwd, this.id, reason); }
+      try { if (!expect) this.reason = requestCancel(this.cwd, this.id, reason)?.cancelRequested?.reason ?? reason; }
       catch { /* Still interrupt if the job store is unavailable. */ }
-      this.onProgress?.({ message: `Interrupt requested: ${reason}.`, phase: "interrupting" });
+      this.onProgress?.({ message: `Interrupt requested: ${this.reason}.`, phase: "interrupting" });
     } catch { /* Progress is diagnostic; its failure must not disable cancellation. */ }
     finally { this.abort.abort(this.reason); }
   }
@@ -984,8 +1075,9 @@ export class JobRuntime {
   }
   close() {
     budgetRuntimes.delete(this);
-    if (this.budgetActive) try {
-      updateJob(this.cwd, this.id, current => ({ budget: advanceBudget(current, Date.now(), { running: false, tokens: this.budgetTokens }) }));
+    if (this.budgetActive && this.turnEndedAt == null) try {
+      updateJob(this.cwd, this.id, current => current.budget?.turnEndedAt != null ? null
+        : { budget: advanceBudget(current, Date.now(), { running: false, tokens: this.budgetTokens }) });
     } catch { /* Preserve the last durable consumption if the store is unavailable. */ }
     runtimeJobs.delete(this.abort.signal); clearInterval(this.timer); for (const [signal, handler] of this.handlers) process.off(signal, handler);
   }
@@ -1011,7 +1103,8 @@ export function safeItem(item, lifecycle) {
     ...(Number.isInteger(item.exitCode) ? { exitCode: item.exitCode } : {}) };
 }
 export function progressSnapshot(job) {
-  const pending = job.pendingQuestion?.answer === undefined && !(Date.now() >= job.pendingQuestion?.expiresAt) ? job.pendingQuestion : null;
+  // Display the same question that answerQuestion would accept.
+  const pending = answerableQuestion(job);
   const elapsedMs = Math.max(0, (job.completedAt ? Date.parse(job.completedAt) : Date.now()) - Date.parse(job.startedAt ?? job.createdAt));
   const seconds = Math.floor(elapsedMs / 1000), elapsed = `${Math.floor(seconds / 60)}m${seconds % 60}s`;
   const phase = pending ? "needs_answer" : job.phase === "needs_answer" ? "running" : job.phase ?? job.status;

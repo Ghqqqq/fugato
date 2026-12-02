@@ -4,7 +4,7 @@ Use `Agent(subagent_type: "fugato:codex-native")` by default from the first disp
 without waiting for readiness, subject to the [saved dispatch route](configuration.md#worker-dispatch).
 Background `fugato task` is also selected by `--dispatch bash` or, in `auto`,
 for 24 hours after the last native-unavailable observation, or until
-`fugato setup --dispatch` is run without `--dry-run`; otherwise it is for
+`fugato setup --dispatch auto` (or another route) is run without `--dry-run`; otherwise it is for
 `native_adapter_unavailable`, `native_capacity`, per-call options the `DUET:` line
 rejects, or follow-ups to Bash-launched workers. Supply objective, owned paths, constraints
 and acceptance criteria with the [brief template](../plugins/codex/prompts/protocol/core.md#writing-a-brief-every-codex-assignment).
@@ -26,7 +26,7 @@ fugato task --role implement --normal <<'DUET_TASK'
 DUET_TASK
 ```
 
-Choose the role for the assignment from the [effective table](ultra-codex.md#worker-roles).
+Choose the role for the assignment from the [effective table](ultra.md#worker-roles).
 Apply the high-stakes rule on fresh dispatch and honor explicit user settings.
 
 Use stdin only, single-quoted arguments and `DUET_TASK`/`DUET_ANSWER` heredocs
@@ -81,7 +81,7 @@ settings. Refused or never-started attempts do not become settings anchors.
 Request grants are inherited only from the original dispatch in the same Claude
 session, excluding runtime-only approvals and foreign dispatches after adoption.
 Repeat `--sandbox read-only` for a read-only follow-up and `--normal` to reset
-fast mode.
+fast or ultrafast mode.
 Use a job ID for an older turn, never “latest thread” for parallel work.
 
 `fugato task --fork` explicitly imports the current Claude transcript into a new
@@ -92,7 +92,7 @@ slice, bounded by `CODEX_COMPANION_FORK_BUDGET_BYTES` (default 2 MiB); see
 It cannot combine with `--to`, `--thread`, `--continue` or resume flags.
 
 Native agents take an optional first line `DUET: <flags>` (`--model`, `--effort`,
-`--sandbox`, `--fast`/`--normal`, `--cwd`, `--fork`, `--max-minutes`, `--max-tokens`).
+`--sandbox`, `--fast`/`--normal`/`--ultrafast`, `--cwd`, `--fork`, `--max-minutes`, `--max-tokens`).
 Use SendMessage to their Claude agent name for steering, follow-ups and answers;
 they handle waits themselves.
 Stop active native tasks from `/tasks`: the adapter waits briefly for
@@ -139,7 +139,7 @@ Use a preset as the Agent tool's `subagent_type`:
 
 Presets prefix each assignment with role instructions and retain the role on
 follow-ups. They use the usual saved model/effort defaults and recorded thread
-settings, including speed; fresh calls use normal speed unless `--fast` is set.
+settings, including speed; fresh calls use normal speed unless `--fast` or explicit opt-in `--ultrafast` is set.
 They do not pin a separate model or speed. A conflicting `DUET: --sandbox` is
 refused with `native_preset_sandbox`. Plan mode clamps even the implementer to
 read-only; an explicitly writable header is refused.
@@ -204,10 +204,13 @@ Both are off by default; [setup defaults](configuration.md#task-budgets-opt-in)
 apply when a call omits a limit. Each task turn starts a fresh budget. Wall time
 counts only while the Codex turn runs, excluding queueing and parked parent
 questions. Token limits count this turn's total tokens and can overshoot by one
-usage update. On a limit, Fugato interrupts the turn and reports a `budget_exceeded`
-blocker (the status can be `interrupted`, rather than `blocked`).
-`fugato result <worker> --details` includes the limit, maximum, consumed amount
-and unit in `reason`. The thread and edits remain for an authorized follow-up.
+usage update. When a limit is observed on a running turn, Fugato interrupts the turn and
+reports a `budget_exceeded` blocker (the status can be `interrupted`, rather
+than `blocked`), and `fugato result <worker> --details` includes the limit,
+maximum, consumed amount and unit in `reason`. If a crossing is first observed
+during final accounting after the turn already finished, `completed` status is
+preserved with a `budgetNote` (prepended to `summary` in compact reports) and
+no `budget_exceeded` blocker. The thread and edits remain for an authorized follow-up.
 These limits stop work; `--timeout-sec` only limits how long the owner waits.
 
 ## Worker context
@@ -217,8 +220,10 @@ A bounded Git status preamble is captured at task dispatch; set
 agent definition are eligible for bounded preload; the parent's invoked skills
 are not inherited. The shipped native/preset agents currently declare none.
 Optional `fugato setup --agent-memory on` loads Fugato-owned workspace/role memory
-without widening the sandbox. Current native presets share the recorded
-`fugato:codex-native` memory/skill scope; ordinary companion workers use `worker`.
+without widening the sandbox. Each native agent type (`fugato:codex-native`,
+`fugato:gemini-native`, and each role preset) uses its own declared type as its
+memory and skill-preload key; ordinary companion workers without `--agent-type`
+use `worker`. Continuations retain the thread's original role context.
 See [context settings](configuration.md#worker-context-and-concurrency) for
 bounds, storage and the opt-in Fugato-wide `--max-concurrent` queue.
 
@@ -832,7 +837,10 @@ and the [troubleshooting guide](troubleshooting.md#troubleshooting).
 (`schemas/worker-report.schema.json`): `status` (`completed`/`needs_input`/`blocked`),
 `summary`, `key_findings`, `assumptions`, `verification`, `blockers`, `question`.
 The helper preserves the declarations in the result artifact and merges them
-with captured evidence. A runtime refusal forces `blocked`. Structured reports
+with captured evidence. On a nonzero exit, classified failed-turn blockers force `blocked` (exit 2),
+while unclassified nonzero exits remain `failed` (exit 1) and retain any
+captured blockers; on a zero-exit turn, a captured runtime refusal forces
+`blocked` (exit 2). Structured reports
 use the declared `status`, except that nonempty `blockers` force `blocked`, a
 nonempty `question` without blockers forces `needs_input`, and an unfinished-work
 opening changes `completed` to `needs_input`. Broader plan-or-question prose
@@ -843,8 +851,9 @@ The default direct/result view is report v2: `status`, `worker`, `jobId`,
 `question`, `changedFiles`, `checks`, `assumptions`, `keyFindings`, optional
 `usage`, then `next` and `details`. `usage` has integer `inputTokens`,
 `cachedInputTokens`, `outputTokens`, `reasoningOutputTokens` and `totalTokens`
-for this turn only and is omitted when unknown. The envelope excluding summary
-fits within 2000 bytes;
+for this turn only and is omitted when unknown. The envelope excluding `summary`
+(and inline `action-approval` `question.text`, which has a separate 16 KiB raw
+UTF-8 byte cap) fits within 2000 bytes;
 text/lists may be shortened. `changedFilesOmitted` and `checks.omitted` count
 omitted entries; `question.optionsOmitted` and
 `blockers[].question.optionsOmitted` count omitted choices. `checks.ran`
@@ -865,10 +874,18 @@ the pinned `next` command verbatim. `details` always uses the exact job ID
 turn after a follow-up. Long blocker commands may use exact IDs or be omitted
 from the compact report; the full commands remain in `--details`.
 
-`fugato result <worker> --details` returns the full report: thread/turn/owner
-handles when available, settings, file-tracking basis, artifact paths,
-`verification`, `claimedVerification`, `touchedFiles`, `preExistingChanges`,
-`claudeMd` forwarding metadata and compatibility recovery commands.
+`fugato result <worker> --details` returns the expanded report projection:
+thread/turn/owner handles when available, settings, file-tracking basis, artifact
+paths, `verification`, `claimedVerification`, `touchedFiles`, `preExistingChanges`,
+`claudeMd` forwarding metadata and compatibility recovery commands. Its `summary`
+is capped at 8,000 characters (`summaryTruncated` when cut); `touchedFiles`,
+`preExistingChanges`, `verification`, `keyFindings`, `assumptions` and
+`claimedVerification` are capped at 500 entries of up to 2,000 characters each
+(`deniedActions` at 500 entries with 1,000-character guidance), with `*Omitted`
+counters when entries are dropped. Unabridged captured lists are in `resultFile`
+(persisted `structured` lists are also capped at 500 entries), and the full
+worker response—including any truncated summary or structured entries beyond
+500—is in `rawOutputFile`.
 
 When another writable job overlapped in the same workspace, file tracking cannot
 attribute every edit to one worker. Reports with changed files add

@@ -6,7 +6,7 @@ user-invocable: false
 
 # Codex Prompting
 
-Use this skill when `fugato:codex-rescue` needs to shape a prompt for the selected Codex model.
+Use this skill in the parent Claude agent when composing a prompt or brief for a Codex worker (for example `fugato:codex-native`, background `fugato task`, or before handing a prompt to `fugato:codex-rescue`). Do not load or apply this skill inside `fugato:codex-rescue`, which forwards the received request verbatim without rewriting or adding instructions.
 
 Prompt Codex like an operator, not a collaborator. Keep prompts compact and block-structured with XML tags. State the task, the output contract, the follow-through defaults, and the small set of extra constraints that matter.
 

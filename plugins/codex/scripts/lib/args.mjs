@@ -140,6 +140,10 @@ export function parseArgs(argv, config = {}) {
   return { options, positionals };
 }
 
+function escapesRawCharacter(quote, next) {
+  return quote === null || (quote === '"' && (next === '"' || next === "\\"));
+}
+
 export function splitRawArgumentString(raw, options = {}) {
   const tokens = [];
   let current = "";
@@ -163,7 +167,7 @@ export function splitRawArgumentString(raw, options = {}) {
       continue;
     }
 
-    if (character === "\\" && quote !== "'") {
+    if (character === "\\" && escapesRawCharacter(quote, raw[index + 1])) {
       started = true;
       escaping = true;
       continue;
@@ -219,7 +223,7 @@ function readRawOptionToken(raw, offset) {
     if (!quote && !escaping && /\s/.test(character)) break;
     started = true;
     if (escaping) { value += character; escaping = false; }
-    else if (character === "\\" && quote !== "'") escaping = true;
+    else if (character === "\\" && escapesRawCharacter(quote, raw[offset + 1])) escaping = true;
     else if (quote) {
       if (character === quote) quote = null;
       else value += character;
@@ -235,7 +239,7 @@ function rawSeparatorOffset(raw) {
   for (let index = 0; index < raw.length; index += 1) {
     const character = raw[index];
     if (escaping) { escaping = false; continue; }
-    if (character === "\\" && quote !== "'") { escaping = true; tokenStart = false; continue; }
+    if (character === "\\" && escapesRawCharacter(quote, raw[index + 1])) { escaping = true; tokenStart = false; continue; }
     if (quote) { if (character === quote) quote = null; continue; }
     if (character === "'" || character === '"') { quote = character; tokenStart = false; continue; }
     if (/\s/.test(character)) { tokenStart = true; continue; }

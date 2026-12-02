@@ -13,7 +13,7 @@ plugin's settings file:
 ~/.claude/codex-isolated/duet/state/<workspace>/state.json # per-workspace job index
 ~/.claude/codex-isolated/duet/state/<workspace>/jobs/      # <id>.json, .log, .output.txt, .result.json
 ~/.claude/codex-isolated/duet/state/<workspace>/broker.json
-~/.claude/codex-isolated/duet/ultra-codex/<session-id>.json # single active ultra/pair/duel record, shared across workspaces
+~/.claude/codex-isolated/duet/ultra-codex/<session-id>.json # single active ultra/pair/duel/roundtable record, shared across workspaces
 ```
 
 `<workspace>` is a trimmed ASCII basename slug plus the first 16 lowercase
@@ -77,7 +77,7 @@ kept file. Read-only commands never rebuild; they show an empty listing meanwhil
 
 ## Orchestration mode state
 
-[Ultra](ultra-codex.md), [pair](pair.md) and [duel](duel.md) share the existing
+[Ultra](ultra.md), [pair](pair.md), [duel](duel.md) and [roundtable](roundtable.md) share the existing
 `duet/ultra-codex/<session-id>.json` path, keyed only by the Claude session ID.
 The directory name is retained for compatibility. There is one active record,
 with no saved bank of inactive modes. Schema 2 stores `schemaVersion: 2`,
@@ -88,6 +88,7 @@ with no saved bank of inactive modes. Schema 2 stores `schemaVersion: 2`,
 | `ultra` | `scale` (`auto`, `quick`, `thorough`), `maxWorkers` (`auto`, a positive integer, `unlimited`) |
 | `pair` | `{}` |
 | `duel` | `rounds` (integer 1–3, default 3) |
+| `roundtable` | `intensity` (`light`, `standard`, `deep`, `full`; default `standard`), `roles` (`null` or nonempty array of unique persona IDs) |
 
 No protocol hash, participant handles or round counters are persisted here.
 Directories/files use `0700`/`0600`; writes use a temporary file and atomic
@@ -113,7 +114,8 @@ min(16, CPU count − 2) workers in flight, with a minimum of one (16 on an
 explicit integers must be 1–64 and `unlimited` removes it. It limits concurrency,
 never coverage. Repeated ultra `on` resets scale to `auto` unless supplied and
 retains the saved cap unless explicitly overridden. Repeated duel `on` retains
-saved rounds. Same-mode `on` retains a known `since`; activation after off or
+saved rounds, and repeated roundtable `on` retains saved intensity and roles
+unless overridden. Same-mode `on` retains a known `since`; activation after off or
 replacement uses fresh defaults and a new timestamp. Resume and compaction
 preserve the active record and options.
 
@@ -126,7 +128,7 @@ conflicting writes must settle before new work. The cap and round limits are
 advisory protocol rules, not runtime scheduling or counters. Sixteen native
 read-only workers were measured in flight together; larger or heavy mutating
 fan-out is not a measured guarantee. Shared reminders and
-their current hash are described in [the ultra guide](ultra-codex.md#protocol-content-version).
+their current hash are described in [the ultra guide](ultra.md#protocol-content-version).
 
 ## Retention
 

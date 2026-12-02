@@ -1,6 +1,6 @@
 ---
 description: Run a Codex review that challenges the implementation approach and design choices
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [focus ...]'
+argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model>] [--effort <effort>] [focus ...]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
@@ -19,9 +19,11 @@ Core constraint:
 - Keep the framing focused on whether the current approach is the right one, what assumptions it depends on, and where the design could fail under real-world conditions.
 
 Execution mode rules:
-- If the raw arguments include `--wait` before any `--` separator, do not ask. Run in the foreground.
-- If the raw arguments include `--background` before any `--` separator, do not ask. Run in a Claude background task.
-- Everything after `--` is literal focus text, including `--wait` and `--background`; those occurrences do not select an execution mode.
+- Apply the companion parser's token boundaries when detecting `--wait` or `--background`:
+  - With an explicit standalone unquoted `--`, only tokens before `--` are options; everything after `--` is literal focus text, including `--wait` and `--background`.
+  - Without `--`, recognized options appear in the leading option prefix (before the first non-option token) or as exact trailing `--wait`, `--background`, or `--json` tokens at the end of the arguments; interior occurrences inside focus text (such as `examine --wait handling`) remain literal focus text and do not select an execution mode.
+- If `--wait` is present in option position, do not ask. Run in the foreground.
+- If `--background` is present in option position, do not ask. Run in a Claude background task.
 - Otherwise, estimate the review size before asking:
   - For working-tree review, start with `git status --short --untracked-files=all`.
   - For working-tree review, also inspect both `git diff --shortstat --cached` and `git diff --shortstat`.

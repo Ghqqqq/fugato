@@ -166,7 +166,7 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
 }
 
 export function unconfirmedInferredTask(job) {
-  return job?.jobClass === "task" && job.status === "completed" && !job.pid && !job.recovered
+  return job?.jobClass === "task" && ["completed", "needs_input", "blocked"].includes(job.status) && !job.pid && !job.recovered
     && Boolean(job.threadId && job.turnId) && job.result?.inferredCompletion === true && job.result.turnEnded === false
     && !job.cancelRequested && !job.result.interruptionReason && !job.report?.interruptionReason && !job.interruptionReason
     && (job.ownerDetachReason == null || job.ownerDetachReason === "returned");
@@ -203,13 +203,18 @@ export async function runTrackedJob(job, runner, options = {}) {
     pid: process.pid,
     logFile: options.logFile ?? job.logFile ?? null
   };
-  if (readStoredJobOrNull(job.workspaceRoot, job.id)) {
-    updateJob(job.workspaceRoot, job.id, () => ({ status: "running", startedAt: runningRecord.startedAt, phase: "starting", pid: process.pid, logFile: runningRecord.logFile }));
+  let started = runningRecord;
+  if (options.reserved || readStoredJobOrNull(job.workspaceRoot, job.id)) {
+    started = updateJob(job.workspaceRoot, job.id, current => {
+      if (options.reserved && current.status !== "queued") throw new Error("Task reservation is no longer available to start.");
+      return { ...(job.request ? { request: job.request } : {}), status: "running", startedAt: runningRecord.startedAt,
+        phase: "starting", pid: process.pid, logFile: runningRecord.logFile };
+    });
   } else {
     writeJobFile(job.workspaceRoot, job.id, runningRecord);
     upsertJob(job.workspaceRoot, runningRecord);
   }
-  options.onStarted?.(runningRecord);
+  options.onStarted?.(started);
 
   try {
     const execution = await runner();
@@ -239,13 +244,17 @@ export async function runTrackedJob(job, runner, options = {}) {
           cleanupThread = execution.threadId;
           return null;
         }
-        if (reason && job.jobClass === "task") {
+        if (reason) {
           completionStatus = reason === "cancelled_by_user" ? "cancelled" : "interrupted";
           execution.jobStatus = completionStatus;
           execution.exitStatus = 1;
           Object.assign(execution.payload, { status: 1, workerStatus: completionStatus,
             interruptionReason: reason, interruptionConfirmed: current.request?.backend === "antigravity"
               ? execution.payload.interruptionConfirmed === true : Boolean(execution.payload.turnEnded) });
+          if (job.jobClass === "review") {
+            execution.summary = "Review interrupted.";
+            execution.rendered = "Review interrupted.\n";
+          }
           if (execution.report) Object.assign(execution.report, { status: completionStatus, interruptionReason: reason,
             interruptionConfirmed: execution.payload.interruptionConfirmed }, continuationReport({ ...current, threadId: execution.threadId }),
             leaseExpiryReport({ ...current, result: execution.payload }));
@@ -253,6 +262,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         }
         return {
           status: completionStatus,
+          ...(reason && job.jobClass === "review" ? { turnInterruptAttempted: false, turnInterrupted: false } : {}),
           summary: execution.summary,
           threadId: execution.threadId ?? null,
           turnId: execution.turnId ?? null,
@@ -260,7 +270,7 @@ export async function runTrackedJob(job, runner, options = {}) {
           phase: completionStatus === "completed" ? "done" : completionStatus,
           completedAt,
           result: execution.payload,
-          ...(completionStatus === "completed" && execution.payload?.inferredCompletion === true && execution.payload.turnEnded === false
+          ...(["completed", "needs_input", "blocked"].includes(completionStatus) && execution.payload?.inferredCompletion === true && execution.payload.turnEnded === false
             ? { turnResolution: "unknown" } : {}),
           ...reviewArtifacts,
           report: execution.report ?? null,
@@ -289,8 +299,10 @@ export async function runTrackedJob(job, runner, options = {}) {
       ...(error.failureSource === "transport" ? { failureSource: "transport", errorCode: error.code ?? null, turnEnded: false } : {}),
       ...(notStarted ? { turnStatus: "notStarted", turnEnded: true } : {}),
       approvedBrowserOrigins: existing.approvedBrowserOrigins ?? [], approvedComputerApps: existing.approvedComputerApps ?? [] };
-    if (job.rawOutputFile && !fs.existsSync(job.rawOutputFile)) fs.writeFileSync(job.rawOutputFile, `${errorMessage}\n`, { mode: 0o600 });
-    if (job.resultFile && !fs.existsSync(job.resultFile)) fs.writeFileSync(job.resultFile, `${JSON.stringify(failure)}\n`, { mode: 0o600 });
+    try {
+      if (job.rawOutputFile && !fs.existsSync(job.rawOutputFile)) fs.writeFileSync(job.rawOutputFile, `${errorMessage}\n`, { mode: 0o600 });
+      if (job.resultFile && !fs.existsSync(job.resultFile)) fs.writeFileSync(job.resultFile, `${JSON.stringify(failure)}\n`, { mode: 0o600 });
+    } catch { /* Preserve the original error and publish the terminal record. */ }
     const completedAt = nowIso();
     recordFinishedJob(updateJob(job.workspaceRoot, job.id, current => {
       const reason = job.jobClass === "task" ? current.cancelRequested?.reason : null;

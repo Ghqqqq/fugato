@@ -24,6 +24,7 @@ export const STRONG_ROLES = Object.freeze(["debug", "architect", "verify", "judg
 export const HIGH_STAKES = codex(astra, "xhigh");
 
 export function backendForModel(model) {
+  if (model === "claude") return "claude";
   return typeof model === "string" && model.trim().startsWith("gemini-") ? "antigravity" : "codex";
 }
 
@@ -38,6 +39,9 @@ export function expandRole(table, { role, highStakes = false, model, effort, bac
   }
   if (role == null) return { model, effort, role, highStakes };
   const row = table.roles.find(row => row.id === role);
+  if (row.backend === "claude") {
+    throw new Error(`role ${role} is configured for Claude; dispatch a Claude subagent with the Agent tool (no DUET header)`);
+  }
   if (row.backend !== backend) {
     throw new Error(row.backend === "antigravity" ? `role ${role} runs on Gemini; dispatch fugato:gemini-native`
       : `role ${role} has no Gemini row; dispatch fugato:codex-native`);

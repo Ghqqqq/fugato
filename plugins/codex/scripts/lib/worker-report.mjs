@@ -1,4 +1,4 @@
-import { redactActivity } from "./activity.mjs";
+import { redactActivity, snippet } from "./activity.mjs";
 import fs from "node:fs";
 import { budgetReason } from "./job-budget.mjs";
 import { resolveJobFile } from "./state.mjs";
@@ -6,7 +6,7 @@ import { classifyBrowserBlocker, classifyCodexError, classifyKnownBlockers, dedu
 
 export { classifyBrowserBlocker };
 
-const shorten = (text, max = 240) => redactActivity(text).replace(/\s+/g, " ").trim().slice(0, max);
+const shorten = (text, max = 240) => snippet(text, max);
 // Targets are diagnostic excerpts. Strip URL userinfo while keeping scheme and
 // host, then keep the prefix up to the first credential and omit its tail,
 // including quoted, space-separated or escaped values.
@@ -52,14 +52,24 @@ function storedJobSteeringFallback(meta) {
 }
 const lines = text => String(text ?? "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 const unfinishedOpening = /^(?:I(?:'ll| will|’ll)|I(?: am|'m|’m) (?:working|starting|going|waiting)|Let me|Next I|Working on|Still (?:working|running)|Starting|In progress|我将|我会|正在)/i;
+const reportFence = /^[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*\r?$/gm;
+
+function reportProse(value) {
+  const raw = String(value ?? "").trim();
+  return raw.replace(reportFence, (fence, json, offset) => {
+    if (offset + fence.length === raw.length) return fence;
+    try { return isReportObject(JSON.parse(json)) ? "" : fence; }
+    catch { return fence; }
+  }).trim() || raw;
+}
 
 // Outcome statuses: completed; blocked (a known runtime refusal or a final
 // answer that declares itself blocked); needs_input (a question or unfinished
 // work); failed (non-zero exit).
 export function classifyWorkerOutcome(text, exitCode = 0) {
   if (exitCode !== 0) return "failed";
-  if (classifyKnownBlockers(text).length) return "blocked";
-  const body = String(text ?? "").trim();
+  const body = reportProse(text);
+  if (classifyKnownBlockers(body).length) return "blocked";
   if (!body) return "needs_input";
   if (/\b(?:status\s*[:=]\s*["']?|"status"\s*:\s*")(?:needs_input|incomplete|in_progress|running|pending)\b/i.test(body)) return "needs_input";
   if (/^(?:needs_input|incomplete)\b/i.test(body)) return "needs_input";
@@ -71,6 +81,8 @@ export function classifyWorkerOutcome(text, exitCode = 0) {
 }
 
 export const WORKER_REPORT_STATUSES = ["completed", "needs_input", "blocked"];
+const isReportObject = value => value && typeof value === "object" && !Array.isArray(value)
+  && WORKER_REPORT_STATUSES.includes(value.status) && typeof value.summary === "string";
 const stringList = (value, max) => Array.isArray(value) ? value.filter(v => typeof v === "string" && v.trim()).map(v => v.trim()).slice(0, max) : [];
 const stringOrNull = value => typeof value === "string" && value.trim() ? value.trim() : null;
 // The worker-report schema (schemas/worker-report.schema.json) makes the final
@@ -81,30 +93,31 @@ const stringOrNull = value => typeof value === "string" && value.trim() ? value.
 export function parseStructuredReport(rawOutput) {
   const text = String(rawOutput ?? "").trim();
   if (!text) return null;
-  const fenced = [...text.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```/g)].map(match => match[1].trim());
-  for (const candidate of [...fenced.reverse(), text]) {
-    let value;
-    try { value = JSON.parse(candidate); } catch { continue; }
-    if (!value || typeof value !== "object" || Array.isArray(value) || !WORKER_REPORT_STATUSES.includes(value.status) || typeof value.summary !== "string") continue;
-    const verification = stringList(value.verification, Infinity);
-    const keyFindings = stringList(value.key_findings, Infinity);
-    const assumptions = stringList(value.assumptions, Infinity);
-    return {
-      status: value.status,
-      summary: value.summary.trim(),
-      keyFindings: keyFindings.slice(0, 500),
-      ...(keyFindings.length > 500 ? { keyFindingsOmitted: keyFindings.length - 500 } : {}),
-      assumptions: assumptions.slice(0, 500),
-      ...(assumptions.length > 500 ? { assumptionsOmitted: assumptions.length - 500 } : {}),
-      verification: verification.slice(0, 500),
-      ...(verification.length > 500 ? { verificationOmitted: verification.length - 500 } : {}),
-      // Persist every declared blocker; only display projections are budgeted.
-      blockers: (Array.isArray(value.blockers) ? value.blockers : []).filter(b => b && typeof b === "object" && typeof b.code === "string" && b.code.trim())
-        .map(b => ({ code: b.code.trim().slice(0, 64), message: stringOrNull(b.message), app: stringOrNull(b.app), tabId: stringOrNull(b.tab_id ?? b.tabId), sessionId: stringOrNull(b.session_id ?? b.sessionId) })),
-      question: stringOrNull(value.question)
-    };
+  let value;
+  try { value = JSON.parse(text); }
+  catch {
+    const last = [...text.matchAll(reportFence)].at(-1);
+    if (!last || last.index + last[0].length !== text.length) return null;
+    try { value = JSON.parse(last[1]); } catch { return null; }
   }
-  return null;
+  if (!isReportObject(value)) return null;
+  const verification = stringList(value.verification, Infinity);
+  const keyFindings = stringList(value.key_findings, Infinity);
+  const assumptions = stringList(value.assumptions, Infinity);
+  return {
+    status: value.status,
+    summary: value.summary.trim(),
+    keyFindings: keyFindings.slice(0, 500),
+    ...(keyFindings.length > 500 ? { keyFindingsOmitted: keyFindings.length - 500 } : {}),
+    assumptions: assumptions.slice(0, 500),
+    ...(assumptions.length > 500 ? { assumptionsOmitted: assumptions.length - 500 } : {}),
+    verification: verification.slice(0, 500),
+    ...(verification.length > 500 ? { verificationOmitted: verification.length - 500 } : {}),
+    // Persist every declared blocker; only display projections are budgeted.
+    blockers: (Array.isArray(value.blockers) ? value.blockers : []).filter(b => b && typeof b === "object" && typeof b.code === "string" && b.code.trim())
+      .map(b => ({ code: b.code.trim().slice(0, 64), message: stringOrNull(b.message), app: stringOrNull(b.app), tabId: stringOrNull(b.tab_id ?? b.tabId), sessionId: stringOrNull(b.session_id ?? b.sessionId) })),
+    question: stringOrNull(value.question)
+  };
 }
 
 export function taskArtifactPaths(workspaceRoot, jobId) {
@@ -146,7 +159,8 @@ export function buildWorkerReport(payload, meta = {}) {
   const structured = payload.structured && WORKER_REPORT_STATUSES.includes(payload.structured.status) ? payload.structured : null;
   // Structured summaries describe the work; captured errors and blockers supply
   // runtime evidence. Schema-less final answers retain prose classification.
-  const text = `${structured ? "" : payload.rawOutput ?? ""}\n${payload.error ?? ""}`;
+  const prose = structured ? "" : reportProse(payload.rawOutput);
+  const text = `${prose}\n${payload.error ?? ""}`;
   const browserBlocker = classifyBrowserBlocker(text);
   const runtimeBlocker = payload.interruptionReason === "codex_runtime_restarted"
     ? { code: "codex_runtime_restarted", message: "The Codex runtime exited mid-turn (for example, during an app update). The thread and saved work persist; only the running turn was interrupted. Continue this worker when the runtime is available." }
@@ -158,11 +172,12 @@ export function buildWorkerReport(payload, meta = {}) {
   // Classified turn failures also block a non-zero turn. Other captured refusals
   // and final-answer signatures retain their existing zero-exit precedence.
   const known = dedupeBlockers([...(runtimeBlocker ? [runtimeBlocker] : []), ...(finalizeBlocker ? [finalizeBlocker] : []), ...(payload.blockers ?? []), ...classifyKnownBlockers(text)]);
-  const status = runtimeBlocker ? "blocked" : payload.status !== 0 ? "failed" : known.length ? "blocked" : structured ? declaredStatus(structured) : classifyWorkerOutcome(payload.rawOutput, payload.status);
+  const status = runtimeBlocker ? "blocked" : payload.status !== 0 ? "failed" : known.length ? "blocked" : structured ? declaredStatus(structured) : classifyWorkerOutcome(prose, payload.status);
   // Blockers Codex declared itself; a declared "blocked" without any entry still
   // names the summary so the parent sees why.
-  const declared = structured ? (structured.blockers.length || status !== "blocked" ? structured.blockers : [{ code: "reported_blocked", message: structured.summary || "Codex reported blocked without details." }]) : [];
-  const findings = structured ? structured.keyFindings : lines(payload.rawOutput);
+  const declared = structured?.status === "blocked" && !structured.blockers.length && !known.length
+    ? [{ code: "reported_blocked", message: structured.summary || "Codex reported blocked without details." }] : structured?.blockers ?? [];
+  const findings = structured ? structured.keyFindings : lines(prose);
   const touched = payload.touchedFiles ?? [];
   const commands = payload.commandExecutions ?? [];
   const preExisting = payload.preExistingChanges ?? [];
@@ -173,22 +188,24 @@ export function buildWorkerReport(payload, meta = {}) {
   const touchedLimit = known.length ? 4 : 9;
   const findingsLimit = payload.startupTimings || known.length ? 1 : origins.length > 3 ? 1 : origins.length ? 2 : 5;
   const questionLine = structured?.question ?? findings.find(line => /[?？]\s*$/.test(line)) ?? (structured ? structured.summary : findings[0]) ?? "No final answer was captured.";
-  const blockers = known.length ? known.slice(0, 3).map(blockerEntry)
-    : declared.length ? declared.slice(0, 3).map(blockerEntry)
+  const allBlockers = dedupeBlockers([...known, ...declared]);
+  const blockers = allBlockers.length ? allBlockers.slice(0, 3).map(blockerEntry)
     : status === "needs_input" ? [{ code: "needs_input", message: shorten(questionLine) }]
     : payload.error ? [{ code: "error", message: shorten(payload.error) }] : [];
   const assumptionIndex = structured ? -1 : findings.findIndex(line => /^(?:#+\s*)?(?:\*\*)?assumptions?\b/i.test(line));
   const assumptions = structured ? structured.assumptions.slice(0, 3).map(s => shorten(s)) : assumptionIndex < 0 ? [] : findings.slice(assumptionIndex, assumptionIndex + 2).map(s => shorten(s));
-  const omittedBlockers = Math.max(known.length, declared.length) - 3;
+  const omittedBlockers = Math.max(0, allBlockers.length - blockers.length);
   const unconsumedSource = Array.isArray(payload.unconsumedSteers) ? payload.unconsumedSteers
     : Array.isArray(storedSteering?.unconsumedSteers) ? storedSteering.unconsumedSteers : [];
   const rawUnconsumedSteers = unconsumedSource
     .filter(entry => entry && typeof entry === "object" && typeof entry.id === "string" && typeof entry.text === "string")
-    .map(entry => ({ id: shorten(entry.id, 64), text: shorten(entry.text) }))
+    .map(entry => ({ id: shorten(entry.id, 64), text: shorten(entry.text), ...(entry.status === "unknown" ? { status: "unknown" } : {}) }))
     .filter(entry => GEMINI_STEER_ID.test(entry.id) && entry.text.length > 0);
   const unconsumedSteers = rawUnconsumedSteers.slice(0, MAX_UNCONSUMED_STEERS);
   const unconsumedSteersOmitted = Math.max(0, rawUnconsumedSteers.length - unconsumedSteers.length);
-  const steerNotice = rawUnconsumedSteers.length ? unconsumedSteersNotice(rawUnconsumedSteers.length) : null;
+  const uncertainCount = rawUnconsumedSteers.filter(entry => entry.status === "unknown").length;
+  const steerNotice = uncertainCount ? `${uncertainCount} Gemini steering deliveries have unknown outcomes. Check the worker's result before resending. ${rawUnconsumedSteers.length - uncertainCount} other messages were undelivered.`
+    : rawUnconsumedSteers.length ? unconsumedSteersNotice(rawUnconsumedSteers.length) : null;
   const baseNotice = typeof payload.notice === "string" && payload.notice.trim() ? payload.notice
     : typeof storedSteering?.notice === "string" && storedSteering.notice.trim() ? storedSteering.notice : null;
   const notice = [baseNotice ? shorten(baseNotice, 600) : null, steerNotice]
@@ -239,7 +256,7 @@ export function buildWorkerReport(payload, meta = {}) {
     ...(browserBlocker ? { browserBlocker } : {}),
     blockers,
     ...(omittedBlockers > 0 ? { blockersOmitted: omittedBlockers } : {}),
-    ...(status === "needs_input" ? { question: shorten(structured?.question ?? payload.rawOutput ?? "", 600) || "No final answer was captured; inspect the stored turn." } : {})
+    ...(status === "needs_input" ? { question: shorten(structured?.question ?? (structured ? payload.rawOutput : prose), 600) || "No final answer was captured; inspect the stored turn." } : {})
   });
 }
 

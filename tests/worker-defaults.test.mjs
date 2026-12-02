@@ -1,4 +1,5 @@
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
 import { readWorkerDefaults, readPersonaModels, personaModelsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
@@ -228,7 +229,7 @@ test("startup, mode status and reminders expose effective worker models without 
   assert.equal(start.status, 0, start.stderr);
   json(f.call("ultra-codex", "on", "--json"));
   const status = f.call("ultra-codex", "status");
-  const reminder = run(process.execPath, [new URL("../plugins/codex/scripts/ultra-codex-hook.mjs", import.meta.url).pathname], {
+  const reminder = run(process.execPath, [fileURLToPath(new URL("../plugins/codex/scripts/ultra-codex-hook.mjs", import.meta.url))], {
     cwd: f.repo, env: f.env, input: JSON.stringify({ cwd: f.repo, session_id: f.env.CODEX_COMPANION_SESSION_ID, prompt: "task" })
   });
   assert.equal(status.status, 0, status.stderr);

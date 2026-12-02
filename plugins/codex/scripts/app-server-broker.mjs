@@ -13,17 +13,6 @@ import { ServerRequestRelay, logServerRequest } from "./lib/server-requests.mjs"
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 
-function buildStreamThreadIds(method, params, result) {
-  const threadIds = new Set();
-  if (params?.threadId) {
-    threadIds.add(params.threadId);
-  }
-  if (method === "review/start" && result?.reviewThreadId) {
-    threadIds.add(result.reviewThreadId);
-  }
-  return threadIds;
-}
-
 function buildJsonRpcError(code, message, data) {
   return data === undefined ? { code, message } : { code, message, data };
 }
@@ -71,7 +60,10 @@ async function main() {
   const runtimeIdentity = resolveCodexRuntimeIdentity();
   let activeRequestSocket = null;
   let activeStreamSocket = null;
-  let activeStreamThreadIds = null;
+  let activeStreamThreadId = null;
+  let activeStreamTurnId = null;
+  const pendingCleanups = new Map();
+  const interruptedBySocket = new WeakMap();
   const activeTurns = new Map();
   const abandonedRequests = new Set();
   const abandonedGraceMs = process.env.CODEX_COMPANION_TEST_MODE === "1" && Number(process.env.CODEX_COMPANION_TEST_ABANDONED_TURN_GRACE_MS) > 0
@@ -101,6 +93,7 @@ async function main() {
   }
   const sockets = new Set();
   const staleProbes = new WeakSet();
+  const workedSockets = new WeakSet();
   const mappedOwners = new WeakSet();
   const requests = new ServerRequestRelay({ send, respond: message => {
     if (!appClient.closed && !appClient.exitResolved) appClient.sendMessage(message);
@@ -115,7 +108,9 @@ async function main() {
   };
 
   function forwardRequest(method, params) {
-    const promise = appClient.request(method, params);
+    let promise;
+    try { promise = appClient.request(method, params); }
+    catch (error) { return Promise.reject(error); }
     forwardedRequests.add(promise);
     // Observe settlement without delaying the response ahead of notifications
     // delivered in the same stdout chunk.
@@ -135,7 +130,8 @@ async function main() {
     // counts as activity, so an abandoned RPC cannot prevent idle shutdown.
     if (activeStreamSocket === socket) {
       activeStreamSocket = null;
-      activeStreamThreadIds = null;
+      activeStreamThreadId = null;
+      activeStreamTurnId = null;
     }
   }
 
@@ -145,12 +141,29 @@ async function main() {
     process.stderr.write(`${JSON.stringify({ event: "abandoned_turn", threadId, turnId: turn.id, outcome })}\n`);
   }
 
+  function cleanInterruptedTurn(threadId, turn) {
+    if (turn.cleanup) return turn.cleanup;
+    const request = forwardRequest("thread/backgroundTerminals/clean", { threadId });
+    // A timeout bounds the caller's wait. Only actual runtime settlement
+    // releases the thread for another start, since cleanup affects all its terminals.
+    pendingCleanups.set(threadId, request);
+    const settled = () => pendingCleanups.delete(threadId);
+    request.then(settled, settled);
+    let timer;
+    turn.cleanup = Promise.race([request, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Background terminal cleanup timed out.")), 3000);
+    })]).finally(() => clearTimeout(timer));
+    turn.cleanup.catch(() => {});
+    return turn.cleanup;
+  }
+
   function interruptAbandonedTurn(threadId, turn) {
     if (turn.interruptPending || closing) return;
     recordAbandonedTurn(threadId, turn, "interrupt_requested");
     let pending;
     try { pending = appClient.request("turn/interrupt", { threadId, turnId: turn.id }, { timeoutMs: 1000 }); }
     catch { recordAbandonedTurn(threadId, turn, "unconfirmed"); return; }
+    cleanInterruptedTurn(threadId, turn);
     turn.interruptPending = pending;
     abandonedRequests.add(pending);
     pending.then(() => {
@@ -183,14 +196,15 @@ async function main() {
       }
       const active = activeTurns.get(threadId);
       if (active?.abandonedAt != null && active.id === turnId) recordAbandonedTurn(threadId, active, "completed");
-      if (!active || !turnId || active.id === turnId) activeTurns.delete(threadId);
+      if (active && active.id === turnId) activeTurns.delete(threadId);
     }
     if (target) send(target, message);
     if (message.method === "turn/completed" && activeStreamSocket === target) {
       const threadId = message.params?.threadId ?? null;
-      if (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId)) {
+      if (activeStreamThreadId === threadId && (activeStreamTurnId === null || activeStreamTurnId === message.params?.turn?.id)) {
         activeStreamSocket = null;
-        activeStreamThreadIds = null;
+        activeStreamThreadId = null;
+        activeStreamTurnId = null;
       }
     }
   }
@@ -217,11 +231,9 @@ async function main() {
       await appClient.close().catch(() => {});
       await listenerClosed;
       if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-        fs.unlinkSync(listenTarget.path);
+        fs.rmSync(listenTarget.path, { force: true });
       }
-      if (pidFile && fs.existsSync(pidFile)) {
-        fs.unlinkSync(pidFile);
-      }
+      if (pidFile) fs.rmSync(pidFile, { force: true });
     })();
     return shutdownPromise;
   }
@@ -259,7 +271,8 @@ async function main() {
       if (requests.response(message, socket) || message.method === undefined) return;
       // A rejected request must not stall every later request on this socket.
       inputQueue = inputQueue.then(() => handleRequest(message)).catch(() => {});
-    });
+    }, error => socket.destroy(error));
+    socket.on("end", () => readLines.end());
     socket.on("data", chunk => {
       if (closing) { socket.destroy(); return; }
       readLines(chunk);
@@ -309,13 +322,19 @@ async function main() {
       if (message.id === undefined) {
         return;
       }
-      // A peer that proceeds beyond a mismatched handshake is doing real work.
-      staleProbes.delete(socket);
+      const threadId = message.params?.threadId;
+      const interrupted = interruptedBySocket.get(socket);
+      if (message.method === "thread/backgroundTerminals/clean" && interrupted && interrupted.threadId === threadId) {
+        // The interrupt already dispatched this cleanup, even if its own reply
+        // is still outstanding or a successor now owns the stream.
+        await replyTo(message, interrupted.cleanup);
+        return;
+      }
 
       const allowInterruptDuringActiveStream =
         isInterruptRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
       const allowOwnerSteer = message.method === "turn/steer" && activeStreamSocket === socket
-        && activeStreamThreadIds.has(message.params?.threadId) && !activeRequestSocket;
+        && activeStreamThreadId === message.params?.threadId && !activeRequestSocket;
 
       if (message.method === "turn/steer" && !allowOwnerSteer) {
         const idle = !activeStreamSocket && !activeTurns.size && !activeRequestSocket;
@@ -325,6 +344,7 @@ async function main() {
       }
 
       if (
+        (STREAMING_METHODS.has(message.method) && pendingCleanups.has(threadId)) ||
         ((activeTurns.size && !activeStreamSocket) || (activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket)) &&
         !allowInterruptDuringActiveStream
       ) {
@@ -335,6 +355,18 @@ async function main() {
         return;
       }
 
+      staleProbes.delete(socket);
+      workedSockets.add(socket);
+      const turn = activeTurns.get(threadId);
+      if (isInterruptRequest(message) && turn && turn.id === message.params?.turnId) {
+        const interrupt = forwardRequest(message.method, message.params);
+        const cleanup = cleanInterruptedTurn(threadId, turn);
+        interruptedBySocket.set(socket, { threadId, cleanup });
+        // Let the owner's explicit cleanup obtain its result without waiting
+        // behind the interrupt's acknowledgement on this socket.
+        void replyTo(message, interrupt);
+        return;
+      }
       if (allowInterruptDuringActiveStream || allowOwnerSteer) {
         try {
           const result = await forwardRequest(message.method, message.params ?? {});
@@ -363,12 +395,15 @@ async function main() {
         const result = await forwardRequest(message.method, message.params ?? {});
         send(socket, { id: message.id, result });
         if (isStreaming) {
-          const streamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
-          const alreadyCompleted = [...streamThreadIds].some(threadId => completedBeforeResponse.has(JSON.stringify([threadId, result.turn?.id])));
-          if (!alreadyCompleted) {
+          interruptedBySocket.delete(socket);
+          const streamThreadId = result.reviewThreadId ?? threadId;
+          const alreadyCompleted = completedBeforeResponse.has(JSON.stringify([streamThreadId, result.turn?.id]));
+          // Compaction has an empty start response on the existing wire protocol.
+          if (!alreadyCompleted && (result.turn?.status === "inProgress" || message.method === "thread/compact/start")) {
             activeStreamSocket = socket;
-            activeStreamThreadIds = streamThreadIds;
-            if (result.turn?.id) activeTurns.set(result.reviewThreadId ?? message.params.threadId, { id: result.turn.id, owner: socket });
+            activeStreamThreadId = streamThreadId;
+            activeStreamTurnId = result.turn?.id ?? null;
+            if (result.turn?.id) activeTurns.set(streamThreadId, { id: result.turn.id, owner: socket });
             if (socket.destroyed) clearSocketOwnership(socket);
           }
         }
@@ -385,15 +420,23 @@ async function main() {
       }
     }
 
+    async function replyTo(message, response) {
+      try { send(socket, { id: message.id, result: await response }); }
+      catch (error) {
+        send(socket, { id: message.id, error: buildJsonRpcError(error.rpcCode ?? -32000, error.message,
+          error.code ? { transportCode: error.code } : undefined) });
+      }
+    }
+
     socket.on("close", () => {
       sockets.delete(socket);
-      if (!staleProbes.has(socket)) lastBusy = Date.now();
+      if (workedSockets.has(socket)) lastBusy = Date.now();
       clearSocketOwnership(socket);
     });
 
     socket.on("error", () => {
       sockets.delete(socket);
-      if (!staleProbes.has(socket)) lastBusy = Date.now();
+      if (workedSockets.has(socket)) lastBusy = Date.now();
       clearSocketOwnership(socket);
     });
   });
@@ -413,7 +456,8 @@ async function main() {
     }
     const internalRequests = appClient.pending.size > forwardedRequests.size + abandonedRequests.size;
     const ownedOrSettlingTurns = [...activeTurns.values()].some(turn => !turn.expired);
-    const connectedPeers = [...sockets].some(socket => !staleProbes.has(socket));
+    const abandonedRpc = activeRequestSocket?.destroyed && !activeTurns.size;
+    const connectedPeers = [...sockets].some(socket => !staleProbes.has(socket) && (!abandonedRpc || workedSockets.has(socket)));
     if (connectedPeers || ownedOrSettlingTurns || (activeRequestSocket && !activeRequestSocket.destroyed) || internalRequests) lastBusy = Date.now();
     else if (Date.now() - lastBusy >= idleMs) void shutdown(server);
   }, 250);

@@ -72,11 +72,11 @@ const { buildWorkerReport } = await import("../plugins/codex/scripts/lib/worker-
 const { resolveSessionMarkersRoot } = await import("../plugins/codex/scripts/lib/session-markers.mjs");
 const { AGENT_NAMES, pickAgentName } = await import("../plugins/codex/scripts/lib/agent-names.mjs");
 const { splitRawArgumentString } = await import("../plugins/codex/scripts/lib/args.mjs");
-const bridgeScript = new URL("../plugins/codex/scripts/parent-bridge-mcp.mjs", import.meta.url).pathname;
+const bridgeScript = fileURLToPath(new URL("../plugins/codex/scripts/parent-bridge-mcp.mjs", import.meta.url));
 const { spawnOwned } = await import("../plugins/codex/scripts/lib/process.mjs");
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
-const hook = new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url).pathname;
-const brokerScript = new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
+const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
+const brokerScript = fileURLToPath(new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url));
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } };
 function fixture(behavior = "w5-working", options) {
   const dir = makeTempDir(), repo = path.join(dir, "repo"); fs.mkdirSync(repo); initGitRepo(repo); installFakeCodex(dir, behavior, options);

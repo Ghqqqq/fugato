@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import crypto from "node:crypto";
 import test from "node:test";
@@ -8,7 +9,7 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { computerUseSetup, ensureComputerUseApproval, grantComputerAppsForThread, normalCodexHome, readTomlField } from "../plugins/codex/scripts/lib/setup-config.mjs";
 import { acquireConfigLock } from "../plugins/codex/scripts/lib/tool-config.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const USER_FILE = '# user\'s Codex app\n[apps]\nallowed = ["com.google.Chrome", "com.apple.finder", "not a bundle id"]\ndenied = ["com.evil.App"]\n';
 
 // Every fixture owns a temporary user home (the "Codex app" side, read-only)
@@ -217,8 +218,8 @@ test("mirror runs before every task; a per-call --approve-computer-app grant exi
   const rejected = f.call("task", "--continue", granted.jobId, "--approve-computer-app", "com.apple.Notes", "again");
   assert.notEqual(rejected.status, 0);
   const continued = f.json(f.call("task", "--json", "--continue", granted.jobId, "again"));
-  assert.deepEqual(continued.approvedComputerApps, ["com.apple.Notes", "org.mozilla.firefox"]);
-  assert.match(f.state().lastTurnStart.computerUse.session, /com\.apple\.Notes/);
+  assert.deepEqual(continued.approvedComputerApps, []);
+  assert.equal(f.state().lastTurnStart.computerUse.session, null);
   const bad = f.call("task", "--approve-computer-app", "Google Chrome", "investigate");
   assert.notEqual(bad.status, 0); assert.match(bad.stderr, /bundle identifier/); assert.doesNotMatch(bad.stderr, /Google Chrome/);
   assert.deepEqual(f.digest(), f.userHash);

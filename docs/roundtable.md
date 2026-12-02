@@ -111,7 +111,7 @@ validated strictly; inherited or intensity-adjusted efforts clamp to
 `low`..`xhigh`. A saved effort is ignored when the room's model moves the seat
 to the other backend (Codex to Gemini or back).
 
-Use `fugato roundtable start --high-stakes` for [high-stakes work](ultra-codex.md#worker-roles).
+Use `fugato roundtable start --high-stakes` for [high-stakes work](ultra.md#worker-roles).
 It sets every seat's model to `gpt-6.2-astra` except seats with an explicit
 per-room model. Efforts follow the usual room rules. The room snapshots the
 resolved settings and the seat headers refuse `--role` and `--high-stakes`.
@@ -125,10 +125,15 @@ fugato setup --json
 
 Run persona mapping changes separately from other setup changes. The repeatable
 flag validates every id, model and effort before any write; duplicate ids in a
-batch are rejected. Model checks reuse the isolated model catalog: unknown
-names in a fresh catalog fail; a stale or missing catalog produces warnings.
-`fugato models` refreshes/displays available models. Static efforts and additional
-efforts listed in the isolated cache are accepted.
+batch are rejected. Save-time validation is provider-specific: Codex models check
+syntax and Codex's isolated model cache (unknown names or efforts unsupported for
+that model fail when the cache is fresh; a stale or missing cache emits a
+warning, and static efforts plus cached efforts are accepted), while Gemini
+(`gemini-*`) models validate syntax and `low`/`medium`/`high`/`xhigh` effort
+without an Antigravity cache lookup and emit a warning. `fugato models` refreshes
+and displays Codex models (`--backend antigravity` checks advertised Gemini
+models); actual provider support for the selected model and effort is verified at
+launch.
 
 Values live in `<isolated-home>/duet/config.toml`:
 
@@ -142,7 +147,9 @@ effort = "xhigh"
 any previous saved effort for that persona. The final colon separates effort;
 if a model name itself contains colons, include an explicit effort suffix.
 `setup --json` reports `personaModels.<id>.model` and `.effort` as
-`{ value, source }`, where source is `saved` or `built-in`. These are standard
+`{ value, source }`: `model.source` is `saved` (persona or role override),
+`legacy` (inherited legacy tier), `fallback` (Codex fallback for a Gemini-backed
+role), or `built-in`; `effort.source` is `saved` or `built-in`. These are standard
 mapping values; the room's returned members show the resolved intensity.
 Per-room `fugato roundtable start --persona-model id=model[:effort]` overrides the
 saved mapping for that run.
@@ -351,8 +358,8 @@ Closing alone never cancels jobs. Required failing criteria cannot be outvoted.
 
 Members may be Codex or Gemini (see [Antigravity roundtable seats](antigravity.md#roundtable));
 Claude subagents cannot take member seats, and Gemini seats cannot be read-only. There is no
-roundtable token or cost cap. Individual jobs may use existing `--max-minutes`
-or `--max-tokens` limits. The chair ends on acceptance or diagnoses stagnation:
+roundtable token or cost cap. Individual jobs may use `--max-minutes` (Codex or
+Gemini) or `--max-tokens` (Codex only; Gemini refuses token limits). The chair ends on acceptance or diagnoses stagnation:
 two consecutive work boundaries without a new fact, discriminating experiment
 or candidate improvement are a soft stopping signal, not proof of success.
 Intensity and persona mappings are starting points for evaluation; more members

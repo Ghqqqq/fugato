@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 // Short roots keep Unix socket paths below the platform length limit.
 const root = fs.mkdtempSync(path.join(process.platform === "darwin" ? "/private/tmp" : os.tmpdir(), "dt-"));
 for (const key of Object.keys(process.env)) {
-  if (key.startsWith("CODEX_") || ["CLAUDE_PLUGIN_DATA", "CLAUDE_ENV_FILE"].includes(key)) delete process.env[key];
+  if (key.startsWith("CODEX_") || ["CLAUDE_CONFIG_DIR", "CLAUDE_PLUGIN_DATA", "CLAUDE_ENV_FILE"].includes(key)) delete process.env[key];
 }
 Object.assign(process.env, {
   CODEX_COMPANION_TEST_MODE: "1", CODEX_COMPANION_TEST_ROOT: root,
@@ -28,8 +28,8 @@ fs.writeFileSync(
 );
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { if (e.code === "ESRCH") return false; throw e; } };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-after(async () => {
-  const directory = process.env.CODEX_COMPANION_TEST_PROCESSES;
+async function reapProcesses() {
+  const directory = path.join(root, "processes");
   const records = () => fs.existsSync(directory) ? fs.readdirSync(directory).filter(n => n.endsWith(".json")).map(n => JSON.parse(fs.readFileSync(path.join(directory, n)))) : [];
   const survivors = () => records().filter(record => !record.exited && alive(record.pid));
   // Signal only ledger-owned PIDs. Poll process disappearance and include any
@@ -52,4 +52,10 @@ after(async () => {
     } while (Date.now() < deadline);
   }
   assert.deepEqual(survivors().map(record => record.pid), [], "No suite-spawned process may survive teardown");
-});
+}
+after(reapProcesses);
+// A later file-local hook or suite registered after a top-level await can
+// still launch children. Recheck when the event loop drains, before unlinking
+// their ledger. Preserve the root through native replay and file-local cleanup.
+process.on("beforeExit", reapProcesses);
+process.once("exit", () => fs.rmSync(root, { recursive: true, force: true }));

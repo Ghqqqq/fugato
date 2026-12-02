@@ -1,11 +1,12 @@
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 
 const { fixture, fs, path, run, direct, json } = await lifecycleHarness();
-const launcher = new URL("../plugins/codex/bin/fugato", import.meta.url).pathname;
+const launcher = fileURLToPath(new URL("../plugins/codex/bin/fugato", import.meta.url));
 const freshError = "role flags apply to a fresh dispatch; follow-ups keep the recorded model and effort (use --model/--effort to change them)";
 const call = (f, args, input) => run(process.execPath, [launcher, ...args], { env: f.env, cwd: f.repo, input });
 const role = (table, id) => table.roles.find(row => row.id === id);
@@ -217,7 +218,7 @@ test("permission hook resolves saved role backends using the task workspace and 
   fs.mkdirSync(withAgy);
   fs.writeFileSync(path.join(withAgy, "agy"), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
   const env = { ...f.env, PATH: path.dirname(launcher), FUGATO_ANTIGRAVITY_BIN: "./agy" };
-  const hook = new URL("../plugins/codex/scripts/duet-permission-hook.mjs", import.meta.url).pathname;
+  const hook = fileURLToPath(new URL("../plugins/codex/scripts/duet-permission-hook.mjs", import.meta.url));
   const approved = flags => {
     const input = { hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: "default", session_id: f.env.CODEX_COMPANION_SESSION_ID,
       tool_use_id: "tool-a", cwd: f.repo, tool_input: { command: "fugato task " + flags } };

@@ -1577,7 +1577,10 @@ test('native role presets dispatch and persist roles, sandbox ceilings and saved
     assert.equal(f.jobs().length, 2);
     const planned = await f.turn('Continue read-only planning.', 4, false, { agentType: type, permissionMode: 'plan' });
     assert.equal(planned.status, 'completed');
-    assert.equal(f.jobs().find(job => job.id === planned.jobId).request.sandbox, 'read-only');
+    const plannedJob = f.jobs().find(job => job.id === planned.jobId);
+    assert.equal(plannedJob.sandbox, 'read-only');
+    assert.equal(plannedJob.request.sandbox, sandbox);
+    assert.equal(plannedJob.request.turnSandbox, 'read-only');
   }
 });
 
@@ -3001,7 +3004,8 @@ test('native question and blocker displays neutralize controls without changing 
   assert.ok(questions.length > 0);
   assert.ok(questions.every(text => !/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(text)));
   const question = await renderQuestion();
-  assert.ok(question.includes('? asks Claude · MARK ]marker TAIL'), JSON.stringify(question));
+  // Whole OSC sequences (ESC ] ... BEL) are removed, including their payload.
+  assert.ok(question.includes('? asks Claude · MARK TAIL'), JSON.stringify(question));
   assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(question), false);
   assert.equal(f.jobs()[0].pendingQuestion.text, raw);
   const report = { status: 'blocked', worker: 'native-worker', jobId: asked.jobId, summary: raw,
@@ -3011,7 +3015,7 @@ test('native question and blocker displays neutralize controls without changing 
   const markdown = renderLeaves(await f.invoke('ui.render', { component: 'AssistantMessage', props: { text: serialized } },
     async e => ({ type: 'Engine', props: { text: e.props.text } }))).join('');
   assert.ok(markdown.includes('  changed   src/shared.mjs'));
-  assert.ok(markdown.includes('  blocker   MARK ]marker TAIL: MARK ]marker TAIL'));
+  assert.ok(markdown.includes('  blocker   MARK TAIL: MARK TAIL'), JSON.stringify(markdown));
   assert.ok(!markdown.includes(report.changedFilesNote));
   assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(markdown), false);
   assert.equal(report.blockers[0].code, raw);
@@ -3139,8 +3143,8 @@ test('native headers project flags, preserve ordinary briefs and reject malforme
   assert.equal(followup.status, 'completed');
   const continued = f.jobs().find(job => job.id === followup.jobId);
   assert.equal(continued.threadId, first.threadId);
-  assert.deepEqual(Object.fromEntries(['sandbox', 'effort', 'prompt'].map(key => [key, continued.request[key]])),
-    { sandbox: 'read-only', effort: 'low', prompt: brief });
+  assert.deepEqual(Object.fromEntries(['sandbox', 'turnSandbox', 'effort', 'prompt'].map(key => [key, continued.request[key]])),
+    { sandbox: 'read-only', turnSandbox: undefined, effort: 'low', prompt: brief });
   assert.equal(f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').at(-1).request.input, brief);
   const ordinary = "Fugato's native adapter needs review.\nDUET:--sandbox read-only\n";
   assert.equal((await f.turn(ordinary, 3)).status, 'completed');
@@ -3300,7 +3304,7 @@ test('DUET first-line flags and fork carry captured instructions to the imported
   invalid.reload();
   const corrected = await invalid.turn('Corrected foreground plan.', 3, false, { background: false, permissionMode: 'plan' });
   assert.equal(corrected.status, 'completed');
-  assert.equal(setting(tasks().at(-1).request, '--sandbox'), 'read-only');
+  assert.equal(setting(tasks().at(-1).request, '--turn-sandbox'), 'read-only');
   assert.equal(setting(tasks().at(-1).request, '--effort'), 'high');
   assert.equal(invalid.jobs()[0].request.effort, 'high');
   const foreground = invalid.capture.events.filter(e => e.event === 'turn.step').at(-1);
@@ -3331,7 +3335,7 @@ test('DUET first-line flags and fork carry captured instructions to the imported
   const noticeCount = invalid.capture.notices.length;
   const planned = await invalid.turn('DUET: --effort low\nContinue planning.', 8, false, { permissionMode: 'plan', effort: 'high' });
   assert.equal(planned.status, 'completed');
-  assert.equal(setting(tasks().at(-1).request, '--sandbox'), 'read-only');
+  assert.equal(setting(tasks().at(-1).request, '--turn-sandbox'), 'read-only');
   assert.equal(setting(tasks().at(-1).request, '--effort'), 'low');
   assert.equal(invalid.jobs().find(job => job.id === planned.jobId).request.effort, 'low');
   assert.deepEqual(planned.usage, usage);
@@ -3392,7 +3396,9 @@ test('DUET first-line flags and fork carry captured instructions to the imported
   assert.equal(planFirst.capture.processes.length, 0);
   planFirst.reload();
   assert.equal((await planFirst.turn('Corrected first plan.', 2, false, { permissionMode: 'plan' })).status, 'completed');
-  assert.equal(planFirst.jobs()[0].request.sandbox, 'read-only');
+  assert.equal(planFirst.jobs()[0].sandbox, 'read-only');
+  assert.equal(planFirst.jobs()[0].request.sandbox, 'danger-full-access');
+  assert.equal(planFirst.jobs()[0].request.turnSandbox, 'read-only');
 
   // Opt-in permission mapping captures host context before parsing --cwd,
   // reapplies on resume, and refuses an already-live turn under a new mode.
@@ -3455,7 +3461,9 @@ test('DUET first-line flags and fork carry captured instructions to the imported
     } else {
       assert.equal(report.status, 'completed');
       const job = binding.jobs().find(job => job.id === report.jobId);
-      assert.equal(job.request.sandbox, 'read-only');
+      assert.equal(job.sandbox, 'read-only');
+      assert.equal(job.request.sandbox, 'danger-full-access');
+      assert.equal(job.request.turnSandbox, 'read-only');
       assert.equal(job.request.effort, 'high');
     }
   }
@@ -3474,6 +3482,7 @@ test('DUET first-line flags and fork carry captured instructions to the imported
     name: 'guard-only', permissionMode: 'plan', prompt: 'Never reach a model.' }, async () => {
     hostReturned = true; return { agentId: 'native-agent' };
   });
+  // NATIVE-2 persists a generation fence before the first turn can arrive.
   assert.deepEqual(storeCalls, [{ method: 'set', afterHost: true }]);
   const guard = guardOnly.readStore()['native:binding-failed:v1:native-session:native-agent'];
   guardOnly.reload();
@@ -3674,8 +3683,8 @@ async function nativeStability() {
   const step = (f, id, turnId) => f.invoke('turn.step', { agentId: id, turnId, index: 0 }, async function* () {
     assert.fail('Native stability probe reached the model');
   }).then(value => JSON.parse(value.answer));
-  const spawnAgent = (f, id) => f.invoke('agent.spawn', { subagentType: AGENT_TYPE,
-    tool_use_id: `spawn-${id}`, permissionMode: 'default', name: id }, async () => ({ agentId: id }));
+  const spawnAgent = (f, id, resume = false) => f.invoke('agent.spawn', { subagentType: AGENT_TYPE,
+    tool_use_id: `spawn-${id}`, permissionMode: 'default', name: id, ...(resume ? { resume: { agentId: id } } : {}) }, async () => ({ agentId: id }));
   const host = () => {
     const f = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true }), owner = deferred();
     let job, launches = 0, consumed = 0, closed = 0;
@@ -3945,7 +3954,7 @@ async function nativeStability() {
         interruptionReason: full ? 'x'.repeat(524288) : 'owner_stopped' });
       return { ...result, stdout: JSON.stringify(value) };
     };
-    await spawnAgent(f, 'native-agent');
+    await spawnAgent(f, 'native-agent', true);
     const admission = start(f, 'native-agent', 'Keep the cancellation.', 'turn-2');
     await entered.promise;
     await f.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
@@ -4896,41 +4905,63 @@ function normalizeCapture(capture) {
 }
 
 async function replayCaptures() {
-  if (captures.length === 8) {
-    const source = '// Generated by native-integration.mjs from the real companion + fake Codex. Do not hand-edit.\n' +
-      `export const captures = ${JSON.stringify(captures, null, 2)};\n`;
-    const root = fs.mkdtempSync(path.join(suiteRoot, 'native-replay-'));
-    try {
-      const copy = `${root}/plugins/codex`;
-      fs.mkdirSync(`${copy}/.claude-plugin`, { recursive: true });
-      fs.mkdirSync(`${copy}/tests`);
-      fs.copyFileSync(`${plugin}/.claude-plugin/plugin.json`, `${copy}/.claude-plugin/plugin.json`);
-      fs.cpSync(`${plugin}/types`, `${copy}/types`, { recursive: true });
-      fs.cpSync(`${plugin}/hooks`, `${copy}/hooks`, { recursive: true });
-      fs.cpSync(`${plugin}/scripts/lib`, `${copy}/scripts/lib`, { recursive: true });
-      fs.copyFileSync(`${plugin}/tests/native-agent.test.ts`, `${copy}/tests/native-agent.test.ts`);
-      fs.writeFileSync(`${copy}/tests/native-captures.mjs`, source);
-      // Replay the fresh captures through Claude's hook engine before updating
-      // or comparing against the committed capture artifact.
-      const replay = spawnSync('claude', ['plugin', 'test', copy], { encoding: 'utf8', timeout: 60000 });
-      assert.equal(replay.status, 0, replay.error?.message || `${replay.stdout}\n${replay.stderr}`);
-      const committedUrl = new URL('./native-captures.mjs', import.meta.url);
-      if (process.env.UPDATE_NATIVE_CAPTURES === '1') {
-        fs.writeFileSync(committedUrl, source);
-      } else {
-        const { captures: committed } = await import(`${committedUrl.href}?check=${Date.now()}`);
-        const driftMessage = 'Committed plugins/codex/tests/native-captures.mjs drifted from fresh captures. Rerun with UPDATE_NATIVE_CAPTURES=1 npm run test:native to update it.';
-        assert.equal(captures.length, committed.length, driftMessage);
-        for (let index = 0; index < captures.length; index++) {
-          assert.deepEqual(
-            normalizeCapture(captures[index]),
-            normalizeCapture(committed[index]),
-            `Capture ${index + 1} (${captures[index].behavior}): ${driftMessage}`
-          );
-        }
-      }
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  const filtered = process.execArgv.some(arg => /^(?:--test-(?:name-pattern|skip-pattern)(?:=|$)|--test-only$)/.test(arg));
+  if (filtered) {
+    assert.notEqual(process.env.UPDATE_NATIVE_CAPTURES, '1', 'Updating native captures requires an unfiltered run');
+    console.log('Filtered native run: capture replay and drift comparison require the full suite.');
+    return;
   }
+
+  // Several scenarios share a fake behavior. Identify the opening prompt or
+  // header as well (the readiness scenario starts with prompt.compose).
+  const scenarios = captures.map(({ behavior, events }) => {
+    const prompt = events.find(event => event.input?.prompt)?.input.prompt;
+    return [behavior, prompt?.match(/^DUET: --[\w-]+/)?.[0] ?? prompt ?? events[0]?.event];
+  });
+  assert.deepEqual(scenarios, [
+    ['slow-recovery-task', 'Perform the first fake assignment.'],
+    ['parent-question-sequence', 'Ask the fake parent a question.'],
+    ['interruptible-slow-task', 'Run until stopped.'],
+    ['review-ok', 'Dispatch exactly once.'],
+    ['review-ok', 'DUET: --fork'],
+    ['review-ok', 'DUET: --approve-browser-origin'],
+    ['review-ok', 'DUET: --unsupported'],
+    ['review-ok', 'prompt.compose'],
+  ], 'Full native run must capture each replay scenario once in replay order');
+
+  const source = '// Generated by native-integration.mjs from the real companion + fake Codex. Do not hand-edit.\n' +
+    `export const captures = ${JSON.stringify(captures, null, 2)};\n`;
+  const root = fs.mkdtempSync(path.join(suiteRoot, 'native-replay-'));
+  try {
+    const copy = `${root}/plugins/codex`;
+    fs.mkdirSync(`${copy}/.claude-plugin`, { recursive: true });
+    fs.mkdirSync(`${copy}/tests`);
+    fs.copyFileSync(`${plugin}/.claude-plugin/plugin.json`, `${copy}/.claude-plugin/plugin.json`);
+    fs.cpSync(`${plugin}/types`, `${copy}/types`, { recursive: true });
+    fs.cpSync(`${plugin}/hooks`, `${copy}/hooks`, { recursive: true });
+    fs.cpSync(`${plugin}/scripts/lib`, `${copy}/scripts/lib`, { recursive: true });
+    fs.copyFileSync(`${plugin}/tests/native-agent.test.ts`, `${copy}/tests/native-agent.test.ts`);
+    fs.writeFileSync(`${copy}/tests/native-captures.mjs`, source);
+    // Replay the fresh captures through Claude's hook engine before updating
+    // or comparing against the committed capture artifact.
+    const replay = spawnSync('claude', ['plugin', 'test', copy], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(replay.status, 0, replay.error?.message || `${replay.stdout}\n${replay.stderr}`);
+    const committedUrl = new URL('./native-captures.mjs', import.meta.url);
+    if (process.env.UPDATE_NATIVE_CAPTURES === '1') {
+      fs.writeFileSync(committedUrl, source);
+    } else {
+      const { captures: committed } = await import(`${committedUrl.href}?check=${Date.now()}`);
+      const driftMessage = 'Committed plugins/codex/tests/native-captures.mjs drifted from fresh captures. Rerun with UPDATE_NATIVE_CAPTURES=1 npm run test:native to update it.';
+      assert.equal(captures.length, committed.length, driftMessage);
+      for (let index = 0; index < captures.length; index++) {
+        assert.deepEqual(
+          normalizeCapture(captures[index]),
+          normalizeCapture(committed[index]),
+          `Capture ${index + 1} (${captures[index].behavior}): ${driftMessage}`
+        );
+      }
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
 async function cleanupFixtures() {

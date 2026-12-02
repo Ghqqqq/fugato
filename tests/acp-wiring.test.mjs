@@ -112,6 +112,70 @@ test("built-in edit_file cards warn on ambiguous and missing targets but stay pa
   assert.match(editAmbiguityWarning({ name: "edit_file", kind: "edit", rawInput: { Path: path.join(f.dir, "repo-link", "t.txt"), Target: "alpha", Replacement: "x" } }, f.repo), /^AMBIGUOUS: /);
 });
 
+function startBridge(t, { cwd, env, timeoutMs = 15_000 }) {
+  const child = spawn(process.execPath, [bridgeScript], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const pending = new Map();
+  let nextId = 1;
+  let closedError = null;
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const failAll = error => {
+    if (closedError) return;
+    closedError = error;
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  };
+  const closed = new Promise(resolve => child.once("close", resolve));
+  child.once("exit", (code, signal) => failAll(new Error(`Bridge exited (${signal ?? code})${stderr ? `: ${stderr.trim()}` : ""}`)));
+  child.once("error", error => failAll(error));
+  child.stdin.on("error", error => failAll(error));
+  const reader = createInterface({ input: child.stdout });
+  reader.on("line", line => {
+    let msg;
+    try { msg = JSON.parse(line); }
+    catch (error) { failAll(error); return; }
+    const waiter = pending.get(msg.id);
+    if (waiter) { pending.delete(msg.id); waiter.resolve(msg); }
+  });
+  reader.once("close", () => failAll(new Error("Bridge closed stdout before replying")));
+  const withinDeadline = (promise, label) => {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+    });
+    return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+  };
+  let teardownPromise = null;
+  const close = () => {
+    if (teardownPromise) return teardownPromise;
+    teardownPromise = (async () => {
+      reader.close();
+      try { child.stdin.end(); } catch {}
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+      await withinDeadline(closed, "bridge close");
+    })();
+    return teardownPromise;
+  };
+  t.after(async () => { await close(); });
+  const request = (method, params = {}) => new Promise((resolve, reject) => {
+    if (closedError) { reject(closedError); return; }
+    const id = nextId++;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`Timed out waiting for ${method}`));
+    }, timeoutMs);
+    pending.set(id, {
+      resolve: msg => { clearTimeout(timer); resolve(msg); },
+      reject: error => { clearTimeout(timer); reject(error); }
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+  });
+  return { child, request, close };
+}
+
 test("bridge workspace_edit/workspace_write edit inside the worktree, record fileChange activity and bridgeTouchedFiles", async t => {
   const f = fixture("acp-wiring-bridge-");
   fs.writeFileSync(path.join(f.repo, "app.txt"), "one\ntwo\n");
@@ -121,30 +185,30 @@ test("bridge workspace_edit/workspace_write edit inside the worktree, record fil
   process.env.CODEX_COMPANION_HOME = f.isolated;
   t.after(() => { if (previous === undefined) delete process.env.CODEX_COMPANION_HOME; else process.env.CODEX_COMPANION_HOME = previous; });
   upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
-  const child = spawn(process.execPath, [bridgeScript], { cwd: f.repo, stdio: ["pipe", "pipe", "pipe"], env: { ...f.env,
+  const bridge = startBridge(t, { cwd: f.repo, env: { ...f.env,
     [PARENT_BRIDGE_ENV.cwd]: f.repo, [PARENT_BRIDGE_ENV.jobId]: job.id, CODEX_COMPANION_BRIDGE_BACKEND: "antigravity", CODEX_COMPANION_BRIDGE_EXEC_CWD: f.repo } });
-  t.after(() => { try { child.kill("SIGKILL"); } catch {} });
-  const pending = new Map(); let nextId = 1;
-  createInterface({ input: child.stdout }).on("line", line => { const msg = JSON.parse(line); pending.get(msg.id)?.(msg); pending.delete(msg.id); });
-  const request = (method, params) => new Promise(resolve => { const id = nextId++; pending.set(id, resolve); child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`); });
-  const call = async (name, args) => (await request("tools/call", { name, arguments: args })).result;
+  const call = async (name, args) => (await bridge.request("tools/call", { name, arguments: args })).result;
 
-  const names = (await request("tools/list", {})).result.tools.map(tool => tool.name);
-  assert.ok(names.includes("workspace_edit") && names.includes("workspace_write"));
-  const edited = await call("workspace_edit", { path: "app.txt", target: "two", replacement: "TWO" });
-  assert.equal(edited.isError, false, edited.content[0].text);
-  assert.equal(fs.readFileSync(path.join(f.repo, "app.txt"), "utf8"), "one\nTWO\n");
-  const created = await call("workspace_write", { path: "src/new.txt", content: "a\nb\n" });
-  assert.equal(created.isError, false, created.content[0].text);
-  const escaped = await call("workspace_write", { path: "../outside/x.txt", content: "no" });
-  assert.equal(escaped.isError, true);
-  assert.equal(fs.existsSync(path.join(f.outside, "x.txt")), false);
+  try {
+    const names = (await bridge.request("tools/list", {})).result.tools.map(tool => tool.name);
+    assert.ok(names.includes("workspace_edit") && names.includes("workspace_write"));
+    const edited = await call("workspace_edit", { path: "app.txt", target: "two", replacement: "TWO" });
+    assert.equal(edited.isError, false, edited.content[0].text);
+    assert.equal(fs.readFileSync(path.join(f.repo, "app.txt"), "utf8"), "one\nTWO\n");
+    const created = await call("workspace_write", { path: "src/new.txt", content: "a\nb\n" });
+    assert.equal(created.isError, false, created.content[0].text);
+    const escaped = await call("workspace_write", { path: "../outside/x.txt", content: "no" });
+    assert.equal(escaped.isError, true);
+    assert.equal(fs.existsSync(path.join(f.outside, "x.txt")), false);
 
-  const stored = readJobFile(resolveJobFile(f.repo, job.id));
-  assert.deepEqual(stored.bridgeTouchedFiles, ["app.txt", "src/new.txt"]);
-  const changes = stored.activity.filter(event => event.type === "fileChange");
-  assert.deepEqual(changes.map(({ path: file, kind, added, removed }) => ({ file, kind, added, removed })),
-    [{ file: "app.txt", kind: "update", added: 1, removed: 1 }, { file: "src/new.txt", kind: "add", added: 2, removed: 0 }]);
+    const stored = readJobFile(resolveJobFile(f.repo, job.id));
+    assert.deepEqual(stored.bridgeTouchedFiles, ["app.txt", "src/new.txt"]);
+    const changes = stored.activity.filter(event => event.type === "fileChange");
+    assert.deepEqual(changes.map(({ path: file, kind, added, removed }) => ({ file, kind, added, removed })),
+      [{ file: "app.txt", kind: "update", added: 1, removed: 1 }, { file: "src/new.txt", kind: "add", added: 2, removed: 0 }]);
+  } finally {
+    await bridge.close();
+  }
 });
 
 function agyFixture(t, behavior) {

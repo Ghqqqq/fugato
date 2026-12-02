@@ -40,6 +40,20 @@ function pidExists(pid) {
   catch (error) { return error.code !== "ESRCH"; }
 }
 
+/** Probes a POSIX process group without authorizing any signal. */
+function processGroupExists(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  try { process.kill(-pid, 0); return true; }
+  catch (error) {
+    if (error.code === "ESRCH") return false;
+    // EPERM means that a member exists but is not signalable by this user.
+    if (error.code === "EPERM") return true;
+    // Test doubles and platform-specific probes can report an unclassified
+    // failure. Fail closed for both liveness and signalling.
+    return false;
+  }
+}
+
 /** @type {import("node:child_process").SpawnSyncOptionsWithStringEncoding} */
 const INSPECT_OPTIONS = { encoding: "utf8", timeout: 1000, windowsHide: true };
 const LSTART_PATTERN = /^\w{3}\s+\w{3}\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4}$/;
@@ -126,43 +140,89 @@ function processIdentity(job) {
   }
   if (!command) return pidExists(pid) ? "unknown" : "absent";
   const executable = job.acpExecutable ?? acpExecutable(job.request?.cwd ?? job.workspaceRoot ?? process.cwd());
-  if (!matchesInvocation(command, executable)) return "reused";
+  const matches = matchesInvocation(command, executable);
+  // A Windows shim launches a separate process. It cannot exec a new image
+  // in place like a POSIX launcher.
+  if (process.platform === "win32" && !matches && !job.acpProcessStart) return "reused";
   if (typeof job.acpProcessStart === "string" && job.acpProcessStart) {
     const start = currentStart !== undefined ? currentStart : processStartIdentity(pid);
     if (!start) return "unknown";
-    return start === job.acpProcessStart ? "owned" : "reused";
+    if (start !== job.acpProcessStart) return "reused";
+    if (matches || start.startsWith("linux:")) return "owned";
+    // An exec launcher can change argv in place. A coarse ps timestamp
+    // alone cannot distinguish that case from same-second PID reuse.
+    return "unknown";
   }
   const observation = job.acpProcessRecordedAt ?? job.turnSubmission?.at;
   const recordedAt = typeof observation === "string" ? Date.parse(observation) : NaN;
   if (!Number.isFinite(startedAt) || !Number.isFinite(recordedAt)) return "unknown";
   const windows = process.platform === "win32";
   const cutoff = windows ? recordedAt : Math.floor(recordedAt / 1000) * 1000;
-  if (startedAt !== cutoff) return startedAt < cutoff ? "owned" : "reused";
+  if (startedAt > cutoff) return "reused";
+  if (!matches) return "unknown";
+  if (startedAt < cutoff) return "owned";
   // ps rounds to seconds. If the registered child survived into a later
   // submission second, a replacement could not have been born in this one.
   const submittedAt = job.turnSubmission?.at;
   return !windows && typeof submittedAt === "string" && Date.parse(submittedAt) >= cutoff + 1000 ? "owned" : "unknown";
 }
 
-const gone = identity => identity === "absent" || identity === "reused";
-export const acpProcessGone = job => job.acpProcessExited === true || gone(processIdentity(job));
+/** Confirms the historical PGID is safe to signal after leader reuse or exit. */
+function canSignalRecordedGroup(job, identity) {
+  if (process.platform === "win32" || job.acpProcessGroup !== true) return false;
+  const pid = job.acpProcessPid;
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  if (!pidExists(pid)) return true;
+  const pgid = currentProcessGroupId(pid);
+  if (pgid === null) return false;
+  // A reused PID in another process group cannot own the recorded group. The
+  // group probe below then remains safe to signal by its historical PGID.
+  if (pgid !== pid) return true;
+  // A process that now leads the same numeric group is exactly the dangerous
+  // PID-reuse case. Require the recorded start identity before killpg.
+  return identity === "owned" && (!job.acpProcessStart || processStartIdentity(pid) === job.acpProcessStart);
+}
+
+function currentProcessGroupId(pid) {
+  const result = spawnSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "pgid=,stat=,lstart=,args="],
+    { ...INSPECT_OPTIONS, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } });
+  const row = !result.error && result.status === 0 && typeof result.stdout === "string" &&
+    /^\s*(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s+(.+?)\s*$/.exec(result.stdout);
+  return row ? Number(row[1]) : null;
+}
+
+export function acpProcessGone(job) {
+  if (job.acpTreeCleanupUnconfirmed) return false;
+  const identity = processIdentity(job);
+  // POSIX cannot reuse a PGID while its old members remain. A reused leader
+  // that now owns the recorded numeric PGID therefore proves the old group is
+  // gone, even when kill(-pgid, 0) sees the replacement process.
+  if (process.platform !== "win32" && identity === "reused" && currentProcessGroupId(job.acpProcessPid) === job.acpProcessPid) return true;
+  if (process.platform !== "win32" && job.acpProcessGroup === true && processGroupExists(job.acpProcessPid)) return false;
+  if (job.acpProcessExited === true) return true;
+  return identity === "absent" || identity === "reused";
+}
 
 export async function stopOrphanedAcpGroup(job) {
-  if (job.acpProcessExited || job.acpProcessGroup !== true || processIdentity(job) !== "owned") return;
+  if (job.acpTreeCleanupUnconfirmed || job.acpProcessGroup !== true) return;
+  const identity = processIdentity(job);
+  if (!job.acpProcessExited && !["owned", "absent", "reused"].includes(identity)) return;
   const pid = job.acpProcessPid;
   if (process.platform === "win32") {
     terminateProcessTree(pid);
   } else {
+    // An owned live leader proves that its own group exists. Reused or absent
+    // leaders require an explicit historical-PGID liveness probe first.
+    if ((identity !== "owned" && !processGroupExists(pid)) || !canSignalRecordedGroup(job, identity)) return;
     const signalGroup = signal => {
       try { process.kill(-pid, signal); }
       catch (error) { if (error.code !== "ESRCH") throw error; }
     };
     signalGroup("SIGTERM");
     await delay(200);
-    // The verified group's descendants can outlive its leader. While they
-    // hold that PGID it cannot be reassigned. Never escalate on a reused PID.
-    const identity = processIdentity(job);
-    if (identity === "owned" || identity === "absent") signalGroup("SIGKILL");
+    // Recheck both group liveness and its current leader before escalation.
+    const afterIdentity = processIdentity(job);
+    if ((identity === "owned" || processGroupExists(pid)) && canSignalRecordedGroup(job, afterIdentity)) signalGroup("SIGKILL");
   }
   for (const deadline = Date.now() + 1000; Date.now() < deadline && !acpProcessGone(job);) await delay(50);
 }

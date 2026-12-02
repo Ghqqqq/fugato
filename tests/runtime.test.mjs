@@ -635,6 +635,8 @@ test("session transcript records preserve instruction snapshots and share Sessio
   assert.equal(readClaudeTranscript("other", f.env), f.source);
   start();
   const cutoff = Date.now() - 1000;
+  const recent = new Date(cutoff + 1000);
+  fs.utimesSync(claudeSnapshotFile("other", f.env), recent, recent);
   fs.utimesSync(file, new Date(cutoff - 1000), new Date(cutoff - 1000));
   const plan = planClaudeSnapshots(cutoff, { env: f.env });
   assert.deepEqual(plan.errors, []); assert.deepEqual(plan.snapshots.map(item => item.path), [file]);
@@ -1328,7 +1330,7 @@ test("human blocked rendering from the full report preserves summary and identif
 test("human review and result displays neutralize controls while artifacts and JSON retain worker text", async () => {
   const render = await import("../plugins/codex/scripts/lib/render.mjs");
   const raw = "MARK\x1b[2K\x1b]marker\x07\x85\u202e\r\n\tTAIL";
-  const clean = "MARK ]marker    \n\tTAIL";
+  const clean = "MARK   \n\tTAIL";
   const meta = { reviewLabel: "Review", targetLabel: "fixture", reasoningSummary: [raw] };
   const review = { verdict: "approve", summary: raw, findings: [{ severity: "low", title: raw,
     body: raw, file: raw, line_start: 1, line_end: 1, confidence: 1, recommendation: raw }], next_steps: [raw] };
@@ -1639,7 +1641,7 @@ test("stop hook blocks on findings once and skips review when stop_hook_active i
       })
     });
     assert.equal(allowed.status, 0, allowed.stderr);
-    assert.equal(allowed.stdout.trim(), "");
+    assert.deepEqual(JSON.parse(allowed.stdout), { systemMessage: "A Codex stop-time review already ran for this turn. Changes made afterwards are not re-reviewed automatically. Run /fugato:review --wait to review them." });
     assert.deepEqual(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")), fakeState,
       "stop-hook continuation must not start another Codex review turn");
     assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8")).jobs, jobsBefore,
@@ -1673,8 +1675,7 @@ test("stop hook skips clean workspaces and active writers from any session witho
     input: JSON.stringify({ cwd: repo, session_id: "sess-current" }) });
   const clean = stop();
   assert.equal(clean.status, 0, clean.stderr);
-  assert.equal(clean.stdout, "");
-  assert.match(clean.stderr, /no (?:workspace )?changes/i);
+  assert.deepEqual(JSON.parse(clean.stdout), { systemMessage: "Skipping Codex stop-time review: no workspace changes." });
   assert.equal(fs.existsSync(fixtureStatePath(binDir)), false);
 
   const { repo: outer } = runtimeFixture(), { repo: inner } = runtimeFixture();
@@ -1700,8 +1701,7 @@ test("stop hook skips clean workspaces and active writers from any session witho
     sessionId: "sess-other", sandbox: "workspace-write", pid: process.pid });
   const writing = stop();
   assert.equal(writing.status, 0, writing.stderr);
-  assert.equal(writing.stdout, "");
-  assert.match(writing.stderr, /writer-other-session/);
+  assert.deepEqual(JSON.parse(writing.stdout), { systemMessage: "Skipping Codex stop-time review: writable task writer-other-session is still running in this workspace." });
   assert.deepEqual(JSON.parse(fs.readFileSync(fixtureStatePath(binDir), "utf8")), afterNested);
 
   upsertJob(repo, { id: "writer-other-session", status: "completed", pid: null, result: { turnEnded: true } });
@@ -1715,9 +1715,9 @@ test("stop hook skips clean workspaces and active writers from any session witho
   upsertJob(repo, { ...unresolved, result: undefined });
   writeJobFile(repo, unresolved.id, unresolved);
   const stillWriting = stop();
-  assert.deepEqual({ staleReview: JSON.parse(stale.stdout || "null")?.decision, unresolvedOutput: stillWriting.stdout,
-    unresolvedWriter: stillWriting.stderr.includes(unresolved.id) },
-  { staleReview: "block", unresolvedOutput: "", unresolvedWriter: true }, "stale launch records allow review while an unresolved writable turn defers it");
+  assert.deepEqual({ staleReview: JSON.parse(stale.stdout || "null")?.decision, unresolvedOutput: Object.keys(JSON.parse(stillWriting.stdout)),
+    unresolvedWriter: JSON.parse(stillWriting.stdout).systemMessage.includes(unresolved.id) },
+  { staleReview: "block", unresolvedOutput: ["systemMessage"], unresolvedWriter: true }, "stale launch records allow review while an unresolved writable turn defers it");
   upsertJob(repo, { id: unresolved.id, recovered: true });
   writeJobFile(repo, unresolved.id, { ...unresolved, recovered: true });
   upsertJob(repo, { id: "writer-stale", status: "completed", result: { turnEnded: true } });
@@ -1746,10 +1746,10 @@ test("stop gate protects accepted handleless writers only within their owner lea
   const legacy = stop();
   updateJob(repo, legacyWriter.id, () => ({ leaseExpiresAt: now - 1 }));
   const expired = stop();
-  assert.deepEqual({ exits: [leased.status, legacy.status, expired.status], leased: leased.stdout,
-    leasedWriter: leased.stderr.includes("task accepted-writer"), legacy: legacy.stdout,
-    legacyWriter: legacy.stderr.includes("task legacy-accepted-writer"), expired: JSON.parse(expired.stdout || "null")?.decision },
-  { exits: [0, 0, 0], leased: "", leasedWriter: true, legacy: "", legacyWriter: true, expired: "block" });
+  assert.deepEqual({ exits: [leased.status, legacy.status, expired.status], leased: Object.keys(JSON.parse(leased.stdout)),
+    leasedWriter: JSON.parse(leased.stdout).systemMessage.includes("task accepted-writer"), legacy: Object.keys(JSON.parse(legacy.stdout)),
+    legacyWriter: JSON.parse(legacy.stdout).systemMessage.includes("task legacy-accepted-writer"), expired: JSON.parse(expired.stdout || "null")?.decision },
+  { exits: [0, 0, 0], leased: ["systemMessage"], leasedWriter: true, legacy: ["systemMessage"], legacyWriter: true, expired: "block" });
 });
 
 test("stop gate reads recent writable completed records without scanning old or read-only history", () => {
@@ -1778,9 +1778,9 @@ test("stop gate reads recent writable completed records without scanning old or 
     process.on("exit", () => fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify(reads)));
   `);
   const result = run(process.execPath, ["--import", preload, STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo }) });
-  assert.deepEqual({ exit: result.status, output: result.stdout, writer: result.stderr.includes("task inferred-writer"),
+  assert.deepEqual({ exit: result.status, output: Object.keys(JSON.parse(result.stdout)), writer: JSON.parse(result.stdout).systemMessage.includes("task inferred-writer"),
     reads: JSON.parse(fs.readFileSync(capture, "utf8")), reviewed: fs.existsSync(fixtureStatePath(binDir)) },
-  { exit: 0, output: "", writer: true, reads: ["unreadable-writer.json", "inferred-writer.json"], reviewed: false });
+  { exit: 0, output: ["systemMessage"], writer: true, reads: ["unreadable-writer.json", "inferred-writer.json"], reviewed: false });
 });
 
 test("stop gate reviews when clean index metadata exceeds the limit", () => {
@@ -1870,8 +1870,11 @@ test("stop hook allows clean, disabled, unavailable and failed reviews", () => {
       env: { ...env, CODEX_COMPANION_SESSION_ID: "sess-current" },
       input: JSON.stringify({ cwd: repo, stop_hook_active: false }) });
     assert.equal(result.status, 0, `${behavior}: ${result.stderr}`);
-    assert.equal(result.stdout.trim(), "", `${behavior}: technical failures cannot block a stop`);
-    if (options.failure) assert.ok(result.stderr.trim().length);
+    if (options.disabled || options.unavailable || options.failure) {
+      const note = JSON.parse(result.stdout);
+      assert.deepEqual(Object.keys(note), ["systemMessage"], `${behavior}: technical failures cannot block a stop`);
+      assert.ok(note.systemMessage.trim().length);
+    } else assert.equal(result.stdout, "");
   }
 });
 
@@ -1906,8 +1909,9 @@ test("stop review reserves exit time from process start across backward clock st
   const result = run(process.execPath, ["--import", preload, STOP_HOOK], { cwd: repo, env,
     input: JSON.stringify({ cwd: repo }) });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "");
-  assert.match(result.stderr, /timed out/);
+  const note = JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(note), ["systemMessage"]);
+  assert.match(note.systemMessage, /timed out/);
   const recorded = JSON.parse(fs.readFileSync(capture, "utf8"));
   assert.equal(recorded.elapsed, 4000);
   assert.equal(recorded.timeout, 900000 - 30000 - recorded.elapsed);

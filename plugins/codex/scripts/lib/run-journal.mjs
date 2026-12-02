@@ -150,6 +150,8 @@ function activeRun(sessionId, env) {
 export function readActiveRun(cwd, sessionId, env = process.env) {
   try { return activeRun(sessionId, env); } catch { return null; }
 }
+// Lock ordering: sessionsDir -> run stateDir (journal lock) -> workspace state lock.
+// Never acquire a journal lock while holding a workspace state lock.
 function locked(stateDir, env, action, create = false) {
   directory(stateDir, env, create);
   return withJournalLock(stateDir, action);
@@ -296,6 +298,7 @@ export function addEntry(cwd, sessionId, type, input, runId, env = process.env) 
       for (const jobId of data.resolves) {
         if (!known.has(jobId)) throw new Error(`Unknown resolves jobId in run ${runId}: ${jobId}.`);
       }
+      if (!known.has(data.jobId)) throw new Error(`A verdict with resolves requires a started issuing job in run ${runId}: ${data.jobId}.`);
     }
     append(stateDir, runId, type, data);
     return { runId, type };
@@ -549,7 +552,7 @@ function viewAt(stateDir, runId, rows, env, reports) {
   return { runId, directory: runDir(stateDir, runId), goal: rows[0].goal, criteria, withdrawnCriteria, jobs: linked, decisions,
     ...(activityCounts.size ? { activityCounts: [...activityCounts.values()] } : {}),
     openItems: linked.filter(job => ((!job.latestVerdict && job.purpose !== "roundtable") || ["REWORK", "REASSIGN"].includes(job.latestVerdict?.verdict)) && !resolved.has(job.jobId)).map(job => ({ jobId: job.jobId, reason: job.latestVerdict?.verdict ?? "no_verdict" })),
-    criterionResults: [...criteria, ...withdrawnCriteria.map(item => item.criterion).filter(criterion => !criteria.includes(criterion))].map(criterion =>
+    criterionResults: [...new Set([...criteria, ...withdrawnCriteria.map(item => item.criterion)])].map(criterion =>
       withdrawn.has(criterion) ? { ...criterionResults.get(criterion), ...withdrawn.get(criterion), result: "withdrawn" }
         : criterionResults.get(criterion) ?? { criterion, result: "unchecked", evidence: null }), issues,
     state: closed ? "closed" : "open", closed };
@@ -577,9 +580,10 @@ export function renderValidation(result) {
 }
 export function renderRun(view) {
   const jobLine = job => `  ${job.agentName ?? "worker"} ${job.jobId} thread=${job.threadId ?? "?"} ${job.status} verdict=${job.latestVerdict?.verdict ?? "none"}; brief=${job.brief ?? "?"} report=${job.report ?? "pending"}`;
+  let ordinal = 0;
   const activity = view.jobs.filter(job => job.purpose === "roundtable");
   const lines = [`Run ${view.runId} (${view.state}${view.closed ? `: ${view.closed.judgment}` : ""}): ${short(view.goal, 240)}`, `Files: ${view.directory}`, "Criteria:",
-    ...view.criterionResults.map((item, index) => `  ${index + 1}. ${short(item.criterion)} — ${item.result}${item.reason ? `; reason: ${short(item.reason)}` : ""}${item.evidence ? `; evidence: ${short(item.evidence)}` : ""}`), "Jobs:",
+    ...view.criterionResults.map(item => `  ${item.result === "withdrawn" ? "-" : `${++ordinal}.`} ${short(item.criterion)} — ${item.result}${item.reason ? `; reason: ${short(item.reason)}` : ""}${item.evidence ? `; evidence: ${short(item.evidence)}` : ""}`), "Jobs:",
     ...view.jobs.filter(job => job.purpose !== "roundtable").map(jobLine),
     ...(activity.length ? [`Activity jobs (${activity.length}):`, ...view.activityCounts.flatMap(({ roomId, persona, count }) => [
       `  ${roomId} / ${persona} (${count} job(s)):`,
@@ -599,8 +603,11 @@ export function activeRunContext(cwd, sessionId, env = process.env) {
 // Automatic linkage is best effort (storage failures and an ambiguous choice
 // among several open runs leave the job unlinked); explicit linkage must
 // succeed before dispatch.
-// Callers persist runId for terminal observers, or journalWarning for diagnostics.
-export function linkJournalJob(job, brief, env = process.env) {
+// Lock ordering: sessionsDir -> run stateDir (journal lock) -> workspace state lock.
+// Callers publish runId inside beforeStart via updateJobUnderJournalLock before
+// job_started is appended and before the journal lock is released, so a
+// concurrent closeRun cannot observe job_started without the linked queued job.
+export function linkJournalJob(job, brief, env = process.env, beforeStart = undefined, afterStart = undefined) {
   const requested = job.request?.run;
   if (requested === "none") return null;
   const explicit = requested !== undefined;
@@ -608,6 +615,8 @@ export function linkJournalJob(job, brief, env = process.env) {
     const link = (run, rows) => {
       const stateDir = run.stateDir, jobId = id(job.id, "jobId");
       requireOpen(rows, run.runId);
+      const linkage = { runId: run.runId, runStateDir: stateDir };
+      if (beforeStart?.(linkage) === false) return linkage;
       if (!rows.some(row => row.type === "job_started" && row.jobId === jobId)) {
         const relative = `jobs/${jobId}.brief.md`;
         directory(path.join(runDir(stateDir, run.runId), "jobs"), env, true);
@@ -619,7 +628,8 @@ export function linkJournalJob(job, brief, env = process.env) {
             ...(job.followUpOf ? { followUpOf: job.followUpOf } : {}), ...(job.continuationOf ? { continuationOf: job.continuationOf } : {}), brief: relative });
         } catch (error) { fs.unlinkSync(file); throw error; }
       }
-      return { runId: run.runId, runStateDir: stateDir };
+      afterStart?.(linkage);
+      return linkage;
     };
     const cwd = job.cwd ?? job.workspaceRoot;
     if (explicit) {

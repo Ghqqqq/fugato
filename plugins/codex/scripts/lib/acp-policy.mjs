@@ -336,12 +336,14 @@ function tokenizeShellSegments(commandLine) {
   let current = [];
   let buf = "";
   let rawBuf = "";
+  let patternOffset = -1;
   let inToken = false;
   let quote = null;
 
   const flushToken = () => {
     if (inToken) {
-      current.push({ value: buf, raw: rawBuf });
+      current.push({ value: buf, raw: rawBuf, patternOffset });
+      patternOffset = -1;
       buf = "";
       rawBuf = "";
       inToken = false;
@@ -378,15 +380,15 @@ function tokenizeShellSegments(commandLine) {
         i++;
         continue;
       }
-      if (ch === "$" && next === "(") {
-        const end = findMatchingParen(commandLine, i + 2);
+      if ((ch === "$" && next === "(") || ch === "`") {
+        const start = i + (ch === "$" ? 2 : 1);
+        const end = ch === "$" ? findMatchingParen(commandLine, start) : findClosingBacktick(commandLine, start);
         if (end !== -1) {
-          substitutions.push(commandLine.slice(i + 2, end));
-        }
-      } else if (ch === "`") {
-        const end = findClosingBacktick(commandLine, i + 1);
-        if (end !== -1) {
-          substitutions.push(commandLine.slice(i + 1, end));
+          substitutions.push(commandLine.slice(start, end));
+          buf += commandLine.slice(i, end + 1);
+          rawBuf += commandLine.slice(i + 1, end + 1);
+          i = end;
+          continue;
         }
       }
       if (ch === '"') quote = null;
@@ -495,6 +497,7 @@ function tokenizeShellSegments(commandLine) {
       current.push({ value: op, raw: rawOp, isRedirect: true });
       continue;
     }
+    if (patternOffset < 0 && "*?[".includes(ch)) patternOffset = buf.length;
     inToken = true;
     buf += ch;
     rawBuf += ch;
@@ -548,12 +551,12 @@ function stripRedirectsAndPrefixes(segment) {
       }
       continue;
     }
-    words.push(token.value);
+    words.push(token);
   }
   let idx = 0;
   let inEnv = false;
   while (idx < words.length) {
-    const word = words[idx];
+    const word = words[idx].value;
     if (word === "env" && !inEnv) {
       inEnv = true;
       idx++;
@@ -570,7 +573,7 @@ function stripRedirectsAndPrefixes(segment) {
     }
     if (!inEnv && COMMAND_PREFIXES.has(word)) {
       idx++;
-      while (idx < words.length && words[idx].startsWith("-")) idx++;
+      while (idx < words.length && words[idx].value.startsWith("-")) idx++;
       continue;
     }
     break;
@@ -588,20 +591,22 @@ function isUnsafeRmTarget(target) {
   return target === ".." || target.split(/[\\/]/).includes("..");
 }
 
-function checkSegmentArgv(argv, depth, context) {
-  if (!argv.length) return null;
+function checkSegmentArgv(tokens, depth, context, inspectedScripts) {
+  if (!tokens.length) return null;
+  const argv = tokens.map(token => token.value);
   const cmd = path.posix.basename(argv[0].replaceAll("\\", "/"));
   const args = argv.slice(1);
 
   // Recursively inspect shell wrappers such as `sh -c "..."` / `bash -lc '...'`.
-  if (SHELL_WRAPPERS.has(cmd) && depth < MAX_COMMAND_DEPTH) {
+  if (SHELL_WRAPPERS.has(cmd)) {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
       if (arg === "--") break;
       if (/^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) {
-        const script = args[i + 1] === "--" ? args[i + 2] : args[i + 1];
-        if (typeof script !== "string") break;
-        const inner = checkCommandRecursive(script, depth + 1, context);
+        const script = tokens[i + (args[i + 1] === "--" ? 3 : 2)];
+        if (!script) break;
+        inspectedScripts.add(script);
+        const inner = checkCommandRecursive(script.value, depth + 1, context);
         if (inner) return inner;
         break;
       }
@@ -609,8 +614,13 @@ function checkSegmentArgv(argv, depth, context) {
   }
 
   // eval and xargs run their arguments as a command line.
-  if ((cmd === "eval" || cmd === "xargs") && args.length && depth < MAX_COMMAND_DEPTH) {
-    const inner = checkCommandRecursive(args.filter(arg => cmd !== "xargs" || !arg.startsWith("-")).join(" "), depth + 1, context);
+  if ((cmd === "eval" || cmd === "xargs") && args.length) {
+    // eval joins its words as shell source. Fixed xargs arguments retain their
+    // existing boundaries when xargs starts the child process.
+    const child = cmd === "eval" ? args.join(" ")
+      : args.filter(arg => !arg.startsWith("-")).map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(" ");
+    if (cmd === "eval") for (const token of tokens.slice(1)) inspectedScripts.add(token);
+    const inner = checkCommandRecursive(child, depth + 1, context);
     if (inner) return inner;
   }
 
@@ -713,9 +723,10 @@ function isProtectedReferenceOutsideCwd(rawPath, canonicalCwd, protectedRoots) {
   }
 }
 
-function checkProtectedText(text, { canonicalCwd, homes }) {
+function checkProtectedText(text, { canonicalCwd, homes }, start = 0) {
   // Check symbolic home references: ~/.claude, ~/.codex, ~/.gemini, $HOME/..., ${HOME}/...
   const symbolicHomeRe = /(?:^|[\s'"`=:;,(\[<>{])((?:~|\$HOME|\$\{HOME\})[\\/]\.(?:claude|codex|gemini)([^\s'"`;|&<>()]*))/g;
+  symbolicHomeRe.lastIndex = start;
   for (const match of text.matchAll(symbolicHomeRe)) {
     const fullRef = match[1];
     const suffix = match[2] ?? "";
@@ -733,6 +744,7 @@ function checkProtectedText(text, { canonicalCwd, homes }) {
 
   // Check symbolic $CODEX_COMPANION_HOME / ${CODEX_COMPANION_HOME} references.
   const isolatedVarRe = /(?:^|[\s'"`=:;,(\[<>{])((?:\$CODEX_COMPANION_HOME|\$\{CODEX_COMPANION_HOME\})([^\s'"`;|&<>()]*))/g;
+  isolatedVarRe.lastIndex = start;
   for (const match of text.matchAll(isolatedVarRe)) {
     const fullRef = match[1];
     const suffix = match[2] ?? "";
@@ -758,7 +770,7 @@ function checkProtectedText(text, { canonicalCwd, homes }) {
   // Check literal protected home / isolated home path prefixes (both raw and canonical).
   for (const prefix of homes.literalPrefixes) {
     if (!prefix) continue;
-    let from = 0;
+    let from = start;
     while (from <= text.length) {
       const idx = text.indexOf(prefix, from);
       if (idx === -1) break;
@@ -783,43 +795,79 @@ function checkProtectedText(text, { canonicalCwd, homes }) {
   return null;
 }
 
-function checkCommandRecursive(commandLine, depth, context) {
-  const { segments, substitutions } = tokenizeShellSegments(commandLine);
-
-  const rawProtected = checkProtectedText(commandLine, context);
-  if (rawProtected) return rawProtected;
-
-  // Also scan unquoted tokens so quote-splitting (e.g. "$HOME"/.gemini/x) is caught.
-  const unquotedJoined = segments.flatMap(seg => seg.map(t => t.value)).join(" ");
-  if (unquotedJoined) {
-    const tokenProtected = checkProtectedText(unquotedJoined, context);
-    if (tokenProtected) return tokenProtected;
+// The tokenizer has already removed shell quoting. Resolve an operand as one
+// path, including any quoted spaces and symlink/.. components. Keep the
+// separate text check for embedded references (for example in program text).
+function checkCommandWord({ value: word, patternOffset }, { canonicalCwd, commandCwd, homes }) {
+  const operand = word.replace(/^(?:--?[\w-]+|[A-Za-z_][A-Za-z0-9_]*)=/, "");
+  const home = /^(~|\$HOME|\$\{HOME\}|\$CODEX_COMPANION_HOME|\$\{CODEX_COMPANION_HOME\})(?=$|[\\/])/.exec(operand);
+  const expanded = home
+    ? (home[1].includes("CODEX_COMPANION_HOME") ? homes.isolatedHome : homes.canonicalHome) + operand.slice(home[0].length)
+    : operand;
+  const absolute = path.isAbsolute(expanded);
+  // Bare filenames can be symlinks. An argv string longer than a filesystem
+  // component and containing no separator cannot name a file.
+  if (expanded && (absolute || commandCwd && (/[\\/]/.test(expanded) || Buffer.byteLength(expanded) <= 255))) {
+    const glob = patternOffset < 0 ? -1 : patternOffset + expanded.length - word.length;
+    let target = expanded;
+    if (glob >= 0) {
+      // The directory before the first pattern is the known location. Do
+      // not turn ordinary workspace patterns into automatic denials.
+      target = path.dirname(expanded.slice(0, glob) + "_");
+    }
+    try {
+      const canonical = resolveCanonical(target, commandCwd || "/");
+      if ((!canonicalCwd || !pathWithin(canonicalCwd, canonical)) && homes.roots.some(root => pathWithin(root, canonical))) {
+        return { allowed: false, code: "forbidden_command", reason: "Forbidden command: references a protected home path outside executionCwd." };
+      }
+    } catch {
+      return { allowed: false, code: "policy_error", reason: "Cannot resolve a command path for boundary inspection." };
+    }
+    // The leading path was checked whole. Keep inspecting independent,
+    // embedded references (for example the other entries in a path list).
+    if (absolute && glob < 0) return checkProtectedText(operand, { canonicalCwd, homes }, 1);
   }
+  return checkProtectedText(word, { canonicalCwd, homes });
+}
 
+function checkCommandRecursive(commandLine, depth, context) {
+  if (depth > MAX_COMMAND_DEPTH) {
+    return commandLine.trim() ? { allowed: false, code: "policy_error", reason: "Nested command exceeds the shell inspection depth limit." } : null;
+  }
+  const { segments, substitutions } = tokenizeShellSegments(commandLine);
+  const substitutionWords = new Set(substitutions.flatMap(script => [`$(${script})`, "`" + script + "`"]));
   for (const segment of segments) {
-    const words = segment.filter(token => !token.isRedirect).map(token => token.value);
-    for (let i = 0; i < words.length && depth < MAX_COMMAND_DEPTH; i++) {
+    const inspectedScripts = new Set();
+    const operands = segment.filter(token => !token.isRedirect);
+    const words = operands.map(token => token.value);
+    for (let i = 0; i < words.length; i++) {
       if (path.posix.basename(words[i]) !== "env") continue;
       for (let j = i + 1; j < words.length; j++) {
         const split = words[j] === "-S" || words[j] === "--split-string" ? words[j + 1]
           : words[j].startsWith("--split-string=") ? words[j].slice("--split-string=".length)
           : /^-S./.test(words[j]) ? words[j].slice(2) : null;
         if (typeof split === "string" && split) {
+          inspectedScripts.add(operands[words[j] === "-S" || words[j] === "--split-string" ? j + 1 : j]);
           const inner = checkCommandRecursive(split, depth + 1, context);
           if (inner) return inner;
         }
       }
     }
     const argv = stripRedirectsAndPrefixes(segment);
-    const denied = checkSegmentArgv(argv, depth, context);
+    const denied = checkSegmentArgv(argv, depth, context, inspectedScripts);
     if (denied) return denied;
+    for (const token of operands) {
+      // Shell source has its own quoting, already inspected at the next depth.
+      if (inspectedScripts.has(token) ||
+          (substitutionWords.has(token.value) && (token.raw === token.value || token.raw === '"' + token.value + '"'))) continue;
+      const protectedWord = checkCommandWord(token, context);
+      if (protectedWord) return protectedWord;
+    }
   }
 
-  if (depth < MAX_COMMAND_DEPTH) {
-    for (const inner of substitutions) {
-      const denied = checkCommandRecursive(inner, depth + 1, context);
-      if (denied) return denied;
-    }
+  for (const inner of substitutions) {
+    const denied = checkCommandRecursive(inner, depth + 1, context);
+    if (denied) return denied;
   }
 
   return null;
@@ -832,8 +880,8 @@ function checkCommandRecursive(commandLine, depth, context) {
  * on the out-of-bounds denylist. It is NOT auto-approval; the command still
  * parks for chair approval unless a separate grant applies.
  */
-/** @param {string} commandLine @param {{ executionCwd?: string, env?: NodeJS.ProcessEnv }} [options] */
-export function evaluateCommand(commandLine, { executionCwd, env = process.env } = {}) {
+/** @param {string} commandLine @param {{ executionCwd?: string, commandCwd?: string, env?: NodeJS.ProcessEnv }} [options] */
+export function evaluateCommand(commandLine, { executionCwd, commandCwd, env = process.env } = {}) {
   if (typeof commandLine !== "string" || !commandLine.trim() || commandLine.includes("\0")) {
     return {
       allowed: false,
@@ -842,10 +890,26 @@ export function evaluateCommand(commandLine, { executionCwd, env = process.env }
     };
   }
   const canonicalCwd = executionCwd !== undefined ? resolveCanonicalDir(executionCwd) : null;
+  if (executionCwd !== undefined && !canonicalCwd) {
+    return { allowed: false, code: "policy_error", reason: "Cannot resolve the command execution directory." };
+  }
   const homes = resolveProtectedHomes(env);
   if (homes.isolatedError) {
     return { allowed: false, code: "protected_home", reason: `Cannot verify isolated home boundary (${homes.isolatedError}); denying commands.` };
   }
-  const denied = checkCommandRecursive(commandLine, 0, { canonicalCwd, homes });
+  let base = canonicalCwd;
+  if (commandCwd !== undefined) {
+    try {
+      // Resolve component by component even if the request's Cwd contains a
+      // symlink followed by "..". The policy boundary remains the job root.
+      base = resolveCanonical(commandCwd, canonicalCwd);
+      if (!canonicalCwd || !pathWithin(canonicalCwd, base) || !fs.statSync(base).isDirectory()) {
+        throw new Error("Invalid command directory.");
+      }
+    } catch {
+      return { allowed: false, code: "policy_error", reason: "Cannot verify the command working directory inside executionCwd." };
+    }
+  }
+  const denied = checkCommandRecursive(commandLine, 0, { canonicalCwd, commandCwd: base, homes });
   return denied ?? { allowed: true };
 }

@@ -56,9 +56,9 @@ content in its final report. An otherwise permitted outside write requires a
 parent and a reviewable card that fits the `OUTSIDE WORKSPACE` warning within
 16 KiB. Fugato denies it locally if any requirement fails or its destination changes.
 
-A SendMessage to a running worker with no pending question is queued as a
-steering note and delivered with its next parent-bridge tool result; one the
-turn cannot take is refused. For `needs_answer`, use `SendMessage` with
+A main-conversation SendMessage to an active submitted turn with no pending
+question is queued as a steering note and delivered at its next parent-bridge
+tool result or denial-resume prompt; one the turn cannot take is refused. For `needs_answer`, use `SendMessage` with
 `Answer <questionId>` on the first line, substituting the displayed question
 ID. Put the answer on the next line. For `action-approval`, use exactly
 `Allow once`, the displayed `Allow "<prefix>" for this job` option, `Deny`, or

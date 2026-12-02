@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { answerableQuestion } from "./job-runtime.mjs";
 import { redactActivity } from "./activity.mjs";
 import { resolveJobFile, tryAcquirePidLock } from "./state.mjs";
 
@@ -60,7 +61,6 @@ async function locked(jobFile, action, { requireJob = true, createDir = false } 
   } finally { release(); }
 }
 
-const pendingQuestion = job => job.pendingQuestion && job.pendingQuestion.answer === undefined;
 const receipt = (jobId, row, fallback = false) => ({ jobId, deliveryId: row.deliveryId,
   status: row.status === "submitting" ? "unknown" : row.status, fallback, reason: row.reason ?? null });
 function redact(row) {
@@ -128,14 +128,14 @@ export async function queueGeminiNote(cwd, jobId, text, { source = "chair-steer"
       }
       return {
         changed: false,
-        value: { id: existing.deliveryId, deliveryId: existing.deliveryId, status: existing.status, fallback: false, source: existing.source ?? source, at: existing.at ?? null, reason: existing.reason ?? null }
+        value: { id: existing.deliveryId, deliveryId: existing.deliveryId, status: receipt(jobId, existing).status, fallback: false, reason: existing.reason ?? null, source: existing.source ?? source, at: existing.at ?? null }
       };
     }
     let deferReason = null;
     if (inbox.sealedAt) deferReason = "no_active_turn";
     else if (handoff) {
       if (job.request?.permissionPolicy) deferReason = "permission_mapping";
-      else if (pendingQuestion(job)) deferReason = "pending_question";
+      else if (answerableQuestion(job)) deferReason = "pending_question";
       else if (!antigravityTurnSubmitted(job)) deferReason = "no_active_turn";
     }
     if (deferReason) {
@@ -182,7 +182,7 @@ export async function queueGeminiNote(cwd, jobId, text, { source = "chair-steer"
   }, { requireJob: handoff, createDir: !handoff });
 }
 
-export async function drainGeminiNotes(cwd, jobId, { turnId = null } = {}) {
+export async function drainGeminiNotes(cwd, jobId, { turnId = null, reserveForReply = false } = {}) {
   if (!cwd || !jobId) return [];
   const jobFile = resolveJobFile(cwd, jobId);
   if (!fs.existsSync(inboxPath(jobFile))) return [];
@@ -203,10 +203,27 @@ export async function drainGeminiNotes(cwd, jobId, { turnId = null } = {}) {
         source: GEMINI_SOURCES.has(row.source) ? row.source : "chair-steer",
         at: row.at ?? appliedAt
       });
-      Object.assign(row, { status: "applied", reason: null, appliedAt, updatedAt: appliedAt });
-      redact(row);
+      if (reserveForReply) Object.assign(row, { status: "submitting", updatedAt: appliedAt });
+      else {
+        finish(row, "applied", null);
+        row.appliedAt = appliedAt;
+      }
     }
     return { changed: drained.length > 0, value: drained };
+  }, { requireJob: false });
+}
+
+export async function acknowledgeGeminiReply(cwd, jobId, notes) {
+  const ids = new Set(notes.map(note => note.id));
+  await locked(resolveJobFile(cwd, jobId), inbox => {
+    let changed = false;
+    for (const row of inbox.deliveries) {
+      if (row.status !== "submitting" || !ids.has(row.deliveryId)) continue;
+      finish(row, "applied", null);
+      row.appliedAt = row.updatedAt;
+      changed = true;
+    }
+    return { changed };
   }, { requireJob: false });
 }
 
@@ -222,9 +239,17 @@ export async function finalizeUnconsumedGeminiNotes(cwd, jobId) {
       changed = true;
     }
     for (const row of inbox.deliveries) {
-      if (row.status !== "queued" || typeof row.text !== "string") continue;
+      const uncertain = row.status === "submitting";
+      if ((!uncertain && row.status !== "queued") || typeof row.text !== "string") continue;
       // Denial guidance already travels with its blocker or deniedActions entry.
-      if (row.source !== "denial-guidance" && sanitizeGeminiText(row.text)) unconsumed.push({ id: row.deliveryId, text: row.text });
+      if ((uncertain || row.source !== "denial-guidance") && sanitizeGeminiText(row.text)) {
+        unconsumed.push({ id: row.deliveryId, text: row.text, ...(uncertain ? { status: "unknown" } : {}) });
+      }
+      if (uncertain) {
+        finish(row, "unknown", "acknowledgement_missing");
+        changed = true;
+        continue;
+      }
       finish(row, "deferred", "turn_ended");
       row.fallbackClaimedAt = endedAt;
       changed = true;
@@ -253,7 +278,7 @@ export async function handoffSteering(cwd, jobId, { deliveryId, text, sessionId,
       value: receipt(jobId, { deliveryId, status: "failed", reason: "inbox_full" }) };
     const row = { deliveryId, text, at: now(), status: "queued", sessionId, ownerId: job.ownerId };
     if (job.request?.permissionPolicy) finish(row, "deferred", "permission_mapping");
-    else if (pendingQuestion(job)) finish(row, "deferred", "pending_question");
+    else if (answerableQuestion(job)) finish(row, "deferred", "pending_question");
     else if (!ACTIVE.has(job.status) || !job.threadId || !job.turnId) finish(row, "deferred", "no_active_turn");
     inbox.deliveries.push(row);
     return { changed: true };
@@ -267,8 +292,8 @@ export async function handoffSteering(cwd, jobId, { deliveryId, text, sessionId,
     const result = await locked(jobFile, (inbox, job) => {
       const row = inbox.deliveries.find(row => row.deliveryId === deliveryId);
       let changed = false;
-      if (row.status === "queued" && (!ACTIVE.has(job.status) || pendingQuestion(job) || Date.now() >= deadline)) {
-        finish(row, "deferred", pendingQuestion(job) ? "pending_question" : "not_submitted"); changed = true;
+      if (row.status === "queued" && (!ACTIVE.has(job.status) || answerableQuestion(job) || Date.now() >= deadline)) {
+        finish(row, "deferred", answerableQuestion(job) ? "pending_question" : "not_submitted"); changed = true;
       } else if (row.status === "submitting" && Date.now() >= deadline) {
         finish(row, "unknown", "acknowledgement_missing"); changed = true;
       }
@@ -295,7 +320,7 @@ export function startSteeringDrain(cwd, jobId, { threadId, turnId, request, onEr
         if (!row || stopped) return { changed: false, value: null };
         if (job.sessionId !== row.sessionId || job.ownerId !== row.ownerId) finish(row, "failed", "ownership_changed");
         else if (job.request?.permissionPolicy) finish(row, "deferred", "permission_mapping");
-        else if (pendingQuestion(job)) finish(row, "deferred", "pending_question");
+        else if (answerableQuestion(job)) finish(row, "deferred", "pending_question");
         else if (!ACTIVE.has(job.status) || job.threadId !== threadId || job.turnId !== turnId) finish(row, "deferred", "no_active_turn");
         else Object.assign(row, { status: "submitting", threadId, turnId, submittedAt: now() });
         return { changed: true, value: { ...row } };

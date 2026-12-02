@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import net from "node:net";
@@ -108,7 +109,7 @@ test("broker shutdown stops admitting clients before awaiting app-server cleanup
   // Keep it alive after stdin closes too, so the broker's SIGTERM (not an
   // early natural exit on EOF) always ends it and writes the marker.
   fs.writeFileSync(executable, original.replace('const fs = require("node:fs");', `const fs = require("node:fs");\nsetInterval(() => {}, 1000);\nprocess.on("SIGTERM", () => { fs.writeFileSync(${JSON.stringify(marker)}, "stopping"); setTimeout(() => {}, 5000); });`));
-  const child = spawnBrokerProcess({ scriptPath: new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url).pathname,
+  const child = spawnBrokerProcess({ scriptPath: fileURLToPath(new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url)),
     cwd: f.dir, endpoint: f.endpoint, pidFile: path.join(f.dir, "broker.pid"), logFile: path.join(f.dir, "broker.log"), env: f.env });
   assert.equal(await waitForBrokerEndpoint(f.endpoint, 30000), true);
   assert.equal(Number(fs.readFileSync(path.join(f.dir, "broker.pid"), "utf8").trim()), child.pid);
@@ -127,7 +128,7 @@ test("broker shutdown stops admitting clients before awaiting app-server cleanup
   // The runtime exits after accepting a turn, without delivering completion.
   // Shutdown must finish even though its interrupt request now throws at call time.
   const lost = fixture("lost-turn:interrupted"), pidFile = path.join(lost.dir, "broker.pid");
-  const broker = spawnOwned(process.execPath, [new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url).pathname,
+  const broker = spawnOwned(process.execPath, [fileURLToPath(new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url)),
     "serve", "--endpoint", lost.endpoint, "--pid-file", pidFile], { cwd: lost.dir, env: lost.env, stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   broker.stderr.on("data", data => { stderr += data; });
@@ -158,7 +159,7 @@ test("abandoned turns expire without interrupting connected owners or stopping l
       fs.writeFileSync(executable, source.replace('case "turn/interrupt": {', 'case "turn/interrupt": { state.lastInterrupt = message.params; saveState(state); return;'));
     }
     const logFile = path.join(f.dir, "broker.log");
-    const child = spawnBrokerProcess({ scriptPath: new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url).pathname,
+    const child = spawnBrokerProcess({ scriptPath: fileURLToPath(new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url)),
       cwd: f.dir, endpoint: f.endpoint, pidFile: path.join(f.dir, "broker.pid"), logFile, env: f.env });
     t.after(() => { try { process.kill(child.pid, "SIGTERM"); } catch {} });
     assert.equal(await waitForBrokerEndpoint(f.endpoint, 30000), true);
@@ -987,20 +988,27 @@ test("ensureBrokerSession honors connectDeadline beyond 2s", async t => {
 test("ensureBrokerSession returns promptly when the broker child exits immediately", async t => {
   if (!await requireLocalSockets(t)) return;
   const f = fixture(), crashDir = makeTempDir("br-crash-"), crashBroker = path.join(crashDir, "crash-broker.mjs");
-  fs.writeFileSync(crashBroker, "process.exit(1);\n");
-  const started = Date.now();
-  const session = await ensureBrokerSession(crashDir, { scriptPath: crashBroker, env: f.env, connectDeadline: Date.now() + 10000 });
-  const elapsed = Date.now() - started;
-  t.diagnostic(`ensureBrokerSession early-exit elapsed: ${elapsed}ms`);
+  const pidFile = path.join(crashDir, "crashed.pid");
+  fs.writeFileSync(crashBroker, `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.exit(1);`);
+  let pollsAfterExit = 0;
+  const connect = net.createConnection;
+  const connections = t.mock.method(net, "createConnection", function(...args) {
+    if (fs.existsSync(pidFile) && !alive(Number(fs.readFileSync(pidFile, "utf8")))) pollsAfterExit++;
+    return connect.apply(this, args);
+  });
+  const session = await ensureBrokerSession(crashDir, { scriptPath: crashBroker, env: f.env, connectDeadline: Date.now() + 30_000 });
   assert.equal(session, null);
-  assert.ok(elapsed < 2000, `exiting broker must fail fast well under 10s deadline, took ${elapsed}ms`);
+  assert.equal(alive(Number(fs.readFileSync(pidFile, "utf8"))), false, "fixture broker exited");
+  // The PID can exit between the readiness loop's liveness check and connect.
+  assert.ok(pollsAfterExit <= 1, `readiness retried ${pollsAfterExit} times after broker exit`);
   assert.equal(fs.existsSync(path.join(resolveStateDir(crashDir, f.env), "broker.json")), false);
   const missing = `unix:${path.join(crashDir, "never.sock")}`;
   for (const event of ["exit", "error"]) {
-    const child = new EventEmitter(), t0 = Date.now();
+    const child = new EventEmitter(), pollsBefore = connections.mock.callCount();
     const pending = waitForBrokerEndpoint(missing, 10000, { child });
-    setTimeout(() => child.emit(event, event === "error" ? new Error("spawn failed") : 1), 20);
-    assert.equal(await pending, false);
-    assert.ok(Date.now() - t0 < 1000, `waitForBrokerEndpoint should settle promptly on ${event}`);
+    child.emit(event, event === "error" ? new Error("spawn failed") : 1);
+    assert.equal(await Promise.race([pending, new Promise(resolve => setImmediate(() => resolve("next turn")))]),
+      false, `waitForBrokerEndpoint must settle on ${event} before the next event-loop turn`);
+    assert.equal(connections.mock.callCount(), pollsBefore + 1, "no retry after the child event");
   }
 });

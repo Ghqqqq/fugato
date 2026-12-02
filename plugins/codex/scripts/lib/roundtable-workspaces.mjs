@@ -46,9 +46,20 @@ export function createMemberWorkspaces(room, dir, env = process.env) {
   // share the workspace as they do outside Git.
   const head = git(source, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], env);
   if (head.status !== 0) {
+    const symbolic = git(source, ["symbolic-ref", "--quiet", "HEAD"], env);
+    const ref = symbolic.stdout.trim();
+    if (symbolic.status !== 0 || !ref.startsWith("refs/heads/")) {
+      throw new Error(`Cannot verify the roundtable starting commit. ${symbolic.stderr.trim()}`.trim());
+    }
+    const branch = git(source, ["for-each-ref", "--format=%(refname)", ref], env);
+    if (head.status !== 1 || branch.status !== 0 || branch.stderr.trim() ||
+        branch.stdout.split("\n").includes(ref) || head.stderr.trim()) {
+      throw new Error("Cannot verify the roundtable starting commit.");
+    }
     for (const member of room.members) member.workspace = { path: source, base: null, shared: true };
     return;
   }
+  room.gitCommonDir = commonDirectory(source, env);
   const base = head.stdout.trim();
   const parent = path.join(dir, "worktrees");
   fs.mkdirSync(parent, { mode: 0o700 }); // Exclusive: never adopt an existing target.
@@ -77,6 +88,22 @@ export function rollbackMemberWorkspaces(room, env = process.env) {
   if (errors.length) throw new Error(`Roundtable workspace rollback failed: ${errors.join("; ")}`);
 }
 
+function commonDirectory(cwd, env) {
+  const common = checked(cwd, ["rev-parse", "--git-common-dir"], env).replace(/\n$/, "");
+  return fs.realpathSync(path.resolve(cwd, common));
+}
+function workspaceHead(room, member, env) {
+  if (!ownedPath(room, member, env)) return null;
+  const marker = fs.lstatSync(path.join(member.workspace.path, ".git"));
+  if (!marker.isFile()) throw new Error("Roundtable worktree .git must be a regular file.");
+  const top = checked(member.workspace.path, ["rev-parse", "--show-toplevel"], env).trim();
+  if (fs.realpathSync(top) !== fs.realpathSync(member.workspace.path)) throw new Error("Roundtable workspace is no longer its own Git worktree.");
+  if (room.gitCommonDir && commonDirectory(member.workspace.path, env) !== room.gitCommonDir) {
+    throw new Error("Roundtable worktree belongs to a different Git repository.");
+  }
+  return checked(member.workspace.path, ["rev-parse", "--verify", "HEAD^{commit}"], env).trim();
+}
+
 export function memberWorkspaceStatus(room, member, env = process.env, { commitAfter = 0, commitLimit } = {}) {
   // Older rooms predate owned workspaces; preserve their shared checkout.
   const workspace = member.workspace ?? { path: room.workspaceRoot, base: null, shared: true };
@@ -86,12 +113,8 @@ export function memberWorkspaceStatus(room, member, env = process.env, { commitA
     return { ...result, ...(!stat ? { missing: true } : {}), reason: !stat ? "Shared workspace is missing." : "Shared workspace; never removed by roundtable close." };
   }
   try {
-    if (!ownedPath(room, member, env)) return { ...result, missing: true, reason: "Worktree is missing." };
-    const marker = fs.lstatSync(path.join(workspace.path, ".git"));
-    if (!marker.isFile()) throw new Error("Roundtable worktree .git must be a regular file.");
-    const top = checked(workspace.path, ["rev-parse", "--show-toplevel"], env).trim();
-    if (fs.realpathSync(top) !== fs.realpathSync(workspace.path)) throw new Error("Roundtable workspace is no longer its own Git worktree.");
-    result.head = checked(workspace.path, ["rev-parse", "--verify", "HEAD^{commit}"], env).trim();
+    result.head = workspaceHead(room, member, env);
+    if (!result.head) return { ...result, missing: true, reason: "Worktree is missing." };
     const branch = git(workspace.path, ["symbolic-ref", "--quiet", "--short", "HEAD"], env);
     if (branch.status !== 0 && branch.status !== 1) throw new Error("Cannot inspect roundtable worktree branch.");
     result.branch = branch.status === 0 ? branch.stdout.trim() : null;
@@ -120,12 +143,17 @@ export function roomWorkspaceStatus(room, env = process.env) {
 }
 
 export function candidateWorkspaceDiff(room, member, env = process.env) {
-  const workspace = memberWorkspaceStatus(room, member, env, { commitLimit: 1 });
-  if (workspace.shared || workspace.head === null || workspace.hasChanges === null) return { stat: "", patch: "", truncated: false, reason: workspace.reason };
+  const workspace = member.workspace;
+  const empty = { stat: "", patch: "", truncated: false };
+  if (!workspace || workspace.shared) return { ...empty, reason: "Shared workspace." };
+  let head;
+  try { head = workspaceHead(room, member, env); }
+  catch (error) { return { ...empty, reason: error.message }; }
+  if (!head) return { ...empty, reason: "Worktree is missing." };
   const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", `${workspace.base}..HEAD`];
   const capture = options => {
     // Both stat and patch are bounded at capture, not only when rendered.
-    const result = spawnSync("git", [...args, ...options, "--"], { cwd: workspace.path,
+    const result = spawnSync("git", [...args.slice(0, -1), `${workspace.base}..${head}`, ...options, "--"], { cwd: workspace.path,
       env: { ...env, GIT_OPTIONAL_LOCKS: "0" }, encoding: "utf8", shell: false, windowsHide: true,
       maxBuffer: 64 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL" });
     if (result.error && result.error.code !== "ENOBUFS") throw result.error;
@@ -154,7 +182,7 @@ export function closeMemberWorkspaces(room, env = process.env) {
     if (workspace.shared || workspace.hasChanges !== false) { kept.push(workspace); continue; }
     try {
       // No --force: Git checks again and refuses dirty or locked worktrees.
-      checked(room.workspaceRoot, ["worktree", "remove", "--", workspace.path], env);
+      checked(workspace.path, ["worktree", "remove", "--", workspace.path], env);
       removed.push(workspace);
     } catch (error) { kept.push({ ...workspace, reason: error.message }); }
   }

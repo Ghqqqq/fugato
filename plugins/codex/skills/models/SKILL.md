@@ -29,6 +29,8 @@ the Codex runtime nor its cache can supply the catalog, run `/fugato:setup`.
 | `research` | Source research and synthesis | `gemini-4-neon` / `high` | `gpt-6.2-sol` / `high` |
 | `alt-design` | Independent alternative designs | `gemini-4-neon` / `xhigh` | `gpt-6.2-astra` / `xhigh` |
 
+A role override may opt into Claude with `fugato setup --role-model verify=claude`. The effective row is `claude` / `inherit` with no effort. Dispatch it with the Agent tool as a Claude subagent, without a `DUET:` header.
+
 ## Dispatch
 
 Start a fresh native prompt with `DUET: --role <id> --normal`, or use
@@ -51,7 +53,9 @@ Explicit user model or effort choices override the corresponding role
 fields. Honor those choices and omit `--high-stakes` when passing either
 explicit flag. The combination is an error. The Agent tool's effort is not
 forwarded when either role flag is in the DUET header. Use `--fast` only
-for Codex rows when the user requests it.
+for Codex rows when the user requests it, and `--ultrafast` only for Codex rows
+when the user explicitly names ultrafast (checked against the model's catalog
+`serviceTiers` when available).
 
 Both role flags apply only to fresh dispatches. Follow-ups, `--to`,
 `--thread`, `--resume`, `--resume-last`, `--continue`, `--fork` and
@@ -89,5 +93,8 @@ settings take precedence. Roles inherit only models from these legacy
 settings. Roleless Codex dispatches still use `--default-model` and
 `--default-effort`.
 
-Check the effective table after applying changes. The mode reminders also
-show the roles in use. Saved changes apply to new dispatches.
+Check the effective table (`fugato models` or `fugato <mode> status`) after
+applying changes. Ultra, pair and duel mode reminders print `roles: default`
+when their relevant roles use built-ins, or list only overridden tuples
+(including `claude/inherit` rows) alongside Gemini availability. Saved changes
+apply to new dispatches.

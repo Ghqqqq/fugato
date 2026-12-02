@@ -1,13 +1,13 @@
 // Native adapter for the early-access Claude Code 2.1.302 function-hook API.
 // No Node globals/imports in this sandbox; all host work goes through $.
 import { cleanDisplayText } from '../scripts/lib/display-text.mjs';
-import { lifecycleStoreSize, forgetLifecycle, pendingLifecycle, captureStartContext, lifecycleBrief, observeStop, prepareLifecycleStep, abandonLifecycleStop } from './lifecycle-hooks.mjs';
-import { GEMINI_BUSY, registerSteering } from './steering.mjs';
+import { lifecycleStoreSize, forgetLifecycle, pendingLifecycle, captureStartContext, lifecycleBrief, releaseLifecycleBrief, mailboxBound, observeStop, prepareLifecycleStep, abandonLifecycleStop } from './lifecycle-hooks.mjs';
+import { GEMINI_BUSY, registerSteering, queuedMessage } from './steering.mjs';
 import { registerRoundtableNotifier, startRoundtableNotifier, stopRoundtableMember, roundtableNotice, settleRoundtableNotice, isRoundtableNoticeTurn } from './roundtable-notifier.mjs';
-import { FRESH_ROLE_ERROR } from '../scripts/lib/command-options.mjs';
+import { COMMAND_OPTIONS, FRESH_ROLE_ERROR } from '../scripts/lib/command-options.mjs';
 import { PERSONA_IDS } from '../scripts/lib/roundtable-personas.mjs';
 import { AGENT_TYPE, GEMINI_AGENT_TYPE, PRESETS, isNativeType, applyPreset } from './presets.mjs';
-import { PREFIX, BINDING_FAILED, keyFor, bindingFailedKey, startedTypes, knownTypes, ours } from './native-identity.mjs';
+import { PREFIX, BINDING_FAILED, keyFor, bindingFailedKey, startedTypes, knownTypes, ours, sameDispatch, originalOwner } from './native-identity.mjs';
 import { register as teammateReceive, teammateUnsupported, paneTeammate } from './native-teams.mjs';
 import { cleanCommand, displayPath, quoteWord } from './command-display.mjs';
 export { AGENT_TYPE } from './presets.mjs';
@@ -19,7 +19,7 @@ const HEARTBEAT_MS = 30000;
 const EARLY_HANDLES_MS = 1500;
 const READY = 'Native Codex and Gemini workers ready: Agent(subagent_type: "fugato:codex-native", prompt) or "fugato:gemini-native" — optional first line "DUET: <flags>"; SendMessage to continue or answer; stop from /tasks; live progress shows inside the agent and in fugato-live.';
 const GUIDE_ID = 'fugato:native-dispatch';
-const NATIVE_GUIDE = 'Native Codex and Gemini workers are ready. Dispatch Codex with Agent(subagent_type: "fugato:codex-native", prompt: "<brief>") and Gemini (when agy is installed and full access is authorized) with Agent(subagent_type: "fugato:gemini-native", prompt: "<brief>") (a valid caller name is kept when free; otherwise the plugin assigns a scientist name and reports it in context); use fugato:codex-reviewer for read-only review, fugato:codex-investigator for read-only investigation, or fugato:codex-implementer for workspace-write implementation. Presets inherit saved worker defaults. Use --role <id> or --high-stakes (Codex) on a fresh dispatch to select its model and effort. An optional first prompt line DUET: --model <model> --effort <effort> --sandbox <mode> --fast|--normal --fork --cwd <dir> sets task flags; preset sandbox overrides are refused. The agent result is the Fugato report; continue a worker or answer its question with SendMessage (for fugato:gemini-native pending questions, wait for the report and start SendMessage with "Answer <questionId>"). In-process teammates support bounded assignments, parent follow-ups and stop; team task claiming, plan approval and peer mailboxes are unsupported. Browser work and Computer Use run natively on Codex: an app not yet approved arrives as an approval question answered through SendMessage. If native dispatch returns `native_adapter_unavailable` or `native_capacity`, needs a per-call option the `DUET:` line rejects, or you must follow up a worker launched through Bash, load the `fugato:native-fallback` skill and follow it.';
+const NATIVE_GUIDE = 'Native Codex and Gemini workers are ready. Dispatch Codex with Agent(subagent_type: "fugato:codex-native", prompt: "<brief>") and Gemini (when agy is installed and full access is authorized) with Agent(subagent_type: "fugato:gemini-native", prompt: "<brief>") (a valid caller name is kept when free; otherwise the plugin assigns a scientist name and reports it in context); use fugato:codex-reviewer for read-only review, fugato:codex-investigator for read-only investigation, or fugato:codex-implementer for workspace-write implementation. Presets inherit saved worker defaults. Use --role <id> or --high-stakes (Codex) on a fresh dispatch to select its model and effort. An optional first prompt line DUET: --model <model> --effort <effort> --sandbox <mode> --fast|--normal|--ultrafast --fork --cwd <dir> sets task flags; preset sandbox overrides are refused. The agent result is the Fugato report; continue a worker or answer its question with SendMessage (for fugato:gemini-native pending questions, wait for the report and start SendMessage with "Answer <questionId>"). In-process teammates support bounded assignments, parent follow-ups and stop; team task claiming, plan approval and peer mailboxes are unsupported. Browser work and Computer Use run natively on Codex: an app not yet approved arrives as an approval question answered through SendMessage. If native dispatch returns `native_adapter_unavailable` or `native_capacity`, needs a per-call option the `DUET:` line rejects, or you must follow up a worker launched through Bash, load the `fugato:native-fallback` skill and follow it.';
 const PERSON_ORIGINS = ['composer', 'bridge', 'sdk'];
 const GUIDANCE_TTL_MS = 60000;
 let guidanceCache = null;
@@ -69,8 +69,18 @@ async function nativeGuidanceEnabled($) {
   })().finally(() => { delete entry.pending; });
   return entry.pending;
 }
+const supportsOption = (command, option) => COMMAND_OPTIONS[command].valueOptions?.includes(option)
+  || COMMAND_OPTIONS[command].internalValueOptions?.includes(option);
+function cancelArgs(state) {
+  const args = ['cancel', state.jobId, '--json'];
+  if (supportsOption('cancel', 'owner')) {
+    if (!state.ownerId) throw new Error('Fugato cancellation needs the recorded owner.');
+    args.push('--owner', state.ownerId);
+  }
+  return args;
+}
 // Final statuses whose Codex turn is known to have ended. Interrupted,
-// cancelled and failed jobs need a confirmed cancellation instead.
+// cancelled and failed jobs need additional evidence.
 const ENDED = ['completed', 'needs_input', 'blocked'];
 const CLOSED = 'native:closed:v1:';
 // Mirror state.mjs unresolvedTask's failed-result rule. A failed transport
@@ -84,12 +94,16 @@ const ended = (job, state) => (['interrupted', 'cancelled'].includes(job.status)
   || (!RECOVERY_STATUSES.includes(state.status)
     && ![...ACTIVE, ...RECOVERY_STATUSES].includes(job.recovery?.status)
     && !(job.result?.inferredCompletion === true && job.result.turnEnded === false)
-    && (ENDED.includes(job.status) || failedEnded(job)));
+    && (typeof job.turnEnded === 'boolean' ? (ENDED.includes(job.status) || job.status === 'failed') && job.turnEnded
+      : ENDED.includes(job.status) || failedEnded(job)));
+const feedbackEnded = (job, state) => !['interrupted', 'cancelled', 'owner_stopped', 'ownership_moved'].includes(job.status)
+  && !job.interruptionConfirmed && state.cancellation?.confirmation !== 'confirmed' && ended(job, state);
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 128, MAX_STORE_SIZE = 2 * 1024 * 1024;
 const nativeAgents = { plugin: 'fugato', key: 'nativeAgents' };
 const displayModel = job => job.result?.model || job.selectedModel || job.request?.model;
 const displayEffort = job => job.result?.effort ?? (job.selectedEffort !== undefined ? job.selectedEffort : job.request?.effort);
+const effectiveSandbox = job => job?.sandbox ?? job?.request?.turnSandbox ?? job?.request?.sandbox;
 // Display metadata only; the durable binding remains the execution authority.
 async function publishActivity($, state, job) {
   try {
@@ -126,7 +140,7 @@ const agentProse = text => /^(?:Codex|Antigravity):/.test(text);
 const GEMINI_FALLBACK = 'Check fugato status before retrying. For a confirmed unstarted assignment, dispatch fugato task --backend antigravity through background Bash; use the existing worker handle for a continuation.';
 const finished = state => state?.finishedAt && !state.incoming
   && state.status !== 'needs_answer' && state.answer?.status !== 'needs_answer';
-const ALLOWED = '--backend, --role, --high-stakes, --model, --effort, --sandbox, --fast/--normal, --cwd, --fork, --max-minutes, --max-tokens, --roundtable, --persona';
+const ALLOWED = '--backend, --role, --high-stakes, --model, --effort, --sandbox, --fast/--normal/--ultrafast, --cwd, --fork, --max-minutes, --max-tokens, --roundtable, --persona';
 // Display only: an entry exists only while this module owns a live flight.
 const liveProgress = new Map();
 const toolAgents = new Map(), agentDisplays = new Map();
@@ -272,8 +286,11 @@ function updateDisplay($, state, job) {
     if (typeof model === 'string') view.model = model;
     if (typeof effort === 'string') view.effort = effort;
     else if (job.selectedEffort === null) delete view.effort;
-    if (typeof request?.sandbox === 'string') view.sandbox = request.sandbox;
-    if (request && Object.hasOwn(request, 'serviceTier')) view.speed = request.serviceTier === 'priority' ? 'fast' : 'normal';
+    const sandbox = effectiveSandbox(job);
+    if (typeof sandbox === 'string') view.sandbox = sandbox;
+    if (request && Object.hasOwn(request, 'serviceTier')) {
+      view.speed = request.serviceTier === 'ultrafast' ? 'ultrafast' : request.serviceTier === 'priority' ? 'fast' : 'normal';
+    }
     view.question = ACTIVE.includes(job.status) && job.pendingQuestion?.answer === undefined
       && typeof job.pendingQuestion?.text === 'string' ? cleanDisplayText(job.pendingQuestion.text).slice(0, 200) : undefined;
   }
@@ -667,6 +684,45 @@ function boundedText(value, budget) {
   }
   return text;
 }
+// The companion has already fitted the C2 envelope. Native next/notice text
+// can grow it again. Keep literal approval operations and their choices intact.
+function fitNativeReport(report) {
+  const fits = () => {
+    const { summary, ...envelope } = report;
+    if (envelope.question?.kind === 'action-approval') envelope.question = { ...envelope.question, text: '' };
+    let bytes = 0;
+    for (const char of JSON.stringify(envelope)) {
+      const n = char.codePointAt(0);
+      bytes += n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4;
+      if (bytes > 2000) return false;
+    }
+    return true;
+  };
+  if (fits()) return report;
+  report = { ...report };
+  if (report.changedFiles?.length) {
+    report.changedFiles = [...report.changedFiles];
+    while (report.changedFiles.length) {
+      report.changedFiles.pop();
+      report.changedFilesOmitted = (report.changedFilesOmitted || 0) + 1;
+      if (fits()) return report;
+    }
+  }
+  // These two fields are the adapter's additions. Preserve their exact
+  // instructions in the separately budgeted summary when space is exhausted.
+  for (const field of ['notice', 'next']) if (report[field]) {
+    const instruction = report[field];
+    if (field === 'next') report.next = null;
+    else delete report.notice;
+    const tail = '\n\n' + instruction;
+    const original = report.summary || '';
+    const prefix = original.slice(0, Math.max(0, 8000 - tail.length)).replace(/[\uD800-\uDBFF]$/, '');
+    report.summary = prefix + tail;
+    if (prefix.length < original.length) report.summaryTruncated = true;
+    if (fits()) break;
+  }
+  return report;
+}
 // Active and unresolved recovery reports are consumed before native completion.
 const RECOVERY_STATUSES = ['unknown', 'unreachable'];
 // A turn whose job is still active or whose ending is unconfirmed never closes.
@@ -766,9 +822,9 @@ function reportMarkdown(props, e = {}, lineLimit = 60) {
   const morePaths = Math.max(0, paths.length - 5) + count(report.changedFilesOmitted);
   if (morePaths) changed.push(span((changed.length ? ' · ' : '') + `+${morePaths} more`, 'subtle'));
   if (changed.length) add('changed', [changed]);
-  const total = (Array.isArray(report.checks?.ran) ? report.checks.ran.length : 0) + count(report.checks?.omitted);
+  const captured = Array.isArray(report.checks?.ran) ? report.checks.ran.length : 0;
   const failed = count(report.checks?.failed);
-  if (total || failed) add('checks', [[span(`${total} passed`), ...(failed ? [span(' · ', 'subtle'), span(`${failed} failed`, 'error')] : [])]]);
+  if (captured || failed) add('checks', [[span(`${captured} captured`), ...(failed ? [span(' · ', 'subtle'), span(`${failed} failed`, 'error')] : [])]]);
   if (report.backend === 'antigravity' && Number.isSafeInteger(report.usage?.totalTokens) && report.usage.totalTokens >= 0) {
     add('usage', [[span(`Google Antigravity · ${plain(report.model || view?.model) || 'unknown model'} · ${compactNumber(report.usage.totalTokens)} tokens`)]]);
   }
@@ -841,9 +897,10 @@ function promptHeader(text) {
   }
   const header = firstLine.slice(prefix[0].length);
   const tokens = []; let token = '', quote = '', escaped = false, present = false;
-  for (const char of header) {
+  for (let i = 0; i < header.length; i++) {
+    const char = header[i];
     if (escaped) { token += char; escaped = false; present = true; }
-    else if (char === '\\' && quote !== "'") { escaped = true; present = true; }
+    else if (char === '\\' && (!quote || (quote === '"' && (header[i + 1] === '"' || header.slice(i + 1, i + 3) === '\\"')))) { escaped = true; present = true; }
     else if (quote) { if (char === quote) quote = ''; else token += char; }
     else if (char === '"' || char === "'") { quote = char; present = true; }
     else if (/\s/.test(char)) { if (present) tokens.push(token); token = ''; present = false; }
@@ -870,8 +927,8 @@ function parsePrompt(text) {
     const [, flag, inline] = match;
     if (seen.has(flag)) invalidHeader();
     seen.add(flag);
-    if (['--fast', '--normal', '--fork', '--high-stakes'].includes(flag)) {
-      if (inline !== undefined || (seen.has('--fast') && seen.has('--normal'))) invalidHeader();
+    if (['--fast', '--normal', '--ultrafast', '--fork', '--high-stakes'].includes(flag)) {
+      if (inline !== undefined || ['--fast', '--normal', '--ultrafast'].filter(speed => seen.has(speed)).length > 1) invalidHeader();
       flags.push(flag); continue;
     }
     if (!['--backend', '--role', '--model', '--effort', '--sandbox', '--cwd', '--max-minutes', '--max-tokens', '--roundtable', '--persona'].includes(flag)) invalidHeader();
@@ -1002,7 +1059,7 @@ async function prune($, { reserveCount = 0, reserveSize = 0, keepKey, pending = 
       if (value.intent?.kind === 'task' && job.dispatchNonce !== value.intent.nonce) return null;
       const recovery = result.recovery ?? job.recovery;
       const current = { ...value, status: recovery?.status || job.status };
-      if (!ended(job, current) && !(job.status === 'failed' && !recovery)) return null;
+      if (!ended(job, current) && !(job.status === 'failed' && job.turnEnded === undefined && !recovery)) return null;
       return { at: Date.parse(job.completedAt ?? job.updatedAt) };
     }
     const parked = value.status === 'needs_answer' || value.answer?.status === 'needs_answer';
@@ -1234,12 +1291,12 @@ const progressError = ($, error) => {
 };
 // Ancillary work commits a patch of the latest binding, never its old snapshot.
 // The turn check also fences callbacks from an older module after a reload.
-const save = ($, state, { fields, valid = () => true, close = false,
+const save = ($, state, { fields, valid = () => true, close = false, nonce,
   turnId = close ? state.intent?.turnId : bindingTurn(state) } = {}) => {
   const key = keyFor(state.session, state.agentId);
   return writeBinding(key, async () => {
     const current = await $.store.get(key);
-    if (!valid()) return false;
+    if (!valid() || (nonce !== undefined && current?.intent?.nonce !== nonce)) return false;
     if (current && bindingTurn(current) !== turnId) {
       if (!fields && !close) throw new Error('Native binding changed before persistence; refusing stale ownership.');
       return false;
@@ -1266,17 +1323,22 @@ async function saveReport($, state, report) {
     if (!report || UNSETTLED.includes(report.status) || (state.type !== GEMINI_AGENT_TYPE && report.status === 'needs_answer')) throw error;
   }
 }
-async function handles($, state, jobId, recovery = false, persist = true, { waitMs = 0, report, ...timing } = {}) {
+async function handles($, state, jobId, recovery = false, persist = true, { waitMs = 0, report, expectedOwner, ...timing } = {}) {
   const args = ['status', jobId, '--json', ...(waitMs ? ['--wait', '--timeout-ms', String(waitMs), '--poll-interval-ms', '250'] : [])];
   const { job, recovery: notice } = await snapshot($, state, args, timing);
-  if (!job || job.sessionId !== state.session) throw new Error('Fugato job is missing or belongs to another session.');
+  if (!job || job.id !== jobId) throw new Error('Fugato job is missing or has a different id.');
+  if (job.sessionId !== state.session || (expectedOwner && job.ownerId !== expectedOwner) || !originalOwner(state, job)) {
+    throw Object.assign(new Error('Fugato job ownership changed; refusing to adopt another owner implicitly.'), { ownershipMoved: true });
+  }
   if (state.intent?.kind === 'task' && job.dispatchNonce !== state.intent.nonce) throw new Error('Fugato dispatch nonce does not match the native launch intent.');
-  if (state.jobId === job.id && state.ownerId && state.ownerId !== job.ownerId) throw new Error('Fugato job ownership changed; refusing to adopt another owner implicitly.');
   if (notice) job.recovery = notice;
   const unresolved = [...ACTIVE, ...RECOVERY_STATUSES].includes(job.recovery?.status)
     || (job.result?.inferredCompletion === true && job.result.turnEnded === false);
   Object.assign(state, { jobId: job.id, ownerId: job.ownerId, threadId: job.threadId, worker: job.agentName,
     status: unresolved ? job.recovery?.status || 'unknown' : job.status });
+  if (state.intent && !state.intent.ownerId && state.ownerId) {
+    state.intent = { ...state.intent, ownerId: state.ownerId };
+  }
   if (job.request?.backend === 'antigravity') state.backend = 'antigravity';
   else delete state.backend;
   if (unresolved) delete state.finishedAt;
@@ -1297,10 +1359,14 @@ async function reconcile($, state, recovery = false, allowAbsent = false, { pers
   }
   if (!Array.isArray(status.running) || !Array.isArray(status.recent) || !Object.hasOwn(status, 'latestFinished')) throw new Error('Incomplete Fugato nonce reconciliation.');
   const jobs = [...(status.running || []), status.latestFinished, ...(status.recent || [])].filter(Boolean);
-  const matches = jobs.filter(job => job.sessionId === state.session && job.dispatchNonce === state.intent.nonce);
+  const matches = jobs.filter(job => sameDispatch(state, job));
   if (allowAbsent && matches.length === 0) return null;
   if (matches.length !== 1) throw new Error('Native launch intent has no unique recorded job. Refusing to redispatch; inspect fugato status before retrying.');
-  return handles($, state, matches[0].id, recovery, persist, { ...timing, report });
+  const matched = matches[0];
+  if (matched.sessionId !== state.session || !originalOwner(state, matched)) {
+    throw Object.assign(new Error('Fugato dispatch ownership moved.'), { ownershipMoved: true });
+  }
+  return handles($, state, matched.id, recovery, persist, { ...timing, report, expectedOwner: matched.ownerId });
 }
 // An addressed answer is reserved syntax even after its job has ended. For
 // live jobs the companion projects the unexpired question and atomically
@@ -1372,9 +1438,15 @@ async function drive($, e, state, progress, onLaunch) {
     const { notice, oversized } = state.incoming, previousAnswer = state.answer;
     if (notice?.duplicate) return previousAnswer || blocked('Roundtable notice already received; no work was repeated.', state);
     const gemini = state.type === GEMINI_AGENT_TYPE && !notice;
-    const answeringDisplayedQuestion = !notice && state.answer?.status === 'needs_answer';
+    const delivery = !gemini && !notice && (state.jobId || state.answeredTurn) && await mailboxBound($, state)
+      ? queuedMessage(input) : null;
+    if (delivery) input = delivery.text;
+    const answeringDisplayedQuestion = !notice && (delivery ? Boolean(delivery.questionId) : state.answer?.status === 'needs_answer');
+    if (delivery?.questionId && delivery.jobId !== state.jobId) {
+      return previousAnswer || blocked('That answer belongs to an earlier job.', state);
+    }
     if (!gemini && !input.trim()) return blocked('Empty native-agent message; nothing was dispatched.', state);
-    const refresh = gemini || notice || answeringDisplayedQuestion || ACTIVE.includes(state.status) || state.status === 'needs_answer';
+    const refresh = gemini || notice || answeringDisplayedQuestion || state.answer?.status === 'needs_answer' || ACTIVE.includes(state.status) || state.status === 'needs_answer';
     const job = state.jobId && refresh ? await handles($, state, state.jobId, false, false) : null;
     let answerId;
     if (gemini) {
@@ -1389,8 +1461,8 @@ async function drive($, e, state, progress, onLaunch) {
     } else if (job) {
       // Codex answers remain bound to the question last returned to Claude.
       const pending = ACTIVE.includes(job.status) && job.pendingQuestion?.answer === undefined ? job.pendingQuestion : null;
-      answerId = state.questionId;
-      questionChanged = pending?.id !== answerId;
+      answerId = delivery ? delivery.questionId : state.questionId;
+      questionChanged = !answerId || pending?.id !== answerId;
       // A pending question keeps the job running; its report says needs_answer.
       if (pending) state.status = 'needs_answer';
       if (notice) {
@@ -1405,7 +1477,8 @@ async function drive($, e, state, progress, onLaunch) {
       if (expiredAnswer) {
         // The persisted displayed result fixes this message's intent, even if
         // another answer path completed the job while the adapter was unloaded.
-        state.intent = { session: state.session, agentId: e.agentId, turnId: e.turnId, kind: 'answer', nonce: nonceFor(state.session, e.agentId, e.turnId) };
+        state.intent = { session: state.session, agentId: e.agentId, turnId: e.turnId, kind: 'answer',
+          nonce: nonceFor(state.session, e.agentId, e.turnId), ...(state.ownerId ? { ownerId: state.ownerId } : {}) };
         delete state.incoming;
         // The question expired or was answered elsewhere while Codex kept
         // working: attach this turn as the owner wait, never a new assignment.
@@ -1427,10 +1500,10 @@ async function drive($, e, state, progress, onLaunch) {
     }
     if (job && (!gemini || answerId)) {
       if (job.request?.permissionPolicy && job.request.permissionPolicy.mode !== (state.claudePermissionMode ?? state.permissionMode ?? 'unknown')) {
-        await companion($, state, ['cancel', state.jobId, '--json']);
+        await companion($, state, cancelArgs(state));
         return blocked(`Native permission mode changed; the live ${runtimeLabel(state)} turn must stop before continuing.`, state, 'native_permission_mode_changed');
       }
-      if ((state.status === 'needs_answer' || resumedWait) && state.permissionMode === 'plan' && job.request?.sandbox !== 'read-only') {
+      if ((state.status === 'needs_answer' || resumedWait) && state.permissionMode === 'plan' && effectiveSandbox(job) !== 'read-only') {
         return blocked(`Plan mode cannot resume a writable ${runtimeLabel(state)} turn; answer outside plan mode or start a read-only agent.`, state, 'native_plan_mode_read_only');
       }
     }
@@ -1440,7 +1513,8 @@ async function drive($, e, state, progress, onLaunch) {
     } else if (ACTIVE.includes(state.status)) return blocked(`${backendFor(state) === 'antigravity' ? 'An' : 'A'} ${runtimeLabel(state)} job is already running. Wait for completion before sending another assignment.`, state);
     else if (state.status === 'needs_answer') {
       // Headers are task settings only. A question answer's body is verbatim.
-      state.intent = { session: state.session, agentId: e.agentId, turnId: e.turnId, kind: 'answer', nonce: nonceFor(state.session, e.agentId, e.turnId) };
+      state.intent = { session: state.session, agentId: e.agentId, turnId: e.turnId, kind: 'answer',
+        nonce: nonceFor(state.session, e.agentId, e.turnId), ...(state.ownerId ? { ownerId: state.ownerId } : {}) };
       args = questionChanged
         ? ['wait', state.jobId, '--owner', state.ownerId, '--timeout-sec', WAIT_TIMEOUT_SEC]
         : ['answer', state.jobId, '--question', answerId, '--owner', state.ownerId, '--timeout-sec', WAIT_TIMEOUT_SEC];
@@ -1462,7 +1536,9 @@ async function drive($, e, state, progress, onLaunch) {
         }
         if (state.threadId) for (const flag of ['--roundtable', '--persona']) parsed.flags.splice(parsed.flags.indexOf(flag), 2);
       }
-      try { parsed = applyPreset(parsed, state.preset, state.permissionMode); }
+      const callerSandbox = parsed.flags.includes('--sandbox');
+      const preset = PRESETS[state.type];
+      try { parsed = applyPreset(parsed, preset); }
       catch (error) { if (['native_preset_sandbox', 'native_preset_backend'].includes(error.code)) return blocked(error.message, state, error.code); throw error; }
       // Older bindings could cache a rejected backend before recording a job.
       if (!state.jobId && !state.threadId) delete state.backend;
@@ -1482,17 +1558,19 @@ async function drive($, e, state, progress, onLaunch) {
       }
       if (state.permissionMode === 'plan') {
         const sandboxAt = parsed.flags.indexOf('--sandbox');
-        if (sandboxAt >= 0 && ['workspace-write', 'danger-full-access'].includes(parsed.flags[sandboxAt + 1])) {
+        if (callerSandbox && ['workspace-write', 'danger-full-access'].includes(parsed.flags[sandboxAt + 1])) {
           return blocked('Plan mode permits only the read-only Codex sandbox.', state, 'native_plan_mode_read_only');
         }
-        if (sandboxAt < 0) parsed.flags.push('--sandbox', 'read-only');
+        if (!callerSandbox && supportsOption('task', 'turn-sandbox')) parsed.flags.push('--turn-sandbox', 'read-only');
+        else if (sandboxAt < 0) parsed.flags.push('--sandbox', 'read-only');
+        else parsed.flags[sandboxAt + 1] = 'read-only';
       }
       if (!state.threadId && !hasRole && backend === 'codex' && state.effort && !parsed.flags.includes('--effort')) parsed.flags.push('--effort', state.effort);
       input = parsed.brief;
       if (!input.trim()) return blocked('Empty native-agent brief after DUET header; nothing was dispatched.', state);
       if (state.jobId && !state.threadId) return blocked(`Previous job has no ${runtimeLabel(state)} thread handle; refusing a replacement thread.`, state);
       if (parsed.cwd) {
-        const absolute = /^(\/|[A-Za-z]:[\\/])/.test(parsed.cwd) ? parsed.cwd : `${state.cwd}/${parsed.cwd}`;
+        const absolute = /^(\/|\\\\|[A-Za-z]:[\\/])/.test(parsed.cwd) ? parsed.cwd : `${state.cwd}/${parsed.cwd}`;
         const directory = await $.fs.stat(absolute, { resolve: true });
         if (directory.kind !== 'dir' || !directory.realPath) throw new Error('--cwd must resolve to an existing directory.');
         if (state.threadId && directory.realPath !== state.cwd) throw new Error('A native worker continuation must keep its original cwd. Use a new native agent for another workspace.');
@@ -1529,6 +1607,7 @@ async function drive($, e, state, progress, onLaunch) {
         && await reconcile($, state, true, true) === null)) {
         // An exited companion's error AND an authoritative empty nonce lookup close
         // only this rejected turn. Failed/ambiguous lookups still fail closed.
+        if (state.intent.kind === 'task') await releaseLifecycleBrief($, state);
         await closeTurn($, state);
         const message = args[0] === 'task' && args.includes('--fork')
           ? error.message.replace('Retry with --source <path-to-claude-jsonl>.',
@@ -1576,18 +1655,26 @@ async function cancel($, state, deadline) {
     try {
       const waitMs = Math.max(1, await processBudget($, timing) - 150);
       job = await handles($, state, state.jobId, true, false, { ...timing, waitMs });
-    } catch { /* A failed/timed-out observation must not suppress cancellation. */ }
+    } catch (error) {
+      if (error.ownershipMoved) throw error;
+      // A timed-out observation must not suppress cancellation.
+    }
     if (job?.interruptionConfirmed !== true) {
       const timing = { deadline, timeoutMs: 1500, reserveMs: 500 };
-      const request = await command($, state, ['cancel', state.jobId, '--json'], '', timing);
+      const request = await command($, state, cancelArgs(state), '', timing);
       let result, failure;
       try {
         result = await $.process.run(request.argv, { cwd: request.cwd, timeoutMs: await processBudget($, timing) });
       } catch (error) { failure = error; }
+      if (result?.exitCode === 2 && !result.isStdoutTruncated) {
+        let receipt;
+        try { receipt = JSON.parse(result.stdout); } catch { /* Still check the durable job below. */ }
+        if (receipt?.status === 'ownership_moved') throw Object.assign(new Error('Fugato dispatch ownership moved.'), { ownershipMoved: true });
+      }
       // The CLI may have sent its interrupt before timing out. Always use the
       // reserved final read to look for durable confirmation, even on rejection.
       try { job = await handles($, state, state.jobId, true, false, { deadline, timeoutMs: 500 }); }
-      catch (error) { failure ||= error; }
+      catch (error) { if (error.ownershipMoved) throw error; failure ||= error; }
       if (job?.interruptionConfirmed !== true) {
         if (!result) throw failure;
         state.cancellation = JSON.parse(result.stdout);
@@ -1601,6 +1688,7 @@ async function cancel($, state, deadline) {
     // have been checked. An attempted interrupt alone does not finish a turn.
     delete state.finishedAt;
   } catch (error) {
+    if (error.ownershipMoved) throw error;
     state.cancellation = { status: 'unconfirmed', message: 'Cancellation unconfirmed; inspect fugato status. Owner-loss and question timeout remain the fallback.',
       error: String(error?.message || error).slice(0, 200) };
   }
@@ -1743,11 +1831,13 @@ function progressFor($, e, state, publish, currentFlight, onLaunch) {
     return noticing;
   };
   const start = async () => {
-    if (!active() || notices.started || enrichmentFailed || !state.intent) return;
+    if (!active() || notices.started || enrichmentFailed || state.intent?.turnId !== e.turnId) return;
     if (!starting) starting = (async () => {
       // The CLI does not print a launch receipt. Resolve the durable nonce at
       // the first activity/heartbeat; never invent a handle or redispatch.
       const observed = { ...state };
+      const sameAttempt = () => active() && state.intent?.nonce === observed.intent?.nonce
+        && state.intent?.attemptId === observed.intent?.attemptId;
       const now = await $.clock.now();
       enrichmentDeadline ??= now + 15000;
       if (!active()) return;
@@ -1759,17 +1849,19 @@ function progressFor($, e, state, publish, currentFlight, onLaunch) {
         : reconcile($, observed, false, false, { persist: false, deadline });
       let job;
       try { job = await lookup; } finally { lookup = null; }
-      if (!active()) return;
+      if (!sameAttempt()) return;
       if (observed.intent?.turnId === e.turnId && observed.intent?.kind === 'task') await onLaunch?.();
-      if (!active()) return;
-      const fields = ['jobId', 'ownerId', 'threadId', 'worker', ...(observed.backend ? ['backend'] : [])];
+      if (!sameAttempt()) return;
+      const fields = ['jobId', 'ownerId', 'threadId', 'worker',
+        ...(observed.intent?.ownerId && !state.intent?.ownerId ? ['intent'] : []),
+        ...(observed.backend ? ['backend'] : [])];
       for (const field of fields) state[field] = observed[field];
       if (!state.status || ACTIVE.includes(state.status)) state.status = observed.status;
-      await persist(fields);
+      await save($, state, { fields, valid: sameAttempt, nonce: observed.intent.nonce });
       const gemini = job.request?.backend === 'antigravity';
       const model = gemini ? displayModel(job) : job.request?.model;
       const effort = gemini ? displayEffort(job) : job.request?.effort;
-      await notice(`${runtimeLabel(state)} worker ${job.agentName || state.name} started · job ${job.id} · ${model ?? 'server default'} / ${effort ?? 'server default'} / ${job.request?.sandbox}`);
+      await notice(`${runtimeLabel(state)} worker ${job.agentName || state.name} started · job ${job.id} · ${model ?? 'server default'} / ${effort ?? 'server default'} / ${effectiveSandbox(job)}`);
       if (!active()) return;
       // The first snapshot can precede ACP startup. Refresh the display until
       // the server confirms selection, even when the worker is otherwise quiet.
@@ -1888,7 +1980,7 @@ export function register(on) {
     if (binding?.isolation !== undefined) state.isolation = binding.isolation;
     if (binding?.effort !== undefined) state.effort = binding.effort;
     if (binding?.type) state.type = binding.type;
-    if (binding?.preset) state.preset = binding.preset;
+    if (isNativeType(state.type) && state.type !== AGENT_TYPE) state.preset = PRESETS[state.type];
     if (binding?.isTeammate) state.isTeammate = true;
     if (binding?.name && !resumedSpawns.has(key)) state.name = binding.name;
   };
@@ -1957,8 +2049,7 @@ export function register(on) {
   // arguments, including isolation and explicit effort; turn.step's effort also
   // includes the shell definition's low and cannot distinguish that default.
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
-    const respond = async input => {
-      const response = await next(input);
+    const checkedResponse = (input, response) => {
       if (paneTeammate(response?.result)) return { deny: JSON.stringify(blocked(
         `The host started teammate ${response.result.name || input.name || response.result.teammate_id} in a separate pane without a local loop. No ${runtimeLabel({ type: input.subagent_type })} job was dispatched; stop that teammate and select in-process mode.`, {}, 'native_teammate_unsupported')) };
       return response;
@@ -1996,9 +2087,17 @@ export function register(on) {
           'reserve-name', '--session-cwd', cwd, '--session', session,
           ...(preferred ? ['--preferred', e.name] : [])], { cwd, timeoutMs: await processBudget($, { deadline, timeoutMs: 2000 }) });
         if (result.exitCode === 0 && !result.isStdoutTruncated) {
-          const { name } = JSON.parse(result.stdout);
+          const { name, token } = JSON.parse(result.stdout);
           if (typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) {
-            const response = await respond({ ...e, name });
+            const input = { ...e, name };
+            const response = await next(input);
+            if (response?.deny !== undefined && typeof token === 'string' && token) {
+              // Only the host's own pre-spawn denial releases this reservation.
+              try { await $.process.run([executable, `${$.plugin.root}/scripts/codex-companion.mjs`,
+                'reserve-name', '--session-cwd', cwd, '--session', session, '--release-token', token], { cwd, timeoutMs: 1000 }); }
+              catch { /* Never replay a denied tool call to retry cleanup. */ }
+            }
+            if (paneTeammate(response?.result)) return checkedResponse(input, response);
             // Background launch acknowledgements carry no content array, so tell
             // the model through context (read after the result, never shown)
             // and leave the result itself untouched. A deny stays as it is.
@@ -2009,12 +2108,13 @@ export function register(on) {
           }
         }
       }
-      return respond(e);
+      return checkedResponse(e, await next(e));
     }
     return next(e);
   }).catch(passthrough);
   on('agent.spawn', async ($, e, next) => {
-    if (!isNativeType(e.subagentType)) {
+    const type = e.subagentType ?? (e.resume?.agentId && (await ours($, e.resume.agentId))?.type);
+    if (!isNativeType(type)) {
       const result = await next(e);
       // A fresh non-native spawn owns its id. A resume may arrive untyped for
       // any agent, so it never overwrites what is known about that agent.
@@ -2040,17 +2140,19 @@ export function register(on) {
         rememberDisplay(toolAgents, e.tool_use_id, result.agentId);
         invalidateProgress($);
         spawnBinding.agentId = result.agentId;
-        knownTypes.set(result.agentId, e.subagentType);
+        knownTypes.set(result.agentId, type);
         const name = (typeof result.teammateId === 'string' && result.teammateId.split('@')[0]) || e.name;
         const isTeammate = e.isTeammate || Boolean(result.teammateId);
         const key = keyFor(session, result.agentId);
+        // Every non-resume spawn gets a durable generation fence. Whether it
+        // replaces a predecessor controls only state inheritance below.
+        const fresh = !e.resume;
         // Retain the observation before any store access can fail. start and
         // step run in separate dispatches, but share this module's bindings.
-        observedBindings.set(key, { ...observedBindings.get(key), at: await $.clock.now(),
-          ...(!e.resume ? { type: e.subagentType,
-            ...(e.subagentType !== AGENT_TYPE ? { preset: PRESETS[e.subagentType] } : {}) } : {}),
+        observedBindings.set(key, { ...(e.resume ? observedBindings.get(key) : {}), at: await $.clock.now(), type,
+          ...(fresh ? { fresh: true } : {}),
           ...(isTeammate ? { isTeammate: true } : {}),
-          claudePermissionMode: e.permissionMode ?? 'unknown',
+          ...(!e.resume || e.permissionMode !== undefined ? { claudePermissionMode: e.permissionMode ?? 'unknown' } : {}),
           ...(isolation ? { isolation } : {}),
           ...(e.permissionMode !== undefined ? { permissionMode: e.permissionMode } : {}),
           ...(!e.resume && effort ? { effort } : {}),
@@ -2064,7 +2166,7 @@ export function register(on) {
         // One small durable guard (not the admission scan) until turn.start
         // persists the binding, so a reload in between still fails closed.
         await $.store.set(bindingFailedKey(session, result.agentId), { bindingPending: true, at: await $.clock.now(),
-          type: e.subagentType,
+          type, ...(fresh ? { fresh: true } : {}),
           ...(isTeammate ? { isTeammate: true } : {}) }).catch(() => {});
       }
       return result;
@@ -2081,7 +2183,10 @@ export function register(on) {
     // type with that name; roster discovery and durable bindings retain it.
     if (isNativeType(e.agent_type)) knownTypes.set(e.agent_id, e.agent_type);
     const result = await next(e);
-    if (await ours($, e.agent_id)) await captureStartContext($, e, result);
+    // Avoid discovery on empty starts and verified native types; still check
+    // ours() when additionalContext arrives for a named native teammate.
+    if (Array.isArray(result?.additionalContext) && result.additionalContext.length
+      && (isNativeType(e.agent_type) || await ours($, e.agent_id))) await captureStartContext($, e, result);
     return result;
   }).catch(passthrough);
   on('classic.SubagentStop', async ($, e, next) => {
@@ -2089,7 +2194,7 @@ export function register(on) {
     if (!await ours($, e.agent_id)) return result;
     const key = keyFor(e.session_id, e.agent_id);
     return observeStop($, e, result, { read: () => $.store.get(key), busy: () => dispatching.has(key),
-      inspect: state => handles($, state, state.jobId, false, false), ended });
+      inspect: state => handles($, state, state.jobId, false, false), ended: feedbackEnded });
   }).catch(passthrough);
   on('turn.start', async ($, e, next) => {
     const notice = await roundtableNotice($, e);
@@ -2102,7 +2207,7 @@ export function register(on) {
     try {
       // Per-agent waits and recovery lookups stay outside the shared queue:
       // another agent's turn.start budget runs while it waits there.
-      let state, candidate, bindingFailed;
+      let state, candidate, bindingFailed, fresh, recycled, samePendingTurn;
       const refuse = async code => {
         refusals.set(key, { turnId: e.turnId, report: admissionBlocked(code, candidate || state || { type: agent.type, agentId: e.agentId, name: agent.name }) });
         agentDisplays.delete(e.agentId);
@@ -2110,8 +2215,18 @@ export function register(on) {
         resumedSpawns.delete(key); observedBindings.delete(key);
         // Nothing launched: even a retained, versioned binding must lose this
         // spawn's guard so a later reload cannot mistake it for pending work.
-        if (state && !state.v && !state.intent && !state.incoming) await $.store.delete(key);
-        await $.store.delete(bindingFailedKey(session, e.agentId));
+        // If this fresh spawn recycled an existing agent id, delete the
+        // predecessor binding so no retry can inherit its job, thread or question.
+        let predecessorCleared = true;
+        if (recycled) {
+          try {
+            await writeBinding(key, async () => {
+              await $.store.delete(key);
+              await $.store.delete(closedKey(session, e.agentId));
+            });
+          } catch { predecessorCleared = false; }
+        } else if (state && !state.v && !state.intent && !state.incoming) await $.store.delete(key);
+        if (predecessorCleared) await $.store.delete(bindingFailedKey(session, e.agentId));
         await forgetLifecycle($, session, e.agentId);
       };
       const prepared = await (async () => {
@@ -2122,6 +2237,23 @@ export function register(on) {
         if (own.length || (!state && !observedBindings.has(key))) {
           await Promise.all(own.map(binding => binding.pending));
           state = await $.store.get(key);
+        }
+        bindingFailed = await $.store.get(bindingFailedKey(session, e.agentId));
+        fresh = Boolean(observedBindings.get(key)?.fresh || bindingFailed?.fresh);
+        const spawnType = observedBindings.get(key)?.type || bindingFailed?.type || agent.type;
+        // A reload can redeliver the exact same unresolved first-turn intent or
+        // pre-seeded incoming turn before any job handle is recorded. Keep that
+        // same-turn intent so turn.step reconciles by nonce instead of spawning
+        // a duplicate task, while fencing any prior job/answered/other-turn binding.
+        samePendingTurn = Boolean(state && !state.jobId && !state.threadId && !state.answeredTurn && !state.finishedAt
+          && state.type === spawnType
+          && ((state.intent?.turnId === e.turnId && state.intent.kind === 'task' && !state.intent.attemptId)
+            || (state.incoming?.turnId === e.turnId && state.incoming.text === e.text)));
+        recycled = Boolean(fresh && state && !samePendingTurn);
+        if (fresh && !samePendingTurn) {
+          // The host may recycle an agent id. A fresh spawn never inherits a job.
+          state = undefined;
+          refusals.delete(key);
         }
         let incomingText = e.text, oversized;
         if (incomingText.length > 65536) {
@@ -2159,7 +2291,6 @@ export function register(on) {
         refusals.delete(key);
         candidate = { ...(state || { type: agent.type || AGENT_TYPE, session, agentId: e.agentId, name: (agent.name !== e.agentId && agent.name) || observedBindings.get(key)?.name,
           bindingPending: !observedBindings.has(key) }), turnId: e.turnId, incoming: { turnId: e.turnId, text: incomingText, ...(oversized ? { oversized } : {}), ...(notice ? { notice } : {}) } };
-        bindingFailed = await $.store.get(bindingFailedKey(session, e.agentId));
         if (bindingFailed) candidate.bindingPending = true;
         restoreBinding(key, candidate);
         if (!candidate.v) {
@@ -2181,21 +2312,24 @@ export function register(on) {
           // snapshot, rebase admission fields, and charge its actual byte delta.
           const latest = await $.store.get(key);
           if (state && !latest) return 'native_binding_gone';
-          const value = { ...(latest || candidate), turnId: e.turnId, incoming: candidate.incoming,
-            v: latest?.v ?? candidate.v, cwd: latest?.cwd ?? candidate.cwd,
+          const previous = fresh && !samePendingTurn ? undefined : latest;
+          const value = { ...(previous || candidate), turnId: e.turnId, incoming: candidate.incoming,
+            v: previous?.v ?? candidate.v, cwd: previous?.cwd ?? candidate.cwd,
             ...(candidate.bindingPending ? { bindingPending: true } : {}) };
           delete value.finishedAt;
           restoreBinding(key, value);
           if (value.type === GEMINI_AGENT_TYPE) delete value.returnedTurn; // Discard the obsolete sender routing marker.
           if (budget.count + Number(!budget.keepSize) > MAX_RECORDS
             || budget.size - budget.keepSize + stateSize(value) > MAX_STORE_SIZE) return 'native_capacity';
-          if (!latest && (resumedSpawns.has(key) || (!observedBindings.has(key) && !bindingFailed))) return 'native_binding_gone';
+          const currentGuard = await $.store.get(bindingFailedKey(session, e.agentId));
+          if (!previous && (resumedSpawns.has(key) || (!observedBindings.has(key) && !currentGuard))) return 'native_binding_gone';
           // One retry while holding the slot; never recursively acquire save.
           try { await $.store.set(key, value); } catch { await $.store.set(key, value); }
           state = value;
           return null;
         });
         if (code) return await refuse(code);
+        if (recycled) await $.store.delete(closedKey(session, e.agentId));
         resumedSpawns.delete(key);
         if (!state.bindingPending) await $.store.delete(bindingFailedKey(session, e.agentId));
         observedBindings.delete(key);
@@ -2253,10 +2387,18 @@ export function register(on) {
         try { running.display.pane = (await $.command.list()).some(command => command.name === 'fugato-live'); } catch { /* Optional pane. */ }
         try { running.feed.home = await $.env.get('HOME'); } catch { /* Optional display shortening. */ }
         if (state.incoming?.turnId === e.turnId) rememberPrompt($, { ...e, text: state.incoming.text });
-        if (await $.store.get(bindingFailedKey(session, e.agentId))) state.bindingPending = true;
+        // A same-module spawn that never receives turn.start is an adapter
+        // delivery failure. After reload, the durable guard is authoritative
+        // and must fail closed as native_binding_unavailable.
+        if (await $.store.get(bindingFailedKey(session, e.agentId)) && !observedBindings.has(key)) state.bindingPending = true;
         restoreBinding(key, state);
+        state.type = agent.type;
+        if (observedBindings.get(key)?.fresh && state.v
+          && (state.answeredTurn === e.turnId || state.incoming?.turnId === e.turnId || state.intent?.turnId === e.turnId)) {
+          state.bindingPending = true;
+        }
         await prepareLifecycleStep($, e, state, { inspect: state => handles($, state, state.jobId, false, false),
-          ended, save: state => save($, state) });
+          ended: feedbackEnded, save: state => save($, state) });
         const turnNotice = (state.incoming?.turnId === e.turnId && state.incoming.notice) || notice;
         let accepting = null, noticeAccepted = false;
         const acceptNotice = async () => {
@@ -2309,6 +2451,7 @@ export function register(on) {
         if (state.intent?.turnId === e.turnId && (UNSETTLED.includes(state.status) || stopping)) {
           uncertain ||= UNSETTLED.includes(state.status) || !await isClosed($, state).catch(() => false);
         }
+        report = fitNativeReport(report);
         // Do not overwrite a different active turn's handles or saved answer.
         if (state.v === 2 && (state.incoming?.turnId === e.turnId || state.intent?.turnId === e.turnId)) {
           delete state.incoming;
@@ -2371,17 +2514,17 @@ export function register(on) {
     return yield* finish(e, blocked('Native adapter hook failed; inspect fugato status before retrying.', { agentId: e.agentId }));
   });
   on('turn.complete', async ($, e, next) => {
+    const deadline = e.isAborted ? await $.clock.now() + 4500 : undefined;
     if (e.isAborted && await ours($, e.agentId)) {
-      await abandonLifecycleStop($, e).catch(() => {});
       const sessionId = await $.session.id();
       const state = await $.store.get(keyFor(sessionId, e.agentId));
-      if (state && (state.turnId === e.turnId || state.intent?.turnId === e.turnId)) await stopRoundtableMember($, state).catch(() => {});
       // A cancelled wait may report owner_stopped before this callback. Still
       // cancel its recorded job; do not rely on the report's status label.
       // stopJob closes the turn (for a later SendMessage) only with evidence it
       // ended; a job that may still run keeps it open until fugato cancel.
       if (state?.intent?.turnId === e.turnId) {
-        const deadline = await $.clock.now() + 4500;
+        try { await stopJob($, state, deadline); }
+        catch (error) { if (error.ownershipMoved) return next(e); throw error; }
         // An aborted step may have synthesized its stop report because process
         // calls were already forbidden. Claude received that report even if
         // the worker has not finished interrupting yet.
@@ -2389,11 +2532,14 @@ export function register(on) {
             && ['interrupted', 'cancelled', 'owner_stopped'].includes(state.answer.status)) {
           try {
             await $.process.run(['node', `${$.plugin.root}/scripts/lib/report-delivery.mjs`, '--mark-emitted'], {
-              stdin: JSON.stringify({ sessionId, jobIds: [state.jobId] }), timeoutMs: 500
+              stdin: JSON.stringify({ sessionId, jobIds: [state.jobId] }), timeoutMs: await processBudget($, { deadline, timeoutMs: 500 })
             });
           } catch { /* Leave an undelivered-ending notice as the fallback. */ }
         }
-        await stopJob($, state, deadline);
+      }
+      await abandonLifecycleStop($, e).catch(() => {});
+      if ((state?.turnId === e.turnId || state?.intent?.turnId === e.turnId) && await $.clock.now() < deadline) {
+        await stopRoundtableMember($, state, undefined, deadline).catch(() => {});
       }
     }
     return next(e);

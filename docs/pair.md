@@ -5,11 +5,11 @@ Claude plans, writes the full brief and accepts every diff. Dispatch the
 primary Codex worker with `--role implement`. It defaults to
 `gpt-6.2-sol` / `high`. An optional Codex verifier uses `--role verify`
 (default `gpt-6.2-astra` / `xhigh`). Use `--normal` unless the user
-asks for fast speed. Apply the [high-stakes rule](ultra-codex.md#worker-roles)
+asks for fast speed. Apply the [high-stakes rule](ultra.md#worker-roles)
 and honor explicit user model and effort choices. Change the rows with
-`fugato setup --role-model id=model[:effort]`. The mode reminder shows default or overridden executor and verifier settings.
+`fugato setup --role-model id=model[:effort]`. The mode reminder prints `roles: default` when `implement` and `verify` use built-ins, or lists only overridden tuples; check `fugato models` or `fugato pair status` for the full effective role table.
 
-Back to the [README](../README.md). Compare [ultra](ultra-codex.md) for breadth
+Back to the [README](../README.md). Compare [ultra](ultra.md) for breadth
 and [duel](duel.md) for persistent adversarial work.
 
 ## Commands

@@ -104,8 +104,12 @@ export function compareWorkspaceSnapshots(before, after, eventFiles = []) {
   const observed = [];
   if (before.status !== "unavailable" && after.status !== "unavailable") {
     const unavailable = new Set([...before.unavailablePaths, ...after.unavailablePaths]);
+    // The index prefix is available even when a directory (gitlink) or an
+    // unstable file has no worktree fingerprint.
+    const indexEntry = value => value && !value.startsWith("untracked:") ? value.split(":", 1)[0] : null;
     for (const name of new Set([...before.files.keys(), ...after.files.keys()])) {
-      if (!unavailable.has(name) && before.files.get(name) !== after.files.get(name)) observed.push(name);
+      const a = before.files.get(name), b = after.files.get(name);
+      if (unavailable.has(name) ? indexEntry(a) !== indexEntry(b) : a !== b) observed.push(name);
     }
   }
   const root = before.root ?? after.root;

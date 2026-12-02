@@ -8,7 +8,7 @@ import { isNativeType } from './presets.mjs';
 import { PERSONA_IDS } from '../scripts/lib/roundtable-personas.mjs';
 
 const loops = new Map(), noticeTurns = new Map();
-let writes = Promise.resolve();
+const writes = new Map(), ending = new Map();
 const WAKE_GRACE_MS = 120000, DELIVERY_INTERVAL_MS = 5000, MAX_NOTICE_CHARS = 8192, MAX_RECORDS = 256, MAX_BYTES = 256 * 1024;
 const owned = key => key.startsWith(PREFIX) || key.startsWith(STOPPED);
 const memberKey = (session, room, name) => `${PREFIX}${session}:${room}:${name}`;
@@ -24,8 +24,9 @@ const stopKey = state => `${STOPPED}${state.session}:${state.agentId}`;
 
 // Do not cache durable rows: the recipient and the notifier both update them.
 async function read($, key, lease) { return await observed($, lease, () => $.store.get(key)) || {}; }
-function change($, key, update, lease) {
-  const pending = writes.then(async () => {
+async function change($, key, update, lease) {
+  const session = await observed($, lease, () => $.session.id());
+  const pending = (writes.get(session) || Promise.resolve()).then(async () => {
     const previous = await read($, key, lease), value = update(previous);
     let count = 0, bytes = 0, total = 0, existing = false;
     for (const other of await observed($, lease, () => $.store.keys())) {
@@ -44,7 +45,10 @@ function change($, key, update, lease) {
     await observed($, lease, () => $.store.set(key, value));
     return value;
   });
-  writes = pending.catch(() => {});
+  const settled = pending.catch(() => {}).finally(() => {
+    if (writes.get(session) === settled) writes.delete(session);
+  });
+  writes.set(session, settled);
   return pending;
 }
 function write($, key, value, lease) { return change($, key, () => value, lease); }
@@ -158,14 +162,20 @@ async function hasTimerWork($, context, loop, lease) {
   if (!dir) return true;
   const present = await safeFs($, lease, () => $.fs.exists(dir));
   if (!present.ok) return true;
-  if (!present.value) return false;
-  const listed = await safeFs($, lease, () => $.fs.list(dir));
+  const listed = present.value ? await safeFs($, lease, () => $.fs.list(dir)) : { ok: true, value: [] };
   if (!listed.ok) return !isMissing(listed.error);
   const ids = listed.value.filter(entry => entry?.kind === 'dir' && typeof entry.name === 'string'
     && entry.name.length <= 128 && ROOM_ID.test(entry.name)).map(entry => entry.name);
-  if (!ids.length) { loop.roomMeta?.clear(); return false; }
   const cache = loop.roomMeta ||= new Map(), current = new Set(ids), closedRooms = new Set();
   for (const id of cache.keys()) if (!current.has(id)) cache.delete(id);
+  const prefix = `${PREFIX}${context.session}:`, stoppedPrefix = `${STOPPED}${context.session}:`;
+  const keys = await observed($, lease, () => $.store.keys());
+  for (const key of keys) {
+    if (key.startsWith(prefix) && key.endsWith(':chair') && !current.has(key.slice(prefix.length, -6))) {
+      await observed($, lease, () => $.store.delete(key));
+    }
+  }
+  if (!ids.length) return false;
   for (const id of ids) {
     const file = `${dir}/${id}/room.json`, stat = await safeFs($, lease, () => $.fs.stat(file));
     if (!stat.ok) { if (!isMissing(stat.error)) return true; cache.delete(id); continue; }
@@ -187,8 +197,7 @@ async function hasTimerWork($, context, loop, lease) {
       if (room.sessionId === context.session && room.status === 'closed') closedRooms.add(id);
     } catch { return true; }
   }
-  const prefix = `${PREFIX}${context.session}:`, stoppedPrefix = `${STOPPED}${context.session}:`;
-  for (const key of await observed($, lease, () => $.store.keys())) {
+  for (const key of keys) {
     if (key.startsWith(stoppedPrefix)) {
       const record = await read($, key, lease);
       if (!record.synced || closedRooms.has(record.roomId)) return true;
@@ -222,11 +231,11 @@ async function run($, state, args, { input = '', timeoutMs = 5000, deadline, lea
   return JSON.parse(result.stdout);
 }
 
-export async function stopRoundtableMember($, state, lease) {
+export async function stopRoundtableMember($, state, lease, deadline = lease?.deadline) {
   if (!state?.roundtable || !PERSONA_IDS.includes(state.roundtable.persona)) return;
   const key = stopKey(state), record = { ...state.roundtable, session: state.session, cwd: state.cwd, agentId: state.agentId };
   await write($, key, record, lease);
-  await syncStop($, record, lease?.deadline, lease);
+  await syncStop($, record, deadline, lease);
 }
 async function syncStop($, record, deadline, lease) {
   if (record.synced) return;
@@ -293,14 +302,21 @@ async function deliverMember($, context, entry, deadline, lease, wake = false, r
   let record = await read($, key, lease);
   const maxSeq = Math.max(...entry.events.map(event => event.seq));
   if (!Number.isSafeInteger(maxSeq) || maxSeq < 1) return;
-  const acknowledge = upto => run($, context, ['forum', 'ack', entry.roomId, '--member', entry.name, '--upto', String(upto), '--json'], { deadline, lease });
+  const acknowledge = (upto, sealed) => run($, context, ['forum', 'ack', entry.roomId, '--member', entry.name,
+    '--upto', String(upto), ...(sealed ? ['--sealed'] : []), '--json'], { deadline, lease });
   const finish = async upto => {
-    record = await change($, key, current => ({ ...current, attempt: undefined, upto: Math.max(current.upto || 0, upto) }), lease);
-    await acknowledge(record.upto);
+    const sealed = record.attempt?.sealed ?? entry.sealed;
+    const field = sealed ? 'sealedUpto' : 'upto';
+    record = await change($, key, current => ({ ...current, attempt: undefined, ...(sealed ? {} : { opened: true }), [field]: Math.max(current[field] || 0, upto) }), lease);
+    await acknowledge(record[field], sealed);
   };
-  // Flush an unacknowledged prefix before interpreting a newer batch's wake
-  // flag, which may refer only to that already delivered prefix.
-  if (entry.events.some(event => event.seq <= (record.upto || 0))) { await acknowledge(record.upto); return; }
+  // Flush a lost sealed acknowledgement even if the first post arrived during delivery.
+  if (entry.events.some(event => event.kind === 'decision' && event.seq <= (record.sealedUpto || 0))) {
+    await acknowledge(record.sealedUpto, true); return;
+  }
+  if ((record.opened || (record.upto || 0) > (entry.sealedDecisionSeq || 0)) && entry.events.some(event => event.seq <= record.upto)) {
+    await acknowledge(record.upto, entry.sealed); return;
+  }
   const match = await resolveMember($, entry, context.session, lease);
   if (!match) return;
   const { agent, state } = match;
@@ -366,7 +382,7 @@ async function deliverMember($, context, entry, deadline, lease, wake = false, r
     if (!active(job) && !entry.wake) { await finish(maxSeq); return; }
     const text = entry.text;
     if (typeof text !== 'string' || !text.trim() || text.length > 65536) return;
-    attempt = { maxSeq, text: `[Fugato roundtable notice roundtable:${entry.roomId}:${entry.name}:${maxSeq}]\n${text}`, wake: entry.wake, jobId: job.id, phase: active(job) ? 'steer' : 'idle',
+    attempt = { maxSeq, sealed: entry.sealed, text: `[Fugato roundtable notice roundtable:${entry.roomId}:${entry.name}:${maxSeq}]\n${text}`, wake: entry.wake, jobId: job.id, phase: active(job) ? 'steer' : 'idle',
       deliveryId: `roundtable:${entry.roomId}:${entry.name}:${maxSeq}` };
     record = { ...record, attempt };
     await write($, key, { ...record, receipt: undefined }, lease);
@@ -440,6 +456,7 @@ async function chairNotice($, context, entry, deadline, lease, roomStatus) {
   // A lost receipt stays claimed; a definite refusal restores the exact cursor.
   const result = await observed($, lease, () => $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }));
   if (result?.deny !== undefined) await write($, key, record, lease);
+  else await run($, context, ['forum', 'ack', entry.roomId, '--member', 'chair', '--upto', String(upto), '--json'], { deadline, lease });
 }
 const entryKey = entry => entry && `${entry.roomId}:${entry.name || ''}`;
 const rotate = (entries, cursor) => {
@@ -490,12 +507,21 @@ async function deliveryPass($, loop, wake = false, token) {
     if (wake) loop.lastDeliveryAt = start;
     const deadline = start + (wake ? 10000 : 30000);
     lease.deadline = deadline - 2000;
-    const entries = await run($, context, ['forum', 'pending', '--json'], { deadline: start + 5000, lease });
+    const chairsAfter = {}, prefix = `${PREFIX}${context.session}:`;
+    for (const key of await observed($, lease, () => $.store.keys())) {
+      if (!key.startsWith(prefix) || !key.endsWith(':chair')) continue;
+      const upto = (await read($, key, lease)).upto;
+      if (Number.isSafeInteger(upto) && upto > 0) chairsAfter[key.slice(prefix.length, -6)] = upto;
+    }
+    const pageCursor = wake ? 'wakePageCursor' : 'timerPageCursor';
+    const entries = await run($, context, ['forum', 'pending', '--delivery', '--json'], {
+      input: JSON.stringify({ chairs: chairsAfter, next: loop[pageCursor] }), deadline: start + 5000, lease });
     if (!Array.isArray(entries)) return;
+    loop[pageCursor] = entries.at(-1)?.nextPage;
     const roomStatuses = new Map();
     const roomStatus = async (roomId, options) => {
       if (!options?.fresh && roomStatuses.has(roomId)) return roomStatuses.get(roomId);
-      const room = await run($, context, ['roundtable', 'status', roomId, '--json'], options);
+      const room = await run($, context, ['roundtable', 'status', roomId, '--delivery', '--json'], options);
       roomStatuses.set(roomId, room);
       return room;
     };
@@ -546,6 +572,8 @@ async function boundedPass($, loop, wake = false) {
 }
 
 export async function startRoundtableNotifier($) {
+  const session = await $.session.id();
+  ending.delete(session);
   const id = await scope($);
   if (!loops.has(id)) {
     const loop = { id, generation: 0, busy: false };
@@ -577,8 +605,29 @@ export function registerRoundtableNotifier(on) {
     if (e.sessionId) for (const loop of loops.values()) if (loop.id.startsWith(e.sessionId + ':')) invalidate(loop);
     const session = e.sessionId || await $.session.id();
     for (const loop of loops.values()) if (loop.id.startsWith(session + ':')) invalidate(loop);
-    await writes;
-    for (const key of await $.store.keys()) if (key.startsWith(`${PREFIX}${session}:`) || key.startsWith(`${STOPPED}${session}:`)) await $.store.delete(key);
+    const token = {};
+    ending.set(session, token);
+    let timer;
+    try {
+      const clean = async () => {
+        await writes.get(session);
+        if (ending.get(session) !== token) return;
+        for (const key of await $.store.keys()) {
+          if (ending.get(session) !== token) return;
+          if (key.startsWith(`${PREFIX}${session}:`)) {
+            if (key.endsWith(':chair')) continue;
+            const row = await $.store.get(key);
+            // A sent wake or a lost steering receipt can still settle on resume.
+            if (row?.attempt?.jobId && row.attempt.deliveryId) continue;
+          } else if (!key.startsWith(`${STOPPED}${session}:`)) continue;
+          if (ending.get(session) === token) await $.store.delete(key);
+        }
+      };
+      await Promise.race([clean(), new Promise(resolve => { timer = $.clock.after(1000, resolve); })]);
+    } finally {
+      timer?.cancel();
+      if (ending.get(session) === token) ending.delete(session);
+    }
     for (const key of noticeTurns.keys()) if (key.startsWith(session + ':')) noticeTurns.delete(key);
     return next(e);
   }).catch(($, e, next) => next(e));

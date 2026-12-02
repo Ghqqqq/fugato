@@ -1,5 +1,6 @@
 import "./test-environment.mjs";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,7 +16,7 @@ import { planRetention, applyRetention, runAutomaticRetention } from "../plugins
 
 const DAY = 86400000;
 const DEAD_PID = 2147483647;
-const cli = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const cli = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 
 function fixture({ git = false } = {}) {
   const root = makeTempDir("retention-state-"), cwd = path.join(root, "workspace");

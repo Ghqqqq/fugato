@@ -5,6 +5,7 @@ import { resolveIsolatedCodexHome } from "./codex-home.mjs";
 import { withJournalLock } from "./state.mjs";
 import { contextSetup } from "./setup-config.mjs";
 import { acpProcessGone, isAntigravityJob } from "./acp-process.mjs";
+import { supervisesQueueLease } from "./job-runtime.mjs";
 
 const alive = pid => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -42,31 +43,20 @@ export function tryAcquireConcurrency({ limit, jobFile = null, env = process.env
     }
     return anyGone;
   };
-  const preProbeDeadAcp = () => {
-    const probed = new Map();
-    let slots;
-    try { slots = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return probed; }
-    if (!validSlots(slots)) return probed;
-    const candidates = [];
-    for (const slot of slots) {
-      if (!slot.submitted || alive(slot.pid)) continue;
-      const job = readJob(slot.jobFile);
-      if (!ended(job) && isAntigravityJob(job) && job.acpProcessExited !== true) candidates.push({ token: slot.token, job });
-    }
-    probeDeadAcp(candidates, probed);
-    return probed;
-  };
   const transaction = (action, probed = new Map(), unprobed = null) => withJournalLock(directory, () => {
     let slots;
     try { slots = JSON.parse(fs.readFileSync(file, "utf8")); }
     catch (error) { if (error.code !== "ENOENT") throw error; slots = []; }
     if (!validSlots(slots)) throw new Error("Invalid concurrency state; refusing admission.");
+    const initialCount = slots.length;
     slots = slots.filter(slot => {
       const ownerAlive = alive(slot.pid);
-      // Live wrappers release in finally; never read jobs or spawn probes under the lock.
+      // Live wrappers release in finally. Probe orphaned ACP groups outside the lock.
       if (!slot.submitted || ownerAlive) return ownerAlive;
       const job = readJob(slot.jobFile);
-      if (ended(job)) return false;
+      // Older adversarial-review wrappers marked their reservation submitted.
+      if (job?.jobClass === "review") return false;
+      if (ended(job) && !job.acpTreeCleanupUnconfirmed) return false;
       if (isAntigravityJob(job)) {
         if (job.acpProcessExited === true) return false;
         if (probed.has(slot.token)) return !probed.get(slot.token);
@@ -75,7 +65,10 @@ export function tryAcquireConcurrency({ limit, jobFile = null, env = process.env
       }
       return true;
     });
-    const result = action(slots), temp = `${file}.${randomUUID()}.tmp`;
+    const pruned = slots.length !== initialCount;
+    const result = action(slots);
+    if (!pruned && !result) return result;
+    const temp = `${file}.${randomUUID()}.tmp`;
     try { fs.writeFileSync(temp, JSON.stringify(slots), { flag: "wx", mode: 0o600 }); fs.renameSync(temp, file); }
     finally { fs.rmSync(temp, { force: true }); }
     return result;
@@ -86,13 +79,29 @@ export function tryAcquireConcurrency({ limit, jobFile = null, env = process.env
     slots.push({ token, pid: process.pid, jobFile, submitted: false, ...(backend === "antigravity" ? { backend } : {}) });
     return true;
   };
-  const probed = preProbeDeadAcp(), unprobed = [];
+  const probed = new Map(), unprobed = [];
   let acquired = transaction(admit, probed, unprobed);
   if (!acquired && unprobed.length && probeDeadAcp(unprobed, probed)) acquired = transaction(admit, probed);
   if (!acquired) return null;
   return {
-    submitted: () => transaction(slots => { const slot = slots.find(slot => slot.token === token); if (!slot) throw new Error("Concurrency reservation disappeared."); slot.submitted = true; }),
-    release: () => transaction(slots => { const index = slots.findIndex(slot => slot.token === token); if (index >= 0) slots.splice(index, 1); })
+    submitted() {
+      if (jobFile && readJob(jobFile)?.jobClass === "review") return;
+      transaction(slots => {
+        const slot = slots.find(slot => slot.token === token);
+        if (!slot) throw new Error("Concurrency reservation disappeared.");
+        if (slot.submitted) return false;
+        slot.submitted = true;
+        return true;
+      });
+    },
+    release() {
+      transaction(slots => {
+        const index = slots.findIndex(slot => slot.token === token);
+        if (index < 0) return false;
+        slots.splice(index, 1);
+        return true;
+      });
+    }
   };
 }
 
@@ -100,12 +109,15 @@ export async function acquireConcurrency({ jobFile = null, signal = null, onQueu
   let queued = false;
   for (;;) {
     const limit = contextSetup({ env }).maxConcurrent;
-    if (limit === "off") { if (queued) onAdmitted?.(); return tryAcquireConcurrency({ limit, env }); }
+    if (limit === "off" && !queued) return tryAcquireConcurrency({ limit, env });
     const job = jobFile ? readJob(jobFile) : null;
-    if (signal?.aborted || job?.cancelRequested || (job?.leaseExpiresAt && job.leaseExpiresAt <= Date.now())) {
+    const expired = job?.leaseExpiresAt && job.leaseExpiresAt <= Date.now();
+    if (signal?.aborted || job?.cancelRequested || (expired && !supervisesQueueLease(signal, jobFile))) {
       throw Object.assign(new Error("Concurrency queue interrupted or owner lease expired."), { turnStatus: "notStarted" });
     }
-    const reservation = tryAcquireConcurrency({ limit, jobFile, env, backend: isAntigravityJob(job) ? "antigravity" : null, acpProcessGone: probeAcpGone });
+    // On wake the queue timer can run first. Wait for the supervising watchdog
+    // to adjust the deadline or abort before allowing admission.
+    const reservation = !expired && tryAcquireConcurrency({ limit, jobFile, env, backend: isAntigravityJob(job) ? "antigravity" : null, acpProcessGone: probeAcpGone });
     if (reservation) { if (queued) onAdmitted?.(); return reservation; }
     if (!queued) { queued = true; onQueued?.(); }
     if (signal?.aborted) continue;

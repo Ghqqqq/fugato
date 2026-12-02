@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -62,7 +63,7 @@ const {
   fs, path, makeTempDir, initGitRepo, run, activityReader, writeJobFile, upsertJob, directReport, splitRawArgumentString, spawnOwned, script, fixture, json, directLines, direct, waitUntil, job
 } = lifecycle;
 
-test("report commands resolve ambiguous, cross-workspace and adopted workers through the fugato CLI", t => {
+test("report commands resolve ambiguous, cross-workspace and adopted workers through the fugato CLI", async t => {
   // cli-3: a failure before thread creation has no task continuation.
   const startup = fixture("lost-turn:startup");
   const failed = startup.call("task", "--direct", "--quiet", "fixture");
@@ -99,7 +100,7 @@ test("report commands resolve ambiguous, cross-workspace and adopted workers thr
 
   const f = fixture("review-ok"), other = path.join(f.dir, "other-workspace");
   fs.mkdirSync(other); initGitRepo(other);
-  f.env.PATH = `${path.dirname(new URL("../plugins/codex/bin/duet", import.meta.url).pathname)}${path.delimiter}${f.env.PATH}`;
+  f.env.PATH = `${path.dirname(fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url)))}${path.delimiter}${f.env.PATH}`;
   const execute = (command, cwd = f.repo) => run("sh", ["-c", command], { cwd, env: f.env, input: "Complete the fixture follow-up." });
   for (const verb of ["wait", "answer", "cancel"]) {
     const missing = execute(`fugato ${verb} MissingWorker`);
@@ -154,7 +155,7 @@ test("report commands resolve ambiguous, cross-workspace and adopted workers thr
   const sequence = fixture("parent-question-sequence");
   const observer = path.join(sequence.dir, "observer's workspace");
   fs.mkdirSync(observer);
-  sequence.env.PATH = `${path.dirname(new URL("../plugins/codex/bin/duet", import.meta.url).pathname)}${path.delimiter}${sequence.env.PATH}`;
+  sequence.env.PATH = `${path.dirname(fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url)))}${path.delimiter}${sequence.env.PATH}`;
   const runSequence = (command, cwd = sequence.repo) => run("sh", ["-c", command], { cwd, env: sequence.env, input: "Small" });
   const rejectedAnswer = response => {
     assert.equal(response.status, 1);
@@ -193,7 +194,7 @@ test("report commands resolve ambiguous, cross-workspace and adopted workers thr
   // pending question in another workspace, both in the same Claude session.
   const p = fixture("w5-parent"), remote = path.join(p.dir, "remote");
   fs.mkdirSync(remote); initGitRepo(remote);
-  const duet = new URL("../plugins/codex/bin/duet", import.meta.url).pathname;
+  const duet = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
   const command = (...args) => run(duet, args, { cwd: p.repo, env: p.env, input: "Small" });
   const first = direct(command("task", "--fresh"));
   assert.equal(first.status, "needs_answer");
@@ -289,10 +290,20 @@ test("report commands resolve ambiguous, cross-workspace and adopted workers thr
   assert.equal(storedFixtureJob(names, broughtIn.jobId).threadId, threadSource.threadId);
   answer(broughtIn.worker); answer(resident.worker);
 
+  function paddedWorkspace(dir, targetBytes) {
+    let remote = path.join(dir, "quoted ' workspace");
+    while (Buffer.byteLength(remote) < targetBytes) {
+      const before = Buffer.byteLength(remote), remaining = targetBytes - before;
+      remote = remaining === 1 ? remote + "w" : path.join(remote, "w".repeat(Math.min(180, remaining - 1)));
+      assert.ok(Buffer.byteLength(remote) > before, "path padding must advance");
+    }
+    assert.equal(Buffer.byteLength(remote), targetBytes);
+    return remote;
+  }
+
   for (const [session, workspaceBytes] of [["other-session", 875], ["", 950]]) {
     const scoped = fixture("review-ok");
-    let remote = path.join(scoped.dir, "quoted ' workspace");
-    while (workspaceBytes && Buffer.byteLength(remote) < workspaceBytes) remote = path.join(remote, "w".repeat(Math.min(180, workspaceBytes - Buffer.byteLength(remote) - 1)));
+    const remote = paddedWorkspace(scoped.dir, workspaceBytes);
     fs.mkdirSync(remote, { recursive: true }); initGitRepo(remote);
     scoped.env.PATH = f.env.PATH;
     if (!session) scoped.env.CODEX_COMPANION_SESSION_ID = "";
@@ -313,16 +324,18 @@ test("report commands resolve ambiguous, cross-workspace and adopted workers thr
 
   for (const workspaceBytes of [875, 3000]) {
     const lost = fixture("lost-turn:inProgress");
-    let remote = path.join(lost.dir, "quoted ' workspace");
-    while (Buffer.byteLength(remote) < workspaceBytes) remote = path.join(remote, "w".repeat(Math.min(180, workspaceBytes - Buffer.byteLength(remote) - 1)));
-    assert.equal(Buffer.byteLength(remote), workspaceBytes);
+    const remote = paddedWorkspace(lost.dir, workspaceBytes);
     // macOS PATH_MAX is 1024: project the 3 KB report path onto a real job in
     // a shorter workspace, then execute its compact commands against that job.
     const actualWorkspace = workspaceBytes === 875 ? remote : lost.repo;
     if (workspaceBytes === 875) { fs.mkdirSync(remote, { recursive: true }); initGitRepo(remote); }
     const remoteFixture = { ...lost, repo: actualWorkspace };
     const failed = direct(lost.call("task", "--fresh", "--direct", "--timeout-sec", "1", "--cwd", actualWorkspace, "--sandbox", "read-only", "fixture"));
-    const predecessor = storedFixtureJob(remoteFixture, failed.jobId);
+    // The one-second observation can return before the runtime publishes its handles.
+    const predecessor = await waitForCondition(() => {
+      const stored = storedFixtureJob(remoteFixture, failed.jobId);
+      return stored.threadId && stored.turnId && stored;
+    }, "lost-turn fixture to publish its thread and turn");
     const refused = direct(lost.call("task", "--thread", predecessor.threadId, "--direct", "--cwd", actualWorkspace, "follow-up"), 2);
     assert.equal(refused.blockers[0].code, "thread_busy");
     const saved = storedFixtureJob(remoteFixture, refused.jobId);

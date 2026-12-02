@@ -17,14 +17,20 @@ export function newJobBudget(maxMinutes = null, maxTokens = null) {
 }
 
 export const budgetEnabled = budget => budget?.maxMinutes != null || budget?.maxTokens != null;
+export const questionExpired = (question, now) => Number.isFinite(question?.expiresAt) && now >= question.expiresAt;
 
 /** @param {any} job @param {number} [now] @param {{ running?: boolean, tokens?: number }} [options] */
 export function advanceBudget(job, now = Date.now(), { running, tokens } = {}) {
   if (!budgetEnabled(job.budget)) return job.budget;
   const budget = { ...job.budget };
-  const active = !budget.exceeded && !job.cancelRequested && job.status === "running" && Boolean(job.turnId) && !job.pendingQuestion;
-  if (budget.runningSince != null) budget.consumedMs += Math.max(0, now - budget.runningSince);
-  budget.runningSince = (running ?? active) && !budget.exceeded && !job.cancelRequested ? now : null;
+  const canRun = !budget.exceeded && !job.cancelRequested && budget.turnEndedAt == null;
+  const active = canRun && job.status === "running" && Boolean(job.turnId);
+  const expired = questionExpired(job.pendingQuestion, now);
+  // The question's caller may have died while the clock was paused. Charge
+  // from its deadline even if the first observation is several ticks later.
+  const since = budget.runningSince ?? (active && expired ? job.pendingQuestion.expiresAt : null);
+  if (since != null) budget.consumedMs += Math.max(0, now - since);
+  budget.runningSince = canRun && (running ?? (active && (!job.pendingQuestion || expired))) ? now : null;
   if (tokens !== undefined) budget.consumedTokens = Math.max(budget.consumedTokens, tokens);
   if (!budget.exceeded && !job.cancelRequested) {
     const limit = budget.maxMinutes != null && budget.consumedMs >= budget.maxMinutes * 60000 ? "max_minutes"

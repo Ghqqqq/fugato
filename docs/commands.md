@@ -24,7 +24,11 @@ refuse an explicit `--max-tokens` limit and ignore the saved default token
 limit because agy reports usage at the end of the turn.
 [Companion CLI](../plugins/codex/scripts/codex-companion.mjs)
 
-Native dispatch uses `fugato:gemini-native`. To answer a `needs_answer` report, send
+Native dispatch uses `fugato:gemini-native`. While a Gemini turn is running and
+has no pending question, a main-conversation `SendMessage` queues a mid-turn
+steering note delivered at the next parent-bridge tool boundary or denial-resume
+prompt (ineligible running turns refuse it; see
+[Mid-turn steering](antigravity.md#mid-turn-steering)). To answer a `needs_answer` report, send
 `Answer <questionId>` on the first line, using the displayed ID, then the
 answer body on the following lines. A permission answer must be exactly
 `Allow once`, the displayed `Allow "<prefix>" for this job`, `Deny`, or
@@ -163,16 +167,16 @@ If you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`. For planned,
 parallel work Claude honors the saved [worker dispatch](configuration.md#worker-dispatch)
 route: `bash` selects background `fugato task` immediately, while `auto` prefers it
 for 24 hours after the last native-unavailable observation, or until
-`fugato setup --dispatch` is run without `--dry-run`. Otherwise Claude
+`fugato setup --dispatch auto` (or another route) is run without `--dry-run`. Otherwise Claude
 uses `fugato:codex-native` from the first dispatch, without waiting for readiness.
 Background `fugato task` also handles `native_adapter_unavailable`,
 `native_capacity`, per-call options the `DUET:` line rejects, or follow-ups to
 Bash-launched workers; `fugato:codex-worker` is the Haiku fallback when neither
 path is available. See [direct mode](direct-mode.md).
 
-### `/fugato:ultra-codex`
+### `/fugato:ultra`
 
-Orchestrates substantive work with parallel Codex workers. Claude scouts,
+Orchestrates substantive work with parallel backend-neutral workers. Claude scouts,
 briefs, judges and integrates. Readers, independent designs/judges, area × lens
 reviews and varied searches scale to the work-list. Each accepted item advances
 when its dependencies are ready; wait for all results only for a shared contract,
@@ -180,12 +184,12 @@ comparison, deduplication or integration. Conversation and trivial mechanical
 edits stay inline; a single-file question is not an exemption.
 
 ```text
-Usage: /fugato:ultra-codex [on [--quick|--thorough] [--max-workers <n|auto|unlimited>] [<task>] | off | status | [--quick|--thorough] [--max-workers <n|auto|unlimited>] <task>]
+Usage: /fugato:ultra [on [--quick|--thorough] [--max-workers <n|auto|unlimited>] [<task>] | off | status | [--quick|--thorough] [--max-workers <n|auto|unlimited>] <task>]
 
-/fugato:ultra-codex on --thorough --max-workers auto
-/fugato:ultra-codex --quick add --json to the cancel command and cover it with a test
-/fugato:ultra-codex status
-/fugato:ultra-codex off
+/fugato:ultra on --thorough --max-workers auto
+/fugato:ultra --quick add --json to the cancel command and cover it with a test
+/fugato:ultra status
+/fugato:ultra off
 ```
 
 `--quick`/`--thorough` choose depth (default `auto`), with at most one selected.
@@ -197,14 +201,16 @@ existing saved caps are retained. It is advisory, not a runtime scheduler.
 Sixteen native read-only workers were measured in flight together; larger or
 heavy mutating fan-out is not a measured guarantee.
 
-Choose a [worker role](ultra-codex.md#worker-roles) for each fresh assignment
+Choose a [worker role](ultra.md#worker-roles) for each fresh assignment
 with `--role <id>`. Apply `--high-stakes` when the rule applies. Use normal
-speed by default and `--fast` only for Codex rows when the user requests it.
-SessionStart prints the full role table; the compact reminder shows Gemini availability and any overridden roles.
+speed by default, `--fast` only for Codex rows when the user requests it, and
+`--ultrafast` only for Codex rows when the user explicitly names ultrafast.
+SessionStart prints the full role table, including opt-in Claude rows. The compact reminder shows Gemini availability and any overridden roles. The legacy `/fugato:ultra-codex` command remains an alias.
 
 ### `/fugato:pair`
 
-One primary worker uses `--role implement` at normal speed to execute a
+One primary worker uses `--role implement` at normal speed (with `--fast` when
+requested, or `--ultrafast` only when the user explicitly names ultrafast) to execute a
 bounded task end to end. Claude plans, writes a full brief and accepts every
 diff with its own checks. Rework stays on the same thread for at most two rounds
 after the initial result. An optional read-only verifier uses `--role verify`
@@ -225,7 +231,8 @@ request. See [pair](pair.md) for acceptance, limits and escalation.
 ### `/fugato:duel`
 
 One Claude general-purpose subagent participates alongside one Codex worker
-at normal speed. The Codex party uses `--role implement` for the builder,
+at normal speed (with `--fast` when requested, or `--ultrafast` only when the
+user explicitly names ultrafast). The Codex party uses `--role implement` for the builder,
 `--role verify` for the breaker or `--role architect` for design and analysis.
 The Claude participant inherits the session model and consumes the owner's
 Claude quota. Claude's main loop relays every substantive exchange and
@@ -312,12 +319,12 @@ acceptance for consequential/conflicting claims. Details:
 CLI mode controls never take task text or start workers:
 
 ```text
-fugato ultra-codex [on|off|status] [options]
+fugato ultra [on|off|status] [options]
 fugato pair [on|off|status] [options]
 fugato duel [on|off|status] [options]
 fugato roundtable [on|off|status] [--intensity light|standard|deep|full] [--roles id,id]
 
-fugato ultra-codex on --thorough --max-workers unlimited
+fugato ultra on --thorough --max-workers unlimited
 fugato pair on
 fugato duel on --rounds 2
 fugato duel status --for-command
@@ -385,11 +392,18 @@ as `usageTotals`; missing usage is counted rather than treated as zero.
 ### `/fugato:result`
 
 Returns report v2: status, worker, jobId, summary, nonempty evidence, `next` and
-`details`. Add `--details` for full evidence, handles, runtime settings, artifact
-paths and complete review findings. Compact blockers already retain bounded
+`details`. Add `--details` for the expanded report projection: handles, runtime
+settings, artifact paths, complete review findings, `summary` capped at 8,000
+characters (`summaryTruncated` when cut), and bounded evidence lists
+(`touchedFiles`, `preExistingChanges`, `verification`, `keyFindings`,
+`assumptions` and `claimedVerification` capped at 500 entries of up to 2,000
+characters each; `deniedActions` at 500 entries with 1,000-character guidance,
+with `*Omitted` counters). Read `resultFile` for unabridged captured lists
+(persisted `structured` lists are also capped at 500 entries) or `rawOutputFile`
+for untruncated worker output. Compact blockers already retain bounded
 app/tab/session identifiers, cleanup status and safe approval identifiers when
-captured; `--details` preserves the full stored fields. It retrieves a result
-without starting another turn.
+captured; `--details` preserves the full stored blocker fields. It retrieves a
+result without starting another turn.
 
 ### `/fugato:cancel`
 
@@ -439,9 +453,10 @@ setup changes, with `--dry-run` to preview. See
 `fugato setup --persona-model id=model[:effort]` saves a persona mapping (Codex
 or `gemini-*` model); repeat the flag for different ids, or use `id=default` to remove both fields.
 Run it separately from other setup changes; `--dry-run --json` previews without
-writes. Setup JSON includes `personaModels` with effective model/effort values
-and per-field `saved`/`built-in` sources. Model-only changes clear the saved
-effort. See [persona models](roundtable.md#models-and-redefinition).
+writes. Setup JSON includes `personaModels` with effective model/effort values:
+`model.source` is `saved`, `legacy`, `fallback` (Codex fallback for a
+Gemini-backed role) or `built-in`; `effort.source` is `saved` or `built-in`.
+Model-only changes clear the saved effort. See [persona models](roundtable.md#models-and-redefinition).
 
 `fugato setup --dispatch auto|native|bash|default` selects Claude's dispatch
 guidance; run it separately from other setup changes. See
@@ -611,7 +626,7 @@ the next task starts a fresh broker. Both commands accept `--cwd <dir>` and
 | `fugato answer <worker> --question '<questionId>'` | Answer the displayed question ID from stdin and keep waiting; prefer the report's `next` verbatim |
 | `fugato wait <worker>` | Attach the sole owner wait and renew its lease |
 | `fugato result <worker>` | Retrieve report v2 if missing from the completion notification |
-| `fugato result <worker> --details` | Full evidence, settings, handles and artifact paths |
+| `fugato result <worker> --details` | Expanded evidence (bounded lists and summary), settings, handles and artifact paths |
 | `fugato status [worker]` | Observe jobs without renewing their lease |
 | `fugato cancel <worker>` | Cancel and report whether interruption was confirmed |
 | `fugato cancel --all` | Cancel this Claude session's active jobs in the workspace, with per-job outcomes |
@@ -621,14 +636,14 @@ the next task starts a fresh broker. Both commands accept `--cwd <dir>` and
 | `fugato doctor [--json] [--offline] [--cwd <dir>]` | Read-only diagnostics across Codex, Antigravity, dispatch, `fugato-live`, config conflicts, broker and state health; exit 0 on pass/warn, 1 on fail |
 | `fugato steer <jobId> --delivery-id <id> --owner <ownerId>` | Internal native-hook steering handoff, message on stdin; use SendMessage for native agents |
 | `fugato models [--json] [--all]` | Discover current account models and efforts, including hidden models with `--all`, and show the effective role table |
-| `fugato ultra-codex [on\|off\|status]` | Ultra session controls; task text belongs in the slash command |
+| `fugato ultra [on\|off\|status]` | Ultra session controls; `fugato ultra-codex` remains a legacy alias; task text belongs in the slash command |
 | `fugato pair [on\|off\|status]` | Pair session controls; one primary Codex thread |
 | `fugato duel [on\|off\|status]` | Duel session controls; `on --rounds <n>` sets 1–3 total rounds |
 | `fugato roundtable [on\|off\|status]` | Roundtable session mode controls; `on --intensity … --roles …` selects defaults |
 | `fugato roundtable start [--intensity …] [--roles id,id] [--persona-model id=model[:effort]]… [--high-stakes] [--run <runId>] [--json]` | Goal on stdin; returns room, chair card and member entries with `backend`, `agentType` (`fugato:codex-native` or `fugato:gemini-native`), `header` and `workspace` |
 | `fugato roundtable status <roomId> [--json]` / `pause\|resume <roomId>` | Inspect or control the room |
 | `fugato roundtable close <roomId> [--title t] [--label l] [--selects n] [--unreviewed reason]` | Close the room; with a title, `--selects` or a body on stdin, first records the chair's closing decision under the review gate. Closing does not cancel jobs |
-| `fugato forum read <roomId> [--after n] [--thread n] [--limit n] [--json]` | Chair index/thread reads |
+| `fugato forum read <roomId> [--after n] [--limit n] [--json]` / `--thread n` / `--resource <res> [--after n] [--limit n]` | Chair index, unpaged thread, or paged resource reads (`--thread` cannot combine with `--after`, `--limit` or `--resource`; use `--resource thread/<seq>` for paged threads) |
 | `fugato forum post <roomId> --kind <kind> [--thread n] [--reply-to n] [--title t] [--label l] [--ref r]… [--mention m]…` | Chair posts, body on stdin; see [forum](roundtable.md#the-forum) |
 | `fugato cleanup --dry-run --json` / `fugato cleanup --json` | Preview/apply retention (jobs, runs, markers, closed roundtable rooms, stale Antigravity admission locks, staged approval artifacts and threads) with read-only inert workspace and retained-room reporting; text output includes manual removal hints; `--days N` overrides the period |
 | `fugato journal <start\|use\|add\|validate\|close\|show\|list>` | Criteria (including `add withdraw`), verdicts and decisions; `start --switch` selects a new run while leaving the old one open; `use <runId>` selects an existing open run for the session |

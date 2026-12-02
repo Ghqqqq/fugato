@@ -13,7 +13,7 @@ import { ACTIVE, ASK_PARENT, PARENT_BRIDGE_ENV, recordedThreadJobs, askParentQue
 import { readRoom, assertChair, readIndex, readThread, readResource, postEvent, renderForum, unreadFooter, EVENT_KINDS } from "./lib/forum.mjs";
 import { readJobFile, resolveJobFile, updateJob } from "./lib/state.mjs";
 import { appendActivity } from "./lib/activity.mjs";
-import { drainGeminiNotes } from "./lib/steering.mjs";
+import { acknowledgeGeminiReply, drainGeminiNotes } from "./lib/steering.mjs";
 import { WORKSPACE_EXEC_CWD_ENV, WORKSPACE_READ_TOOLS, resolveWorkspaceExecRoot, callWorkspaceReadTool } from "./lib/workspace-read-tools.mjs";
 import { WORKSPACE_WRITE_TOOLS, WORKSPACE_WRITE_TOOL_NAMES, callWorkspaceWriteTool } from "./lib/workspace-write-tools.mjs";
 
@@ -97,7 +97,7 @@ async function jobForTurn(threadId, turnId) {
   }
 }
 
-const send = message => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+const send = (message, callback = undefined) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`, callback);
 const result = text => ({ content: [{ type: "text", text }], isError: false });
 // readOnlyHint matters: Codex treats un-annotated MCP tools as needing approval,
 // which the worker's "never" approval policy would turn into a failed call.
@@ -155,26 +155,40 @@ function formatSteeringNote(note) {
     : "[Chair steering update — apply immediately]";
   return `${header}\n${note.text}`;
 }
-async function withSteeringFooter(payload, job) {
-  if (!payload || !Array.isArray(payload.content) || backend !== "antigravity" || !job || !ACTIVE.has(job.status) || job.cancelRequested) return payload;
-  try {
-    if (jobBackend(job) !== "antigravity" || !job.workspaceRoot || !job.id) return payload;
-    const notes = await drainGeminiNotes(job.workspaceRoot, job.id, { turnId: job.turnId ?? null });
-    if (!notes.length) return payload;
-    return { ...payload, content: [...payload.content, { type: "text", text: notes.map(formatSteeringNote).join("\n\n") }] };
-  } catch {
-    return payload;
+async function sendToolResult(id, payload, job, signal) {
+  let notes = [];
+  if (backend === "antigravity" && ACTIVE.has(job?.status) && !job.cancelRequested && !signal?.aborted) {
+    try {
+      notes = await drainGeminiNotes(job.workspaceRoot, job.id, { turnId: job.turnId, reserveForReply: true });
+    } catch { /* A busy inbox must not drop the tool response. */ }
   }
+  if (signal?.aborted) return;
+  if (!notes.length) { send({ id, result: payload }); return; }
+  const content = [...payload.content, { type: "text", text: notes.map(formatSteeringNote).join("\n\n") }];
+  // A crash or failed write leaves the reservation for turn finalization.
+  // Never requeue it or send a second reply after a possibly successful write.
+  try {
+    await new Promise((resolve, reject) => send({ id, result: { ...payload, content } }, error => error ? reject(error) : resolve()));
+    await acknowledgeGeminiReply(job.workspaceRoot, job.id, notes);
+  } catch { /* Delivery remains uncertain. */ }
 }
 
+const questions = new Map();
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", createJsonLineReader(async line => {
   if (!line.trim()) return;
   let message;
   try { message = JSON.parse(line); } catch { return; }
   if (!message || typeof message !== "object" || Array.isArray(message)) return;
+  if (message.id === undefined) {
+    if (message.method === "notifications/cancelled") questions.get(message.params?.requestId)?.abort();
+    return;
+  }
   boundThread();
-  if (message.id === undefined) return; // notifications need no reply
+  const questionCall = message.method === "tools/call" && message.params?.name === TOOL.name ? new AbortController() : null;
+  if (questionCall) questions.set(message.id, questionCall);
+  const receivedAt = Date.now();
+  const reply = (payload, job) => sendToolResult(message.id, payload, job, questionCall?.signal);
   let activeJob = null;
   try {
     switch (message.method) {
@@ -194,23 +208,24 @@ process.stdin.on("data", createJsonLineReader(async line => {
         if (name !== TOOL.name && !forumTool && !workspaceTool) { send({ id: message.id, error: { code: -32602, message: "Unknown tool" } }); break; }
         if (!forumTool && !workspaceTool && !valid(args)) {
           const errJob = footerJobForError();
-          send({ id: message.id, result: await withSteeringFooter(withUnreadFooter({ ...result("Invalid ask_parent arguments: question (<=1000 chars) and up to 6 options (<=160 chars) are accepted."), isError: true }, name, errJob), errJob) });
+          await reply(withUnreadFooter({ ...result("Invalid ask_parent arguments: question (<=1000 chars) and up to 6 options (<=160 chars) are accepted."), isError: true }, name, errJob), errJob);
           break;
         }
         const threadId = boundThread();
         const turnId = _meta?.["x-codex-turn-metadata"]?.turn_id;
         const job = threadId && !(typeof _meta?.threadId === "string" && _meta.threadId !== threadId)
           ? await jobForTurn(threadId, validTurn(turnId) ? turnId : null) : null;
+        if (questionCall?.signal.aborted) break;
         if (!job) { send({ id: message.id, result: { ...result("No Fugato task is listening on this thread right now. Proceed on a conservative assumption within the authorized scope and report it."), isError: true } }); break; }
         activeJob = job;
         if (workspaceTool && WORKSPACE_WRITE_TOOL_NAMES.includes(name)) {
           const outcome = callWorkspaceWriteTool(name, args === undefined ? {} : args, workspaceRoot, { env: process.env });
           if (!outcome.result.isError && outcome.fileChange) recordBridgeFileChange(job, outcome.fileChange);
-          send({ id: message.id, result: await withSteeringFooter(withUnreadFooter(outcome.result, name, job), job) });
+          await reply(withUnreadFooter(outcome.result, name, job), job);
           break;
         }
         if (workspaceTool) {
-          send({ id: message.id, result: await withSteeringFooter(withUnreadFooter(await callWorkspaceReadTool(name, args === undefined ? {} : args, workspaceRoot), name, job), job) });
+          await reply(withUnreadFooter(await callWorkspaceReadTool(name, args === undefined ? {} : args, workspaceRoot), name, job), job);
           break;
         }
         if (forumTool) {
@@ -222,17 +237,17 @@ process.stdin.on("data", createJsonLineReader(async line => {
           if (name === "forum_read") {
             const view = args?.resource !== undefined ? readResource(roomId, author, args.resource, process.env, args)
               : args?.thread !== undefined ? readThread(roomId, author, args.thread) : readIndex(roomId, author, args ?? {});
-            send({ id: message.id, result: await withSteeringFooter(result(renderForum(view)), job) });
+            await reply(result(renderForum(view)), job);
           } else {
             const event = postEvent(roomId, author, args);
-            send({ id: message.id, result: await withSteeringFooter(withUnreadFooter(result(`Posted #${event.seq} ${event.kind} as ${event.author.name} in thread #${event.thread}${event.initial ? "; your first round is now unsealed" : ""}.`), name, job), job) });
+            await reply(withUnreadFooter(result(`Posted #${event.seq} ${event.kind} as ${event.author.name} in thread #${event.thread}${event.initial ? "; your first round is now unsealed" : ""}.`), name, job), job);
           }
           break;
         }
         const callId = typeof _meta?.callId === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(_meta.callId) ? _meta.callId : null;
-        const { text, resolution } = await askParentQuestion(job.workspaceRoot, job.id, { question: args.question, options: args.options ?? [], callId }, { caller, turnId: job.turnId });
+        const { text, resolution } = await askParentQuestion(job.workspaceRoot, job.id, { question: args.question, options: args.options ?? [], callId }, { caller, turnId: job.turnId, receivedAt, cancelSignal: questionCall.signal });
         const askPayload = withUnreadFooter(result(text), name, job);
-        send({ id: message.id, result: ["interrupted", "cancelled"].includes(resolution) ? askPayload : await withSteeringFooter(askPayload, job) });
+        await reply(askPayload, ["interrupted", "cancelled"].includes(resolution) ? null : job);
         break;
       }
       default:
@@ -242,8 +257,11 @@ process.stdin.on("data", createJsonLineReader(async line => {
     const label = message.params?.name?.startsWith("forum_") ? "Roundtable forum"
       : message.params?.name?.startsWith("workspace_") ? "Workspace tool" : "Parent question";
     const payload = { ...result(`${label} unavailable (${error instanceof Error ? error.message : String(error)}). Proceed conservatively and report missing essential input.`), isError: true };
-    send({ id: message.id, result: message.method === "tools/call" ? await withSteeringFooter(withUnreadFooter(payload, message.params?.name, activeJob), activeJob) : payload });
+    await reply(withUnreadFooter(payload, message.params?.name, activeJob), activeJob);
+  } finally {
+    if (questionCall && questions.get(message.id) === questionCall) questions.delete(message.id);
   }
 }));
-process.stdin.on("end", () => process.exit(0));
-process.stdout.on("error", () => process.exit(0));
+const cancelQuestions = () => { for (const controller of questions.values()) controller.abort(); };
+process.stdin.on("end", cancelQuestions);
+process.stdout.on("error", () => { cancelQuestions(); process.stdin.destroy(); });

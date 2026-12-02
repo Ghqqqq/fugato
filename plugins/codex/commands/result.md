@@ -17,8 +17,13 @@ DUET_ARGS
 
 Present the command's report v2 unchanged. Preserve status, worker, jobId, summary,
 nonempty evidence, `next` and `details`; `blocked` and `needs_input` are not success.
-Use `fugato result <worker> --details` when the user requests full evidence, handles,
-settings, artifact paths, complete review text/findings or full blocker fields.
+Use `fugato result <worker> --details` when the user requests the expanded
+projection: evidence lists (capped at 500 entries of up to 2,000 characters,
+or 1,000 for `deniedActions` guidance, with `*Omitted` counts), an 8,000-character
+summary, handles, settings, artifact paths, complete review text/findings or full
+blocker fields. Unabridged captured lists live in `resultFile` (persisted
+`structured` lists are also capped at 500 entries), and untruncated worker output
+lives in `rawOutputFile`.
 Compact blockers already retain bounded app/tab/session identifiers, cleanup
 status and safe method/kind/server/origin approval identifiers when captured.
 For `thread_busy`, preserve `next` as the owning job's pinned answer or recovery

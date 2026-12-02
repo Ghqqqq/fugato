@@ -15,7 +15,7 @@ const object = value => value !== null && typeof value === "object" && !Array.is
 const strings = value => Array.isArray(value) && value.every(item => typeof item === "string");
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const nullableString = value => value === null || typeof value === "string";
-const fields = new Set(["status", "worker", "jobId", "backend", "provider", "model", "summary", "summaryTruncated", "blockers", "question", "changedFiles", "changedFilesOmitted", "changedFilesShared", "changedFilesNote", "checks", "assumptions", "keyFindings", "unconsumedSteers", "unconsumedSteersOmitted", "deniedActions", "deniedActionsOmitted", "denialResumes", "notice", "usage", "next", "details"]);
+const fields = new Set(["status", "worker", "jobId", "backend", "provider", "model", "summary", "summaryTruncated", "blockers", "blockersOmitted", "question", "changedFiles", "changedFilesOmitted", "changedFilesShared", "changedFilesNote", "checks", "assumptions", "keyFindings", "unconsumedSteers", "unconsumedSteersOmitted", "deniedActions", "deniedActionsOmitted", "denialResumes", "notice", "usage", "next", "details"]);
 const deniedActionFields = new Set(["code", "guidance", "tool", "target"]);
 const usageFields = ["inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"];
 const terminal = new Set(["completed", "needs_input", "blocked", "failed", "cancelled", "interrupted", "owner_stopped", "error"]);
@@ -212,9 +212,11 @@ export function isC2Report(value) {
   if ("notice" in value && (typeof value.notice !== "string" || !value.notice.trim() || value.notice.length > 600)) return false;
   if ("unconsumedSteersOmitted" in value && !count(value.unconsumedSteersOmitted)) return false;
   if ("unconsumedSteers" in value && (!Array.isArray(value.unconsumedSteers) || value.unconsumedSteers.length === 0 || value.unconsumedSteers.length > 3
-      || !value.unconsumedSteers.every(entry => object(entry) && Object.keys(entry).every(k => k === "id" || k === "text")
+      || !value.unconsumedSteers.every(entry => object(entry) && Object.keys(entry).every(k => k === "id" || k === "text" || k === "status")
+        && (!("status" in entry) || entry.status === "unknown")
         && typeof entry.id === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(entry.id)
         && typeof entry.text === "string" && entry.text.trim().length > 0 && entry.text.length <= 240))) return false;
+  if ("blockersOmitted" in value && !count(value.blockersOmitted)) return false;
   if ("deniedActionsOmitted" in value && !count(value.deniedActionsOmitted)) return false;
   if ("denialResumes" in value && (!Number.isSafeInteger(value.denialResumes) || value.denialResumes <= 0)) return false;
   if ("deniedActions" in value && (!Array.isArray(value.deniedActions) || value.deniedActions.length > 3

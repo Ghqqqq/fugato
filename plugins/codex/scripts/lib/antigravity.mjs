@@ -378,7 +378,8 @@ export function acpPolicyDenial(tool, executionCwd, env = process.env) {
         if (!inside.allowed) return deny("outside_workspace", "Commands must run inside the job execution directory.", candidate);
       }
       for (const commandLine of [...new Set(fields.commands)]) {
-        const verdict = evaluateCommand(commandLine, { executionCwd: root, env });
+        // Relative operands resolve from the request's own working directory.
+        const verdict = evaluateCommand(commandLine, { executionCwd: root, commandCwd: base, env });
         if (!verdict.allowed) return deny(verdict.code, verdict.reason, commandLine);
       }
     }
@@ -1192,9 +1193,17 @@ export async function runAntigravityTurn(cwd, options = {}) {
     options.signal?.removeEventListener("abort", abort);
     try {
       if (client) {
-        const { exited } = await client.close();
-        cleanupConfirmed = exited;
-        if (exited) persist({ acpProcessExited: true });
+        const { exited, treeConfirmed, error: closeError } = await client.close();
+        const treeUnconfirmed = treeConfirmed === false || closeError?.code === "ACP_TREE_UNCONFIRMED";
+        cleanupConfirmed = exited && !treeUnconfirmed;
+        if (cleanupConfirmed) persist({ acpProcessExited: true });
+        else if (submitted && treeUnconfirmed) {
+          persist({ acpTreeCleanupUnconfirmed: true });
+          blockers.push({
+            code: "acp_tree_unconfirmed",
+            message: closeError?.message || "Could not confirm Antigravity ACP process tree cleanup."
+          });
+        }
       }
     } finally {
       releaseAdmission?.();
@@ -1254,6 +1263,7 @@ export async function runAntigravityTurn(cwd, options = {}) {
     turnStatus, turnEnded, stopReason, turnInterruptAttempted: cancelRequested && submitted,
     ...(denialResumes ? { denialResumes } : {}),
     interruptionConfirmed: stopReason === "cancelled", acpProcessExited: cleanupConfirmed,
+    ...(blockers.some(blocker => blocker.code === "acp_tree_unconfirmed") ? { acpTreeCleanupUnconfirmed: true } : {}),
     sandbox: "danger-full-access", approvalPolicy: options.onApprovalRequest ? "antigravity-rules+parent-once" : "antigravity-rules+deny",
     model, effort, ...(usage ? { usage } : {}),
     ...(unconsumedSteers.length ? { unconsumedSteers } : {}),

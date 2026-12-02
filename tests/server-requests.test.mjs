@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +10,7 @@ import { verifyApprovalArtifact } from "../plugins/codex/scripts/lib/approval-ar
 import { makeTempDir, initGitRepo, run, requireLocalSockets, readyBroker } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const policy = { threadId: "thread-1", turnId: "turn-1", approvedBrowserOrigins: ["https://example.com"] };
 function request(patch = {}) {
   return { id: 7, method: "item/commandExecution/requestApproval", params: {
@@ -291,7 +292,7 @@ test("shared broker delivers task server requests and origin approvals to the ac
     assert.deepEqual(f.state().serverRequestReplies[0].result, { decision: "accept" });
     assert.equal(fs.readFileSync(status.job.logFile, "utf8").split("Server request ").length - 1, 8);
   } finally {
-    const hook = new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url).pathname;
+    const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
     const cleanup = run(process.execPath, [hook, "SessionEnd"], { cwd: f.repo, env: f.env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: f.repo }) });
     assert.equal(cleanup.status, 0, cleanup.stderr);
   }

@@ -1,5 +1,6 @@
 import "./test-environment.mjs";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -16,7 +17,7 @@ import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { createMemberWorkspaces } from "../plugins/codex/scripts/lib/roundtable-workspaces.mjs";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
 
-const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 function fixture({ git = false } = {}) {
   const dir = makeTempDir("forum-"), env = { ...process.env, CODEX_COMPANION_HOME: path.join(dir, "isolated"), CODEX_COMPANION_SESSION_ID: "chair-session" };
   if (git) {
@@ -120,10 +121,16 @@ test("member summaries show recent bounded history and page the remaining jobs a
   assert.match(renderForum(summary), /22 jobs omitted/); assert.match(renderForum(summary), /22 commits omitted/);
   const jobs = [], allCommits = [];
   let page = { resource, after: 0, limit: 5000 };
+  const maxIterations = 32;
+  let iterations = 0;
   while (page) {
+    assert.ok(++iterations <= maxIterations, `pagination exceeded ${maxIterations} iterations`);
     const view = readResource(id, "chair", page.resource, f.env, page);
     assert.ok(view.member.jobs.length <= 25); assert.ok(view.member.workspace.commits.length <= 25);
-    jobs.push(...view.member.jobs.map(job => job.jobId)); allCommits.push(...view.member.workspace.commits); page = view.next;
+    jobs.push(...view.member.jobs.map(job => job.jobId)); allCommits.push(...view.member.workspace.commits);
+    if (view.next) assert.ok(Number.isInteger(view.next.after) && view.next.after > page.after && view.next.after < 32,
+      "next page must advance within the 32 fixture entries");
+    page = view.next;
   }
   assert.deepEqual(jobs, Array.from({ length: 32 }, (_, index) => `history-${31 - index}`)); assert.deepEqual(allCommits, commits);
   const cli = json(f.call(["forum", "read", id, "--resource", resource, "--after", "10", "--limit", "2", "--json"]));
@@ -230,25 +237,58 @@ test("object resources summarize members and bound candidate diffs without bypas
   assert.equal(f.call(["forum", "read", id, "--resource", "member/critic", "--after", "0", "--limit", "1"]).status, 0);
   assert.equal(git(["rev-parse", "HEAD"]), head); assert.equal(git(["status", "--porcelain"]), "?? local.txt");
   storeMemberJob(f, "critic", "resource-job", { status: "running", request: { roundtable: { roomId: id, persona: "critic" } } });
-  const bridge = spawn(process.execPath, [new URL("../plugins/codex/scripts/parent-bridge-mcp.mjs", import.meta.url).pathname], {
+  const bridge = spawn(process.execPath, [fileURLToPath(new URL("../plugins/codex/scripts/parent-bridge-mcp.mjs", import.meta.url))], {
     cwd: f.dir, env: { ...f.env, CODEX_COMPANION_BRIDGE_CWD: f.dir, CODEX_COMPANION_BRIDGE_JOB: "resource-job" }, stdio: ["pipe", "pipe", "pipe"] });
   const closed = new Promise(resolve => bridge.once("close", resolve));
+  let stderr = "";
+  bridge.stderr.setEncoding("utf8");
+  bridge.stderr.on("data", chunk => { stderr += chunk; });
+  const stopped = new Promise(resolve => {
+    bridge.once("exit", (code, signal) => resolve(new Error(`Forum bridge exited (${signal ?? code})${stderr ? `: ${stderr.trim()}` : ""}`)));
+    bridge.once("error", resolve);
+    bridge.stdin.on("error", resolve);
+  });
+  const withinDeadline = (promise, label, timeoutMs = 15_000) => {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+    });
+    return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+  };
   const reader = createInterface({ input: bridge.stdout }), replies = reader[Symbol.asyncIterator]();
-  t.after(async () => { reader.close(); bridge.kill(); await closed; });
+  let closingBridge = null;
+  const closeBridge = () => {
+    if (closingBridge) return closingBridge;
+    closingBridge = (async () => {
+      reader.close();
+      try { bridge.stdin.end(); } catch {}
+      if (bridge.exitCode === null && bridge.signalCode === null) {
+        try { bridge.kill("SIGKILL"); } catch {}
+      }
+      await withinDeadline(closed, "forum bridge close");
+    })();
+    return closingBridge;
+  };
+  t.after(async () => { await closeBridge(); });
   const request = async (seq, method, params) => {
     bridge.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: seq, method, params })}\n`);
-    const next = await replies.next(); assert.equal(next.done, false);
+    const next = await withinDeadline(Promise.race([replies.next(), stopped.then(error => { throw error; })]), method);
+    assert.equal(next.done, false, `Forum bridge closed stdout before responding to ${method}`);
     const response = JSON.parse(next.value); assert.equal(response.id, seq); return response.result;
   };
-  const listing = await request(1, "tools/list");
-  assert.deepEqual(listing.tools.find(tool => tool.name === "forum_read").inputSchema.properties.resource, { type: "string" });
-  const expanded = await request(2, "tools/call", { name: "forum_read", arguments: { resource: `candidate/${candidate.seq}` } });
-  assert.equal(expanded.isError, false); assert.match(expanded.content[0].text, /Patch truncated at 8000 characters/);
-  const page = await request(3, "tools/call", { name: "forum_read", arguments: { resource: "member/critic", after: 0, limit: 1 } });
-  assert.equal(page.isError, false);
-  const invalid = await request(4, "tools/call", { name: "forum_read", arguments: { resource: "member/critic", thread: candidate.seq } });
-  assert.equal(invalid.isError, true); assert.match(invalid.content[0].text, /Read a resource or a thread/);
-  assert.deepEqual(f.state(), before);
+  try {
+    const listing = await request(1, "tools/list");
+    assert.deepEqual(listing.tools.find(tool => tool.name === "forum_read").inputSchema.properties.resource, { type: "string" });
+    const expanded = await request(2, "tools/call", { name: "forum_read", arguments: { resource: `candidate/${candidate.seq}` } });
+    assert.equal(expanded.isError, false); assert.match(expanded.content[0].text, /Patch truncated at 8000 characters/);
+    const page = await request(3, "tools/call", { name: "forum_read", arguments: { resource: "member/critic", after: 0, limit: 1 } });
+    assert.equal(page.isError, false);
+    const invalid = await request(4, "tools/call", { name: "forum_read", arguments: { resource: "member/critic", thread: candidate.seq } });
+    assert.equal(invalid.isError, true); assert.match(invalid.content[0].text, /Read a resource or a thread/);
+    assert.deepEqual(f.state(), before);
+  } finally {
+    await closeBridge();
+  }
 });
 
 test("candidate selection requires a later non-author finding or records the chair's explicit override", () => {
@@ -386,9 +426,9 @@ test("the store enforces post limits and private regular files and serializes co
   }
   const module = new URL("../plugins/codex/scripts/lib/forum.mjs", import.meta.url).href;
   const children = Array.from({ length: 3 }, () => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--input-type=module", "-e", `import { postEvent } from ${JSON.stringify(module)}; for (let i = 0; i < 8; i++) postEvent(${JSON.stringify(f.room.roomId)}, "critic", { kind: "finding", body: "Concurrent evidence" });`], { env: f.env });
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `import { postEvent } from ${JSON.stringify(module)}; for (let i = 0; i < 8; i++) postEvent(${JSON.stringify(f.room.roomId)}, "critic", { kind: "finding", body: "Concurrent evidence" });`], { env: f.env, timeout: 30_000, killSignal: "SIGKILL" });
     let stderr = ""; child.stderr.on("data", chunk => { stderr += chunk; }); child.on("error", reject);
-    child.on("exit", code => code === 0 ? resolve() : reject(new Error(stderr)));
+    child.on("close", (code, signal) => code === 0 ? resolve() : reject(new Error(`Forum writer exited (${signal ?? code}): ${stderr}`)));
   }));
   await Promise.all(children);
   assert.deepEqual(f.read("chair").events.map(event => event.seq), Array.from({ length: 24 }, (_, i) => i + 1));
@@ -552,7 +592,7 @@ test("malformed unrelated configuration permits advisory reads and critic-only r
 });
 
 test("the Bash hook auto-approves only roundtable/forum read forms and the paired task binding", () => {
-  const f = fixture(), launcher = new URL("../plugins/codex/bin/duet", import.meta.url).pathname;
+  const f = fixture(), launcher = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
   const env = { ...f.env, PATH: path.dirname(launcher) };
   const approved = command => approveDuet({ hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: "default", session_id: "chair-session", tool_use_id: "tool-a", cwd: f.dir, tool_input: { command } }, env).hookSpecificOutput?.permissionDecision === "allow";
   assert.equal(approved(`fugato roundtable status ${f.room.roomId} --json`), true);

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,8 +10,8 @@ import { resolveStateDir, resolveStateRoot, unresolvedTask } from "../plugins/co
 import { startRun, addEntry, linkJournalJob, finishJournalJob, validateRun, showRun, closeRun, summarizeUsage, renderUsageTotals, activeRunContext } from "../plugins/codex/scripts/lib/run-journal.mjs";
 import { planRetention, applyRetention, runAutomaticRetention } from "../plugins/codex/scripts/lib/retention.mjs";
 
-const cli = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
-const hook = new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url).pathname;
+const cli = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
+const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
 const journalModule = new URL("../plugins/codex/scripts/lib/run-journal.mjs", import.meta.url).href;
 const runtimeModule = new URL("../plugins/codex/scripts/lib/job-runtime.mjs", import.meta.url).href;
 const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;

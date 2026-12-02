@@ -104,14 +104,14 @@ export function getRepoRoot(cwd) {
   return gitChecked(cwd, ["rev-parse", "--show-toplevel"]).stdout.replace(/\n$/, "");
 }
 
-export function detectDefaultBranch(cwd) {
+function detectDefaultBranchRef(cwd) {
   const symbolic = git(cwd, ["symbolic-ref", "refs/remotes/origin/HEAD"]);
   if (symbolic.status === 0) {
     const remoteHead = symbolic.stdout.trim();
     if (remoteHead.startsWith("refs/remotes/origin/")) {
       const branch = remoteHead.slice("refs/remotes/origin/".length);
       const local = git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
-      return local.status === 0 && !local.error ? branch : `origin/${branch}`;
+      return local.status === 0 && !local.error ? `refs/heads/${branch}` : remoteHead;
     }
   }
 
@@ -119,15 +119,21 @@ export function detectDefaultBranch(cwd) {
   for (const candidate of candidates) {
     const local = git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${candidate}`]);
     if (local.status === 0) {
-      return candidate;
+      return `refs/heads/${candidate}`;
     }
     const remote = git(cwd, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`]);
     if (remote.status === 0) {
-      return `origin/${candidate}`;
+      return `refs/remotes/origin/${candidate}`;
     }
   }
 
   throw new Error("Unable to detect the repository default branch. Pass --base <ref> or use --scope working-tree.");
+}
+
+const shortBranchName = ref => ref.replace(/^refs\/(?:heads|remotes)\//, "");
+
+export function detectDefaultBranch(cwd) {
+  return shortBranchName(detectDefaultBranchRef(cwd));
 }
 
 export function getCurrentBranch(cwd) {
@@ -163,7 +169,6 @@ export function resolveReviewTarget(cwd, options = {}) {
 
   const requestedScope = options.scope ?? "auto";
   const baseRef = options.base ?? null;
-  const state = getWorkingTreeState(cwd);
   const supportedScopes = new Set(["auto", "working-tree", "branch"]);
 
   if (!supportedScopes.has(requestedScope)) {
@@ -190,18 +195,7 @@ export function resolveReviewTarget(cwd, options = {}) {
     };
   }
 
-  if (requestedScope === "branch") {
-    const detectedBase = detectDefaultBranch(cwd);
-    validateReviewBase(cwd, detectedBase);
-    return {
-      mode: "branch",
-      label: `branch diff against ${detectedBase}`,
-      baseRef: detectedBase,
-      explicit: true
-    };
-  }
-
-  if (state.isDirty) {
+  if (requestedScope === "auto" && getWorkingTreeState(cwd).isDirty) {
     return {
       mode: "working-tree",
       label: "working tree diff",
@@ -209,13 +203,15 @@ export function resolveReviewTarget(cwd, options = {}) {
     };
   }
 
-  const detectedBase = detectDefaultBranch(cwd);
-  validateReviewBase(cwd, detectedBase);
+  const qualifiedBaseRef = detectDefaultBranchRef(cwd);
+  validateReviewBase(cwd, qualifiedBaseRef);
+  const detectedBase = shortBranchName(qualifiedBaseRef);
   return {
     mode: "branch",
     label: `branch diff against ${detectedBase}`,
     baseRef: detectedBase,
-    explicit: false
+    qualifiedBaseRef,
+    explicit: requestedScope === "branch"
   };
 }
 
@@ -228,7 +224,7 @@ function validateReviewBase(cwd, baseRef) {
 }
 
 function formatSection(title, body) {
-  return [`## ${title}`, "", body.trim() ? body.trim() : "(none)", ""].join("\n");
+  return [`## ${title}`, "", body || "(none)", ""].join("\n");
 }
 
 function formatUntrackedFile(cwd, relativePath, budget) {
@@ -236,7 +232,7 @@ function formatUntrackedFile(cwd, relativePath, budget) {
   let stat;
   const omit = (reason) => {
     budget.omitted.push({ path: relativePath, size: stat?.size ?? null, reason });
-    return `### ${relativePath}\n(${reason})`;
+    return `### ${JSON.stringify(relativePath)}\n(${reason})`;
   };
   try {
     stat = fs.lstatSync(absolutePath);
@@ -318,7 +314,7 @@ function formatUntrackedFile(cwd, relativePath, budget) {
     return omit("skipped: binary file");
   }
 
-  const content = [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
+  const content = [`### ${JSON.stringify(relativePath)}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
   const bytes = Buffer.byteLength(content, "utf8") + 2;
   if (budget.bytes + bytes > MAX_INLINE_UNTRACKED_BYTES) {
     omit("skipped: aggregate untracked inline budget");
@@ -404,13 +400,13 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
       formatSection("Untracked Files", untrackedBody)
     ];
   } else {
-    const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached", "--ignore-submodules=none"]).stdout.trim();
-    const unstagedStat = gitChecked(cwd, ["diff", "--shortstat", "--ignore-submodules=none"]).stdout.trim();
+    const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached", "--ignore-submodules=none"]).stdout;
+    const unstagedStat = gitChecked(cwd, ["diff", "--shortstat", "--ignore-submodules=none"]).stdout;
     parts = [
       formatSection("Git Status", status),
       formatSection("Staged Diff Stat", stagedStat),
       formatSection("Unstaged Diff Stat", unstagedStat),
-      formatSection("Changed Files", changedFiles.join("\n")),
+      formatSection("Changed Files", changedFiles.map(file => JSON.stringify(file)).join("\n")),
       formatSection("Untracked Files", untrackedBody)
     ];
   }
@@ -441,8 +437,8 @@ function collectBranchContext(cwd, baseRef, options = {}) {
   const comparison = options.comparison ?? buildBranchComparison(cwd, baseRef);
   const currentBranch = getCurrentBranch(cwd);
   const changedFiles = gitChecked(cwd, ["diff", "--name-only", "-z", "--ignore-submodules=none", comparison.commitRange]).stdout.split("\0").filter(Boolean);
-  const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
-  const diffStat = gitChecked(cwd, ["diff", "--stat", "--ignore-submodules=none", comparison.commitRange]).stdout.trim();
+  const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout;
+  const diffStat = gitChecked(cwd, ["diff", "--stat", "--ignore-submodules=none", comparison.commitRange]).stdout;
 
   return {
     mode: "branch",
@@ -459,7 +455,7 @@ function collectBranchContext(cwd, baseRef, options = {}) {
       : [
           formatSection("Commit Log", logOutput),
           formatSection("Diff Stat", diffStat),
-          formatSection("Changed Files", changedFiles.join("\n"))
+          formatSection("Changed Files", changedFiles.map(file => JSON.stringify(file)).join("\n"))
         ].join("\n"),
     changedFiles,
     comparison
@@ -471,7 +467,8 @@ function buildAdversarialCollectionGuidance(options = {}) {
     return "Use the repository context below as primary evidence.";
   }
 
-  return "The repository context below is a lightweight summary. Inspect the target diff yourself with read-only git commands before finalizing findings.";
+  const target = options.commitRange ? `the diff for ${options.commitRange}` : "the target diff";
+  return `The repository context below is a lightweight summary. Inspect ${target} yourself with read-only git commands before finalizing findings.`;
 }
 
 export function collectReviewContext(cwd, target, options = {}) {
@@ -501,7 +498,7 @@ export function collectReviewContext(cwd, target, options = {}) {
         diffBytes <= maxInlineDiffBytes));
     details = collectWorkingTreeContext(repoRoot, state, { includeDiff, submodules });
   } else {
-    const comparison = buildBranchComparison(repoRoot, target.baseRef);
+    const comparison = buildBranchComparison(repoRoot, target.qualifiedBaseRef ?? target.baseRef);
     const fileCount = gitChecked(repoRoot, ["diff", "--name-only", "-z", "--ignore-submodules=none", comparison.commitRange]).stdout.split("\0").filter(Boolean).length;
     diffBytes = measureGitOutputBytes(
       repoRoot,
@@ -520,7 +517,7 @@ export function collectReviewContext(cwd, target, options = {}) {
     fileCount: details.changedFiles.length,
     diffBytes,
     inputMode: includeDiff ? "inline-diff" : "self-collect",
-    collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff }) + (details.omittedUntracked?.length
+    collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff, commitRange: details.comparison?.commitRange }) + (details.omittedUntracked?.length
       ? " Read the omitted regular files listed in the Untracked Omission Manifest yourself with read-only commands before finalizing findings; do not follow symlinks outside the repository. Report any files you could not inspect."
       : "") + (details.omittedSubmodules?.length
       ? " Inspect the parent gitlink diff and every submodule in the Submodule Omission Manifest with read-only git -C <submodule> status --short --untracked-files=all --ignore-submodules=none, git -C <submodule> diff --ignore-submodules=none, and git -C <submodule> diff --cached --ignore-submodules=none. Read its untracked files and inspect changed nested submodules. Pass each listed path as one literal argument; do not follow symlinks outside the repository. Report anything you could not inspect."

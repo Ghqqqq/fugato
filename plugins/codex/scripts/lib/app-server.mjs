@@ -32,6 +32,7 @@ export function defaultConnectTimeoutMs(env = process.env) {
   return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_CONNECT_TIMEOUT_MS;
 }
 export const MAX_OUTBOUND_BYTES = 32 * 1024 * 1024;
+const MAX_INBOUND_FRAME_BYTES = 128 * 1024 * 1024;
 export const MAX_STDERR_BYTES = 64 * 1024;
 const STDERR_TRUNCATED = "[earlier stderr truncated]\n";
 
@@ -104,17 +105,41 @@ export function createOutboundQueue(stream, onError) {
 
 // Feed decoded UTF-8 chunks; only LF terminates a JSONL record. Unicode line
 // separators are valid JSON string data, and partial records span reads.
-export function createJsonLineReader(onLine) {
-  let buffer = "";
-  return chunk => {
-    buffer += chunk;
-    let newlineIndex;
-    while ((newlineIndex = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, newlineIndex);
-      buffer = buffer.slice(newlineIndex + 1);
+/** @param {(line: string) => unknown} onLine @param {(error: Error) => void} [onError] */
+export function createJsonLineReader(onLine, onError = error => { throw error; }) {
+  let fragments = [], bytes = 0, stopped = false;
+  const fail = (message, code) => {
+    stopped = true;
+    fragments = [];
+    onError(transportError(message, code));
+  };
+  const read = chunk => {
+    chunk = String(chunk);
+    for (let start = 0; !stopped && start < chunk.length;) {
+      const end = chunk.indexOf("\n", start);
+      const part = chunk.slice(start, end < 0 ? chunk.length : end);
+      bytes += Buffer.byteLength(part);
+      if (bytes > MAX_INBOUND_FRAME_BYTES) {
+        fail("Codex JSONL frame exceeded the inbound byte limit.", "CODEX_FRAME_TOO_LARGE");
+        return;
+      }
+      if (end < 0) { fragments.push(part); return; }
+      let line = part;
+      if (fragments.length) {
+        fragments.push(part);
+        line = fragments.join("");
+        fragments = [];
+      }
+      bytes = 0;
       onLine(line);
+      start = end + 1;
     }
   };
+  read.stop = () => { stopped = true; fragments = []; };
+  read.end = () => {
+    if (bytes && !stopped) fail("Codex transport closed during a JSONL frame.", "CODEX_INCOMPLETE_FRAME");
+  };
+  return read;
 }
 
 /** @type {ClientInfo} */
@@ -170,10 +195,11 @@ class AppServerClientBase {
     this.nextId = 1;
     this.stderr = "";
     this.closed = false;
+    this.inputClosed = false;
     this.exitError = null;
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
-    this.readLines = createJsonLineReader(line => this.handleLine(line));
+    this.readLines = createJsonLineReader(line => this.handleLine(line), error => this.handleExit(error));
     this.transport = "unknown";
     this.serverRequestHandler = null;
     this.approvalItems = new Map();
@@ -200,7 +226,7 @@ class AppServerClientBase {
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
   request(method, params, { timeoutMs } = {}) {
-    if (this.closed || this.exitResolved) {
+    if (this.closed || this.inputClosed || this.exitResolved) {
       throw this.exitError ?? new Error("codex app-server client is closed.");
     }
 
@@ -222,14 +248,14 @@ class AppServerClientBase {
   }
 
   notify(method, params = {}) {
-    if (this.closed || this.exitResolved) {
+    if (this.closed || this.inputClosed || this.exitResolved) {
       return;
     }
     this.sendMessage({ method, params });
   }
 
   handleChunk(chunk) {
-    this.readLines(chunk);
+    if (!this.exitResolved) this.readLines(chunk);
   }
 
   handleLine(line) {
@@ -428,6 +454,7 @@ class AppServerClientBase {
     }
 
     this.exitResolved = true;
+    this.readLines.stop();
     this.exitError = error ?? null;
     for (const approval of this.actionApprovals.values()) this.finishActionApproval(approval, false, "transport-closed", false);
     this.actionApprovals.clear();
@@ -488,32 +515,38 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleExit(error);
     });
 
-    this.proc.on("exit", (code, signal) => {
+    let exitStatus = null, stdoutEnded = false;
+    const finish = () => {
+      clearTimeout(this.drainTimer);
+      if (this.exitResolved) return;
+      this.readLines.end();
       const stderr = this.stderr.trim();
-      const detail =
-        code === 0
-          ? null
-          : Object.assign(createProtocolError(
-              `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
-            ), { code: "CODEX_RUNTIME_EXITED", failureSource: "transport" });
-      this.handleExit(detail);
+      const detail = stderr ? `\n${stderr}` : "";
+      if (!exitStatus) this.handleExit(transportError(`codex app-server connection closed.${detail}`));
+      else if (exitStatus.code === 0) this.handleExit(null);
+      else this.handleExit(transportError(
+        `codex app-server exited unexpectedly (${exitStatus.signal ? `signal ${exitStatus.signal}` : `exit ${exitStatus.code}`}).${detail}`,
+        "CODEX_RUNTIME_EXITED"));
+    };
+    this.proc.on("exit", (code, signal) => {
+      this.inputClosed = true;
+      exitStatus = { code, signal };
+      if (stdoutEnded) finish();
+      // A descendant may have inherited the pipe. Bound the final drain.
+      else if (!this.closed) this.drainTimer = setTimeout(finish, 500);
     });
 
-    // JSONL records end only at LF. readline also splits on Unicode U+2028 /
-    // U+2029 in newer Node versions, although those are valid JSON string data.
-    // Keep partial records (and UTF-8 sequences via setEncoding) across reads,
-    // just as the broker socket does; a stream chunk is not a message boundary.
-    this.stdoutHandler = (chunk) => this.handleChunk(chunk);
+    this.stdoutHandler = chunk => this.handleChunk(chunk);
     this.proc.stdout.on("data", this.stdoutHandler);
-    // data callbacks consume every complete JSONL record before end/close.
-    // A dying runtime closes stdout just before its exit event; give that
-    // event a moment so its code/signal diagnostic wins.
-    const stdoutClosed = () => setTimeout(() => {
-      const stderr = this.stderr.trim();
-      if (!this.closed) this.handleExit(transportError(`codex app-server connection closed.${stderr ? `\n${stderr}` : ""}`));
-    }, 50);
-    this.proc.stdout.on("end", stdoutClosed);
-    this.proc.stdout.on("close", stdoutClosed);
+    const stdoutClosed = () => {
+      if (stdoutEnded || this.closed) return;
+      stdoutEnded = true;
+      if (exitStatus) finish();
+      // Give the process exit status a chance to supply the diagnostic.
+      else this.drainTimer = setTimeout(finish, 50);
+    };
+    this.proc.stdout.once("end", stdoutClosed);
+    this.proc.stdout.once("close", stdoutClosed);
     this.proc.stdout.on("error", error => this.handleExit(transportError(`Codex app-server stdout failed: ${error.message}`, /** @type {NodeJS.ErrnoException} */ (error).code, error)));
 
     await this.request("initialize", {
@@ -527,6 +560,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     if (this.closePromise) return this.closePromise;
     this.closePromise = (async () => {
       this.closed = true;
+      clearTimeout(this.drainTimer);
       this.outbound?.close();
       this.handleExit(null);
       if (this.stdoutHandler) this.proc?.stdout.off("data", this.stdoutHandler);
@@ -542,6 +576,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   sendMessage(message) {
+    if (this.inputClosed) return;
     if (!this.outbound) {
       throw new Error("codex app-server stdin is not available.");
     }
@@ -576,7 +611,10 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
         reject(error ?? brokerClosedError());
         this.handleExit(error);
       });
-      this.socket.on("end", () => this.handleExit(this.closed ? null : brokerClosedError()));
+      this.socket.on("end", () => {
+        this.readLines.end();
+        this.handleExit(this.closed ? null : brokerClosedError());
+      });
     });
 
     const runtimeIdentity = resolveCodexRuntimeIdentity(this.options.env ?? process.env);

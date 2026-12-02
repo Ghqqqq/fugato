@@ -2,10 +2,13 @@
 
 Back to the [README](../README.md).
 
-Setup changes are idempotent, preserve unrelated configuration byte-for-byte,
-and write timestamped backups of existing destination files. Task startup may
-apply defaults automatically; new files and temporary per-task app grants have
-no backup.
+Setup changes to TOML configuration files (`duet/config.toml`, `config.toml`,
+`browser/`, and `computer-use/`) are idempotent, preserve unrelated
+configuration byte-for-byte, and write timestamped backups of existing
+destination files. Workspace review-gate flags (`--enable-review-gate` /
+`--disable-review-gate`) update workspace `state.json` atomically without a
+timestamped backup. Task startup may apply defaults automatically; new files and
+temporary per-task app grants also have no backup.
 
 Setup and tool sync share one PID-aware `.duet-lock` per destination file,
 with a bounded wait and a content recheck before replacement. Comments,
@@ -124,8 +127,10 @@ Claude mode cannot be applied to a live turn: it is stopped before continuing.
 
 Supported Codex command/file approval requests become parent questions with
 `question.kind: "action-approval"` and choices `Allow once` / `Deny`. Only the
-exact answer `Allow once` approves that action; numbers, prose, timeout and stale
-answers deny it. Operations up to 16 KiB raw UTF-8 bytes are shown inline
+exact answer `Allow once` approves that action; numbers, prose, or timeout on
+the pending question deny it. A stale question pin is rejected ("Question is no
+longer pending; no answer was sent.") without denying a newer open question;
+inspect the current question before answering. Operations up to 16 KiB raw UTF-8 bytes are shown inline
 (exempt from the 2000-byte report envelope); file-change items are retained up
 to 1 MiB. Larger operations are staged verbatim as `0600` files under
 `<stateDir>/approvals/<jobId>/<sha256>.txt` and presented as a compact card
@@ -155,13 +160,19 @@ fugato setup --default-max-minutes 10 --default-max-tokens 100000
 fugato setup --default-max-minutes off --default-max-tokens off
 ```
 
-Override either default for one task with `--max-minutes <n>` or
-`--max-tokens <n>`; native agents accept both in the `DUET:` header. Per-task
-flags require positive values, not `off`. Each new task turn gets a fresh budget;
-follow-ups use the current defaults unless given explicit limits. Reaching a
-limit interrupts the turn and adds a `budget_exceeded` blocker. Wall time excludes
-queueing and parked parent questions; tokens are this turn's total, excluding
-earlier turns. Token consumption can overshoot by one usage update. See
+Override either default for one task with `--max-minutes <n>` (Codex and
+Gemini) or `--max-tokens <n>` (Codex only); native Codex agents accept both in
+the `DUET:` header, while Gemini (`fugato:gemini-native` / `--backend antigravity`)
+accepts only `--max-minutes` (refusing explicit `--max-tokens` and ignoring a
+saved default token limit). Per-task flags require positive values, not `off`.
+Each new task turn gets a fresh budget; follow-ups use the current defaults
+unless given explicit limits. Reaching a limit while a turn is running
+interrupts the turn and adds a `budget_exceeded` blocker; if a crossing is first
+observed during final accounting after the turn already finished, `completed`
+status is preserved with a `budgetNote` (prepended to `summary` in compact
+reports) and no `budget_exceeded` blocker. Wall time excludes queueing and
+parked parent questions; tokens are this turn's total, excluding earlier turns.
+Token consumption can overshoot by one usage update. See
 [operating examples](worker-operations.md#task-budgets).
 
 ## Worker context and concurrency
@@ -178,9 +189,12 @@ and `--json`, but run separately from other setup changes.
 Memory is stored under `<isolated-home>/duet/agent-memory/<workspace-hash>/<role-hash>/MEMORY.md`
 and loaded up to 200 lines / 25 KiB. Workers may update it only when their
 existing sandbox permits that path; enabling memory grants no extra write
-access. Current native dispatch records `fugato:codex-native` for memory/skill
-lookup, including preset agents; these presets therefore share that memory scope.
-Ordinary companion workers use the `worker` scope.
+access. Native dispatch passes each agent's declared type (`fugato:codex-native`,
+`fugato:gemini-native`, `fugato:codex-reviewer`, `fugato:codex-investigator`, or
+`fugato:codex-implementer`), so each native type uses its own memory key and
+declared-skill lookup rather than sharing `fugato:codex-native`. Ordinary
+companion workers without `--agent-type` use the `worker` scope. Continuations
+retain the thread's original role context.
 
 At task dispatch, a best-effort Git preamble includes branch/upstream and at
 most 40 changed paths (a 1.5 s status-read deadline). It is on by default; opt
@@ -192,7 +206,7 @@ declare no skills. Fork import omissions are visible as `forkSlice` in
 
 ## Default worker models
 
-Use the [worker role table](ultra-codex.md#worker-roles) to choose
+Use the [worker role table](ultra.md#worker-roles) to choose
 `--role <id>` for a fresh native DUET header or `fugato task`.
 `fugato models`, `fugato status` and setup output show the effective
 role table. The model-invocable `fugato:models` skill covers selection and
@@ -241,7 +255,10 @@ setting. Run model setup changes separately from other setup actions.
 `gemini-*` model names select the Antigravity backend. When `agy` is
 unavailable, the effective row uses its built-in Codex fallback. When present,
 use `fugato:gemini-native` for Gemini rows. A role/backend mismatch fails
-before launch and names the agent to use. See [Gemini dispatch](antigravity.md).
+before launch and names the agent to use. Set a role to `claude` to route it to
+a Claude subagent with an inherited model and no effort, for example
+`fugato setup --role-model verify=claude`. Dispatch Claude rows with the Agent
+tool without a `DUET:` header. See [Gemini dispatch](antigravity.md).
 
 ### Model discovery and validation
 
@@ -261,7 +278,10 @@ For Codex models, effort accepts `none`, `minimal`, `low`, `medium`, `high`,
 `xhigh` or `max` and efforts listed in Codex's isolated model cache. For a
 Gemini model on a role, effort accepts `low`, `medium`, `high` or `xhigh`
 (any case). Confirm the selected model and runtime support the requested
-effort.
+effort. Speed tiers are per-call flags (`--normal` default, `--fast`, and
+explicit opt-in `--ultrafast` only when the user names ultrafast); when the
+isolated model cache lists `serviceTiers` for the selected Codex model and
+omits `ultrafast`, `--ultrafast` fails before launch.
 
 ## Worker dispatch
 
@@ -279,7 +299,7 @@ receives about dispatching workers. Run it separately from other setup changes;
 
 Fugato records an unavailable observation when the host never delivers the native
 turn start. `auto` honors it for 24 hours after the last observation, or until
-`fugato setup --dispatch` is run without `--dry-run`. These settings change guidance
+`fugato setup --dispatch auto` (or another route) is run without `--dry-run`. These settings change guidance
 rather than disable a tool: explicit native calls remain possible. See the
 [dispatch recipe](direct-mode.md#native-subagent-default).
 
@@ -293,10 +313,17 @@ adjustment. With no persona override, the model comes from the persona's worker
 role. Gemini-backed roles supply their Codex fallback to a persona.
 
 Run mapping changes separately from all other setup changes. `--dry-run --json`
-validates and previews without writing. Persona ids, model syntax/catalog and
-supported reasoning efforts are checked before any write. Setup JSON includes
-`personaModels.<id>.model` and `.effort`, each `{ value, source }` with source
-`saved` or `built-in`; reported built-in efforts are for standard intensity.
+validates and previews without writing. Before any write, persona ids and model
+syntax are checked: Codex models check Codex's isolated model cache (failing on
+unknown names or unsupported efforts for that model when the cache is fresh,
+warning when stale or missing), while Gemini (`gemini-*`) models validate syntax
+and `low`/`medium`/`high`/`xhigh` effort without a cached Antigravity catalog
+lookup and emit a warning. Actual provider support for the selected model and
+effort is verified at launch. Setup JSON includes `personaModels.<id>.model` and
+`.effort`, each `{ value, source }`: `model.source` is `saved` (persona or role
+override), `legacy` (inherited legacy tier), `fallback` (Codex fallback for a
+Gemini-backed role), or `built-in`; `effort.source` is `saved` or `built-in`
+(standard intensity).
 See [Roundtable models](roundtable.md#models-and-redefinition) for defaults,
 intensity shifts, per-room overrides and examples.
 

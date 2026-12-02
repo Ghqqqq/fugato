@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
-const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const VERSION_PATTERN = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 const TARGETS = [
   {
@@ -139,8 +139,9 @@ function parseArgs(argv) {
 }
 
 function validateVersion(version) {
-  if (!VERSION_PATTERN.test(version)) {
-    throw new Error(`Expected a semver-like version such as 1.0.3, got: ${version}`);
+  const match = typeof version === "string" && VERSION_PATTERN.exec(version);
+  if (!match || match[1]?.split(".").some(identifier => /^0\d+$/.test(identifier))) {
+    throw new Error(`Expected a SemVer version such as 1.0.3, got: ${version}`);
   }
 }
 
@@ -159,11 +160,6 @@ function findMarketplacePlugin(json, name) {
 function readJson(root, file) {
   const filePath = path.join(root, file);
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
-}
-
-function writeJson(root, file, json) {
-  const filePath = path.join(root, file);
-  fs.writeFileSync(filePath, `${JSON.stringify(json, null, 2)}\n`);
 }
 
 function readPackageVersion(root) {
@@ -192,23 +188,25 @@ function checkVersions(root, expectedVersion) {
 }
 
 function bumpVersion(root, version) {
-  const changedFiles = [];
+  const changes = [];
 
   for (const target of TARGETS) {
     const json = readJson(root, target.file);
+    requireObject(json, target.file);
     const before = JSON.stringify(json);
 
     for (const value of target.values) {
+      validateVersion(value.get(json));
       value.set(json, version);
     }
 
     if (JSON.stringify(json) !== before) {
-      writeJson(root, target.file, json);
-      changedFiles.push(target.file);
+      changes.push({ file: target.file, content: `${JSON.stringify(json, null, 2)}\n` });
     }
   }
 
-  return changedFiles;
+  for (const { file, content } of changes) fs.writeFileSync(path.join(root, file), content);
+  return changes.map(change => change.file);
 }
 
 function main() {

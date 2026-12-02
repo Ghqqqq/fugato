@@ -1,10 +1,13 @@
 import "./test-environment.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
 
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 
-test("createBrokerEndpoint uses Unix sockets on non-Windows platforms", () => {
+test("createBrokerEndpoint uses Unix sockets on non-Windows platforms", t => {
+  // A simulated Darwin host also uses POSIX paths on the Windows runner.
+  t.mock.method(path, "join", path.posix.join);
   const endpoint = createBrokerEndpoint("/tmp/cxc-12345", "darwin");
   assert.equal(endpoint, "unix:/tmp/cxc-12345/broker.sock");
   assert.deepEqual(parseBrokerEndpoint(endpoint), {

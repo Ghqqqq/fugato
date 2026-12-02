@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { lifecycleHarness } from './fake-codex-fixture.mjs';
 const {
@@ -221,7 +222,7 @@ test("per-job owners ignore ambient identity; adoption transfers the same turn a
   // Orphan thresholds are covered with an explicit clock in the pause-policy test.
   // An old wait already in flight must notice rotation, too.
   const pending = json(f.call("wait", first.jobId, "--owner", first.ownerId, "--json"));
-  const refused = direct(f.call("task", "--thread", first.threadId, "--direct", "follow-up"), 2);
+  const refused = direct(f.call("task", "--thread", pending.threadId, "--direct", "follow-up"), 2);
   const ownerReport = json(f.call("result", first.jobId));
   const blocker = refused.blockers.find(blocker => blocker.code === "thread_busy");
   assert.equal(refused.next, ownerReport.next);
@@ -549,7 +550,7 @@ function changeQuestionReply(f, code) {
 
 test("fugato answers a named pending worker once and retains owner and sole-wait protections", async () => {
   const f = fixture("w5-parent", { mutable: true }), gate = path.join(f.dir, "answer-finish");
-  const duet = new URL("../plugins/codex/bin/duet", import.meta.url).pathname;
+  const duet = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
   changeQuestionReply(f, `      while (!fs.existsSync(${JSON.stringify(gate)})) await new Promise(resolve => setTimeout(resolve, 25));`);
   const compact = direct(f.call("task", "--direct", "--owner", "parent's owner", "fixture"));
   const pending = json(f.call("result", compact.jobId, "--details"));

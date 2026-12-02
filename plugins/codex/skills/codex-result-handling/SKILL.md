@@ -40,8 +40,10 @@ SendMessage; see [approval choices](https://github.com/Ghqqqq/fugato/blob/main/d
 
 For `question.kind: "action-approval"` (opt-in Claude permission mapping), use
 the displayed `Allow once` / `Deny` choices and send only the selected label.
-Only exact `Allow once` approves that action; numbers, added prose, timeout and
-stale answers deny. These choices differ from Computer Use app approvals.
+Only exact `Allow once` approves that action; numbers, added prose, or timeout
+on the pending question deny. A stale question pin is rejected without denying a
+newer open question; inspect the current question before answering. These
+choices differ from Computer Use app approvals.
 
 When the helper returns Codex output:
 - Preserve the helper's verdict, summary, findings, and next steps structure.

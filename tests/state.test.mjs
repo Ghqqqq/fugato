@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -248,7 +249,7 @@ test("unreadable indexes degrade for reads and are rebuilt, never emptied, by wr
   assert.deepEqual(loadState(workspace).jobs, []);
 
   const bin = makeTempDir(); installFakeCodex(bin);
-  const script = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).pathname;
+  const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
   const command = (cwd, ...args) => run(process.execPath, [script, ...args], { cwd, env: buildEnv(bin) });
   const status = command(workspace, "status", "--json");
   assert.equal(status.status, 0, status.stderr);

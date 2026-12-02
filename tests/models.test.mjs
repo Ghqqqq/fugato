@@ -9,7 +9,7 @@ import { listModels, readModelCache } from "../plugins/codex/scripts/lib/models.
 import { roleModelsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 
 const plugin = new URL("../plugins/codex/", import.meta.url);
-const launcher = new URL("bin/duet", plugin).pathname;
+const launcher = fileURLToPath(new URL("bin/duet", plugin));
 const fakeModelsCodex = fileURLToPath(new URL("./fixtures/fake-models-codex.cjs", import.meta.url));
 const fetchedAt = "2026-10-31T00:00:00Z";
 const models = [

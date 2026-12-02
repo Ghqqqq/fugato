@@ -16,6 +16,11 @@ import { bestEffortDiagnostic } from "./tracked-jobs.mjs";
  *   rootThreadId: string,
  *   threadIds: Set<string>,
  *   threadTurnIds: Map<string, string>,
+ *   endedChildTurns: Map<string, Set<string>>,
+ *   completedRootItems: Set<string>,
+ *   review: boolean,
+ *   tokenBaseline: number | null,
+ *   tokenHighWater: number,
  *   threadLabels: Map<string, string>,
  *   turnId: string | null,
  *   usage: TurnTokenUsage | null,
@@ -43,10 +48,11 @@ import { bestEffortDiagnostic } from "./tracked-jobs.mjs";
  *   blockers: ReturnType<typeof toolCallBlockers>,
  *   activityStarts: Map<string, number>,
  *   safeProgress: boolean,
- *   onProgress: ProgressReporter | null
+ *   onProgress: ProgressReporter | null,
+ *   signal: AbortSignal | null
  * }} TurnCaptureState
  */
-import { ACTIVE, ASK_PARENT, PARENT_BRIDGE_ENV, PARENT_BRIDGE_SERVER, recordBackgroundTerminals, recordTurnTokenUsage, recordedThreadJobs, turnInJobStartWindow, uniqueTurnAttribution, safeItem } from "./job-runtime.mjs";
+import { ACTIVE, ASK_PARENT, PARENT_BRIDGE_ENV, PARENT_BRIDGE_SERVER, recordBackgroundTerminals, recordTurnBudgetEnd, recordTurnTokenUsage, runtimeStopRequested, recordedThreadJobs, turnInJobStartWindow, uniqueTurnAttribution, safeItem } from "./job-runtime.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { resolveIsolatedCodexHome, resolveCodexBinary, isolatedCodexEnv } from "./codex-home.mjs";
@@ -492,6 +498,11 @@ function createTurnCaptureState(threadId, options = {}) {
     rootThreadId: threadId,
     threadIds: new Set([threadId]),
     threadTurnIds: new Map(),
+    endedChildTurns: new Map(),
+    completedRootItems: new Set(),
+    review: Boolean(options.review),
+    tokenBaseline: null,
+    tokenHighWater: 0,
     threadLabels: new Map(),
     turnId: null,
     usage: null,
@@ -518,7 +529,8 @@ function createTurnCaptureState(threadId, options = {}) {
     blockers: [],
     activityStarts: new Map(),
     onProgress: options.onProgress ?? null,
-    safeProgress: Boolean(options.safeProgress)
+    safeProgress: Boolean(options.safeProgress),
+    signal: options.signal ?? null
   };
 }
 
@@ -527,6 +539,18 @@ function clearCompletionTimer(state) {
     clearTimeout(state.completionTimer);
     state.completionTimer = null;
   }
+}
+
+function applyTerminalSnapshot(state, turn) {
+  if (turn.error) state.error = { ...turn.error,
+    codexErrorInfo: turn.error.codexErrorInfo ?? state.error?.codexErrorInfo ?? null };
+  const streamedAnswer = state.finalAnswerSeen && state.lastAgentMessage;
+  let snapshotAnswer = "";
+  for (const item of turn.items ?? []) {
+    if (item.type === "agentMessage" && item.phase === "final_answer" && item.text) snapshotAnswer = item.text;
+    if (!state.completedRootItems.has(item.id)) recordItem(state, item, "completed", state.threadId);
+  }
+  state.lastAgentMessage = streamedAnswer || snapshotAnswer || state.lastAgentMessage;
 }
 
 function completeTurn(state, turn = null, options = {}) {
@@ -542,6 +566,14 @@ function completeTurn(state, turn = null, options = {}) {
     state.turnEndedObserved = turn.status !== "inProgress";
     if (!state.turnId) {
       state.turnId = turn.id;
+    }
+    if (state.turnEndedObserved) {
+      const confirmedTurnId = turn.id ?? state.turnId;
+      if (!turn.id || !state.turnId || turn.id === state.turnId) {
+        try { recordTurnBudgetEnd(state.signal, state.rootThreadId, confirmedTurnId); }
+        catch { /* Freezing the budget cannot prevent capturing a completed turn. */ }
+      }
+      applyTerminalSnapshot(state, turn);
     }
   } else if (!state.finalTurn) {
     state.finalTurn = {
@@ -592,7 +624,9 @@ async function confirmInferredCompletion(client, state) {
     if (["completed", "failed", "interrupted"].includes(turn?.status)) {
       state.finalTurn = turn;
       state.turnEndedObserved = true;
-      if (turn.error) state.error = turn.error;
+      try { recordTurnBudgetEnd(state.signal, state.rootThreadId, state.turnId); }
+      catch { /* Freezing the budget cannot prevent capturing a completed turn. */ }
+      applyTerminalSnapshot(state, turn);
     }
     return { inferredCompletion: true, turnStatus: turn?.status ?? null };
   } catch {
@@ -603,16 +637,22 @@ async function confirmInferredCompletion(client, state) {
 }
 
 function belongsToTurn(state, message) {
+  if (message.method === "thread/started") {
+    const thread = message.params.thread;
+    return Boolean(thread?.id && (state.threadIds.has(thread.id) || state.threadIds.has(thread.parentThreadId)));
+  }
   const messageThreadId = extractThreadId(message);
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
     return false;
   }
   const trackedTurnId = state.threadTurnIds.get(messageThreadId) ?? null;
   const messageTurnId = extractTurnId(message);
+  if (messageTurnId && state.endedChildTurns.get(messageThreadId)?.has(messageTurnId)) return false;
   return trackedTurnId === null || messageTurnId === null || messageTurnId === trackedTurnId;
 }
 
 function recordItem(state, item, lifecycle, threadId = null) {
+  if (threadId === state.threadId && lifecycle === "completed") state.completedRootItems.add(item.id);
   if (item.type === "collabAgentToolCall") {
     if (!threadId || threadId === state.threadId) {
       if (lifecycle === "started" || item.status === "inProgress") {
@@ -656,7 +696,12 @@ function recordItem(state, item, lifecycle, threadId = null) {
   }
 
   if (item.type === "exitedReviewMode") {
+    if (threadId !== state.threadId) return;
     state.reviewText = item.review ?? "";
+    if (state.review && lifecycle === "completed") {
+      state.finalAnswerSeen = true;
+      scheduleInferredCompletion(state);
+    }
     if (lifecycle === "completed" && item.review) {
       bestEffortDiagnostic(() => emitLogEvent(state.onProgress, {
         message: "Review output captured.",
@@ -713,12 +758,24 @@ function applyTurnNotification(state, message) {
   switch (message.method) {
     case "thread/tokenUsage/updated": {
       if (message.params.threadId !== state.rootThreadId || message.params.turnId !== state.turnId) break;
-      if (state.usageUnavailable) break;
       // `last` covers one model request, while `total` includes thread history.
       // The first response gives the total before this turn as total - last;
       // subsequent responses (including tool loops) retain that same baseline.
       const last = message.params.tokenUsage?.last;
       const total = message.params.tokenUsage?.total;
+      // Enforce the turn budget independently of the detailed breakdown. A
+      // regressing counter cannot erase a validated total or its original baseline.
+      if (Number.isSafeInteger(total?.totalTokens) && total.totalTokens >= 0) {
+        if (state.tokenBaseline === null && Number.isSafeInteger(last?.totalTokens) &&
+            last.totalTokens >= 0 && last.totalTokens <= total.totalTokens) {
+          state.tokenBaseline = total.totalTokens - last.totalTokens;
+        }
+        if (state.tokenBaseline !== null && total.totalTokens - state.tokenBaseline > state.tokenHighWater) {
+          state.tokenHighWater = total.totalTokens - state.tokenBaseline;
+          recordTurnTokenUsage(state.rootThreadId, state.turnId, { totalTokens: state.tokenHighWater });
+        }
+      }
+      if (state.usageUnavailable) break;
       const keys = ["inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"];
       if (!total || keys.some(key => !Number.isSafeInteger(total[key]) || total[key] < 0) ||
           (!state.usageBaseline && (!last || keys.some(key => !Number.isSafeInteger(last[key]) || last[key] < 0 || total[key] < last[key]))) ||
@@ -731,7 +788,6 @@ function applyTurnNotification(state, message) {
       }
       state.usageBaseline ??= /** @type {TurnTokenUsage} */ (Object.fromEntries(keys.map(key => [key, total[key] - last[key]])));
       state.usage = /** @type {TurnTokenUsage} */ (Object.fromEntries(keys.map(key => [key, total[key] - state.usageBaseline[key]])));
-      recordTurnTokenUsage(state.rootThreadId, state.turnId, state.usage);
       break;
     }
     case "thread/started":
@@ -790,13 +846,13 @@ function applyTurnNotification(state, message) {
       break;
     case "turn/completed":
       if ((message.params.threadId ?? null) !== state.threadId) {
-        state.activeSubagentTurns.delete(message.params.threadId);
+        const child = message.params.threadId;
+        if (!state.endedChildTurns.has(child)) state.endedChildTurns.set(child, new Set());
+        state.endedChildTurns.get(child).add(message.params.turn.id);
+        state.threadTurnIds.delete(child);
+        state.activeSubagentTurns.delete(child);
         scheduleInferredCompletion(state);
         break;
-      }
-      if (message.params.turn.error) {
-        state.error = { ...message.params.turn.error,
-          codexErrorInfo: message.params.turn.error.codexErrorInfo ?? state.error?.codexErrorInfo ?? null };
       }
       emitProgress(
         state.onProgress,
@@ -834,25 +890,17 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   }, Math.max(250, Number(process.env.CODEX_COMPANION_PROGRESS_INTERVAL_MS) || 15000));
   heartbeat.unref?.();
 
-  client.setNotificationHandler((message) => {
-    if (!state.turnId) {
-      state.bufferedNotifications.push(message);
+  const dispatch = message => {
+    if (state.completed || !belongsToTurn(state, message)) {
+      previousHandler?.(message);
       return;
-    }
-
-    if (message.method === "thread/started" || message.method === "thread/name/updated") {
-      applyTurnNotification(state, message);
-      return;
-    }
-
-    if (!belongsToTurn(state, message)) {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-        return;
     }
     trackActivity(message);
     applyTurnNotification(state, message);
+  };
+  client.setNotificationHandler(message => {
+    if (state.turnId) dispatch(message);
+    else state.bufferedNotifications.push(message);
   });
 
   let interruptTimer = null, backgroundTerminalsCleanup = null;
@@ -885,16 +933,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     }
     options.onStarted?.(state.turnId);
     if (options.signal?.aborted) interrupt();
-    for (const message of state.bufferedNotifications) {
-      if (belongsToTurn(state, message)) {
-        trackActivity(message);
-        applyTurnNotification(state, message);
-      } else {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-      }
-    }
+    for (const message of state.bufferedNotifications) dispatch(message);
     state.bufferedNotifications.length = 0;
 
     if (response.turn?.status && response.turn.status !== "inProgress") {
@@ -1116,7 +1155,9 @@ async function requestExternalAgentSessionImport(client, params) {
     importId = response.importId;
     if (earlyCompletions.has(importId)) resolveCompleted(earlyCompletions.get(importId));
     earlyCompletions.clear();
-    const notification = await Promise.race([completed, deadline]);
+    const notification = await Promise.race([completed, deadline, client.exitPromise.then(() => {
+      throw client.exitError ?? new Error("Codex connection closed before session import completed.");
+    })]);
     const results = notification?.itemTypeResults;
     const failures = (results ?? []).flatMap(result => result.failures ?? []);
     if (failures.length) {
@@ -1143,7 +1184,7 @@ function parentRegistrationUnsupported(error, registration) {
 }
 
 /**
- * @template {"thread/start" | "thread/resume" | "turn/start"} M
+ * @template {"thread/start" | "thread/resume" | "turn/start" | "thread/name/set" | "thread/read"} M
  * @param {Awaited<ReturnType<typeof CodexAppServerClient.connect>>} client
  * @param {M} method
  * @param {import("./app-server-protocol").AppServerRequestParams<M>} params
@@ -1210,14 +1251,12 @@ async function startThread(client, cwd, options = {}) {
   emitProgress(options.onProgress, `Thread handle: ${threadId}.`, "starting", { threadId });
   if (options.threadName) {
     try {
-      await client.request("thread/name/set", { threadId, name: options.threadName });
+      await requestAcceptance(client, "thread/name/set", { threadId, name: options.threadName });
     } catch (err) {
-      // Only suppress "unknown variant/method" errors from older CLI versions
-      // that don't support thread/name/set. Rethrow auth, network, or server errors.
-      const msg = String(err?.message ?? err ?? "");
-      if (!msg.includes("unknown variant") && !msg.includes("unknown method")) {
-        throw err;
-      }
+      // Some older parsers name the unsupported request variant instead.
+      const legacy = [undefined, -32600, -32602].includes(err.rpcCode) &&
+        /^(?:invalid request: )?unknown (?:variant|method) [`'"]?thread\/name\/set(?:[`'"]|$|[, ])/i.test(String(err.message));
+      if (err.rpcCode !== -32601 && !legacy) throw err;
     }
   }
   return response;
@@ -1634,6 +1673,7 @@ export async function runAppServerReview(cwd, options = {}) {
       {
         onProgress: options.onProgress,
         signal: options.signal,
+        review: true,
         onResponse(response, state) {
           if (response.reviewThreadId) {
             state.threadIds.add(response.reviewThreadId);
@@ -1874,7 +1914,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         if (!releaseAdmission) return busy(recordedTurns(recordedJobs()));
         // Every connection, including the broker-busy direct retry, reserves
         // this interval. Recheck both the server and durable accepted handles.
-        const response = await client.request("thread/read", { threadId, includeTurns: true });
+        const response = await requestAcceptance(client, "thread/read", { threadId, includeTurns: true });
         if (response.thread?.id !== threadId || !Array.isArray(response.thread.turns)) throw new Error("Cannot read existing thread turns; refusing to start another turn.");
         const recorded = recordedJobs();
         const active = [...new Set([...response.thread.turns.filter(turn => turn.status === "inProgress").map(turn => turn.id), ...recordedTurns(recorded)])];
@@ -1896,6 +1936,11 @@ export async function runAppServerTurn(cwd, options = {}) {
         client,
         threadId,
         () => {
+          // An owner stop or cancellation recorded before submission wins:
+          // never start a turn the user has already stopped.
+          if (runtimeStopRequested(options.signal)) {
+            throw Object.assign(new Error("Turn not started: the job was stopped before submission."), { code: "TURN_NOT_STARTED_STOPPED" });
+          }
           // This is required state, not best-effort progress: a lost reply must
           // never make a submitted turn look like one that was never sent.
           if (options.jobId) updateJob(cwd, options.jobId, () => ({ threadId,

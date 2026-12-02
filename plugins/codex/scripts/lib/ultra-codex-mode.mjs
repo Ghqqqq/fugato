@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { resolveStateRoot } from "./state.mjs";
+import { resolveStateRoot, withJournalLock } from "./state.mjs";
 import { INTENSITIES, PERSONA_IDS } from "./roundtable-personas.mjs";
 
 // One orchestration mode per Claude session, shared across workspaces. Keep
@@ -22,7 +22,7 @@ export function protocolFile(part = "core", dir = PROTOCOL_DIR) {
 export const PROTOCOL_PATH = protocolFile("core");
 const MODE_DIR = "ultra-codex";
 const SESSION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
-const COMMAND_PROMPT = /^\s*\/(?:fugato:)?(?:ultra-codex|pair|duel|roundtable)(?=\s|$)/;
+const COMMAND_PROMPT = /^\s*\/(?:fugato:)?(?:ultra|ultra-codex|pair|duel|roundtable)(?=\s|$)/;
 const OPTION_KEYS = { ultra: ["scale", "maxWorkers"], pair: [], duel: ["rounds"], roundtable: ["intensity", "roles"] };
 
 function isObject(value) { return value !== null && typeof value === "object" && !Array.isArray(value); }
@@ -85,9 +85,9 @@ export function modeFile(cwd, sessionId, env = process.env) {
   return path.join(modeDir(env), `${sessionId}.json`);
 }
 
-export function readMode(cwd, sessionId, env = process.env) {
+export function readMode(cwd, sessionId, env = process.env, { sweepLegacy = true, strict = false } = {}) {
   let file;
-  try { file = modeFile(cwd, sessionId, env); clearLegacyModes(sessionId, env); } catch { return null; }
+  try { file = modeFile(cwd, sessionId, env); if (sweepLegacy) clearLegacyModes(sessionId, env); } catch (error) { if (strict) throw error; return null; }
   try {
     const value = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!isObject(value) || (Object.hasOwn(value, "sessionId") && value.sessionId !== sessionId)) return null;
@@ -102,10 +102,10 @@ export function readMode(cwd, sessionId, env = process.env) {
       options = { scale: value.scale, maxWorkers: Number.isInteger(value.maxWorkers) && value.maxWorkers > 0 ? value.maxWorkers : DEFAULT_MAX_WORKERS };
     }
     return { schemaVersion: 2, sessionId, name, options, since: typeof value.since === "string" ? value.since : null, file };
-  } catch { return null; }
+  } catch (error) { if (strict && error.code && error.code !== "ENOENT") throw error; return null; }
 }
 
-export function setMode(cwd, sessionId, input = {}, env = process.env) {
+export function setMode(cwd, sessionId, input = {}, env = process.env, onPrevious = undefined) {
   if (!isObject(input)) throw new Error("Mode input must be an object.");
   const named = Object.hasOwn(input, "name") || Object.hasOwn(input, "options");
   const name = named ? input.name : "ultra";
@@ -120,24 +120,36 @@ export function setMode(cwd, sessionId, input = {}, env = process.env) {
   if (name === "roundtable") validateRoundtableOptions(supplied);
   // Validate everything before readMode's legacy cleanup or any filesystem write.
   const file = modeFile(cwd, sessionId, env);
-  const previous = readMode(cwd, sessionId, env);
-  const matching = previous?.name === name ? previous : null;
-  const options = name === "ultra"
-    ? { scale: supplied.scale ?? "auto", maxWorkers: supplied.maxWorkers ?? matching?.options.maxWorkers ?? DEFAULT_MAX_WORKERS }
-    : name === "duel" ? { rounds: supplied.rounds ?? matching?.options.rounds ?? DEFAULT_DUEL_ROUNDS }
-    : name === "roundtable" ? { intensity: supplied.intensity ?? matching?.options.intensity ?? "standard", roles: supplied.roles === undefined ? matching?.options.roles ?? null : supplied.roles } : {};
-  const record = { schemaVersion: 2, sessionId, name, options, since: matching?.since ?? new Date().toISOString() };
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(temp, file);
-  return { ...record, file };
+  return withJournalLock(path.dirname(file), () => {
+    const previous = readMode(cwd, sessionId, env, { strict: true });
+    onPrevious?.(previous);
+    const matching = previous?.name === name ? previous : null;
+    const options = name === "ultra"
+      ? { scale: supplied.scale ?? "auto", maxWorkers: supplied.maxWorkers ?? matching?.options.maxWorkers ?? DEFAULT_MAX_WORKERS }
+      : name === "duel" ? { rounds: supplied.rounds ?? matching?.options.rounds ?? DEFAULT_DUEL_ROUNDS }
+      : name === "roundtable" ? { intensity: supplied.intensity ?? matching?.options.intensity ?? "standard", roles: supplied.roles === undefined ? matching?.options.roles ?? null : supplied.roles } : {};
+    const record = { schemaVersion: 2, sessionId, name, options, since: matching?.since ?? new Date().toISOString() };
+    const temp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temp, file);
+    return { ...record, file };
+  });
 }
 
-export function clearMode(cwd, sessionId, env = process.env) {
+export function clearMode(cwd, sessionId, env = process.env, { name = undefined, onPrevious = undefined } = {}) {
   let file;
-  try { file = modeFile(cwd, sessionId, env); clearLegacyModes(sessionId, env); } catch { return false; }
-  try { fs.rmSync(file); return true; } catch { return false; }
+  try { file = modeFile(cwd, sessionId, env); } catch (error) { if (name) throw error; return false; }
+  clearLegacyModes(sessionId, env);
+  if (!fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })) return false;
+  return withJournalLock(path.dirname(file), () => {
+    if (name) {
+      const current = readMode(cwd, sessionId, env, { sweepLegacy: false, strict: true });
+      onPrevious?.(current);
+      if (current?.name !== name) return false;
+    }
+    try { fs.unlinkSync(file); return true; } catch (error) { if (error.code === "ENOENT") return false; throw error; }
+  });
 }
 
 // SessionEnd preserves mode files for resume; SessionStart bounds retained
@@ -155,9 +167,11 @@ export function pruneModes(cwd, maxAgeMs = 30 * 24 * 60 * 60 * 1000, env = proce
       if (!name.endsWith(".json") || !SESSION_ID.test(name.slice(0, -5))) continue;
       const file = path.join(dir, name);
       try {
-        const stat = fs.lstatSync(file);
-        if (stat.isFile() && Date.now() - stat.mtimeMs > maxAgeMs) { fs.unlinkSync(file); removed += 1; }
-      } catch { /* already gone */ }
+        withJournalLock(dir, () => {
+          const stat = fs.lstatSync(file);
+          if (stat.isFile() && Date.now() - stat.mtimeMs > maxAgeMs) { fs.unlinkSync(file); removed += 1; }
+        });
+      } catch (error) { if (error.code !== "ENOENT") throw error; }
     }
   }
   return removed;
@@ -197,7 +211,8 @@ export function formatRoleTuples(rows) {
     const short = abbreviate(slug);
     abbreviations.set(short, (abbreviations.get(short) ?? 0) + 1);
   }
-  return rows.map(({ model, effort }) => {
+  return rows.map(({ backend, model, effort }) => {
+    if (backend === "claude") return "claude/inherit";
     const short = abbreviate(model);
     return `${abbreviations.get(short) === 1 ? short : model}/${effort}`;
   });
@@ -240,14 +255,20 @@ function formatReminderRoles(table, roleIds = null) {
 export function reminderText(mode, protocolDir = PROTOCOL_DIR, table) {
   const name = mode.name ?? "ultra", options = mode.options ?? mode;
   const [core, active] = protocolParts(name, protocolDir);
-  const suffix = `Apply core.md@${core.version} + ${active.part}.md@${active.version} (${protocolDir}) to substantive tasks; re-read unless full text is in context.`;
+  const suffix = locator => `Apply core.md@${core.version} + ${active.part}.md@${active.version} (${locator}) to substantive tasks; re-read unless full text is in context.`;
+  const reminder = prefix => {
+    const full = `${prefix}. ${suffix(protocolDir)}`;
+    if (full.length <= 280) return full;
+    const verb = name === "ultra" ? "ultra" : name;
+    return `${prefix}. ${suffix(`paths from fugato ${verb} status --for-command`)}`;
+  };
   if (name === "roundtable") {
     const gemini = table ? `; Gemini ${table.gemini?.installed ? "on" : "off"}` : "";
-    return `Roundtable mode (${options.intensity ?? "standard"}, roles: ${options.roles?.join(",") ?? "recommend"}${gemini}). ${suffix}`;
+    return reminder(`Roundtable mode (${options.intensity ?? "standard"}, roles: ${options.roles?.join(",") ?? "recommend"}${gemini})`);
   }
-  if (name === "pair") return `Pair mode (max ${PAIR_MAX_REWORK_ROUNDS} rework; ${formatReminderRoles(table, ["implement", "verify"])}). ${suffix}`;
-  if (name === "duel") return `Duel mode (max ${options.rounds ?? DEFAULT_DUEL_ROUNDS} rounds; ${formatReminderRoles(table, ["implement", "verify", "architect"])}). ${suffix}`;
+  if (name === "pair") return reminder(`Pair mode (max ${PAIR_MAX_REWORK_ROUNDS} rework; ${formatReminderRoles(table, ["implement", "verify"])})`);
+  if (name === "duel") return reminder(`Duel mode (max ${options.rounds ?? DEFAULT_DUEL_ROUNDS} rounds; ${formatReminderRoles(table, ["implement", "verify", "architect"])})`);
   const maxWorkers = options.maxWorkers ?? DEFAULT_MAX_WORKERS;
   const cap = maxWorkers === "unlimited" ? "no cap" : `max ${effectiveMaxWorkers(maxWorkers)}${maxWorkers === "auto" ? " auto" : ""}`;
-  return `Ultra mode (${options.scale ?? "auto"}, ${cap}; ${formatReminderRoles(table)}). ${suffix}`;
+  return reminder(`Ultra mode (${options.scale ?? "auto"}, ${cap}; ${formatReminderRoles(table)})`);
 }

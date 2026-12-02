@@ -90,7 +90,7 @@ for recovery. [Executable resolution](../plugins/codex/scripts/lib/antigravity.m
 When `agy` is installed, the built-in `read`, `media` and `research` roles
 request `gemini-4-neon` / `high`. The `alt-design` role requests
 `gemini-4-neon` / `xhigh`. Saved role settings can change these rows.
-Without `agy`, the [effective role table](ultra-codex.md#worker-roles) uses their
+Without `agy`, the [effective role table](ultra.md#worker-roles) uses their
 Codex fallbacks. Executable discovery does not check sign-in.
 
 A roleless fresh Gemini worker requests `gemini-4-neon` / `xhigh`. If that
@@ -162,10 +162,13 @@ invalid body. Those replies start no work.
 ## Mid-turn steering
 
 ACP v1 has no `turn/steer` RPC, so Fugato delivers mid-turn steering to a
-running Gemini worker at parent-bridge tool boundaries.
+running Gemini worker at parent-bridge tool boundaries and in denial-resume
+prompts.
 
-- When the chair sends `SendMessage` to a running `fugato:gemini-native` worker
-  that has no pending question, Fugato persists the note immediately in
+- When the main conversation sends `SendMessage` to a running
+  `fugato:gemini-native` worker whose turn has been submitted, with no pending
+  question, no role header, no permission mapping, and nonempty displayable text
+  up to 65,536 characters, Fugato persists the note immediately in
   `<jobId>.steering.json`, returns delivered without waiting on the Codex 6 s
   poll loop, and records a `Gemini steering queued.` notice.
 - On the worker's next parent-bridge tool call (`workspace_*`, `forum_*`, or
@@ -183,8 +186,12 @@ running Gemini worker at parent-bridge tool boundaries.
   bounded to 3 clipped entries plus `unconsumedSteersOmitted`) alongside a
   warning `notice` telling the chair to resend with `SendMessage` if still
   needed.
-- If a question or approval is pending (`needs_answer`), steering defers and
-  `Answer <questionId>` routing is unchanged. Active Gemini roundtable seats
+- Running turns that cannot accept a steer—before prompt submission, while a
+  question or approval is pending (`needs_answer`), after the inbox is sealed,
+  from a subagent sender, with empty/display-empty or oversize text, or under
+  permission mapping—refuse `SendMessage` instead of queuing a follow-up turn
+  (`Answer <questionId>` routing is unchanged; a role header returns the
+  fresh-role error, and a full inbox of 256 deliveries fails). Active Gemini roundtable seats
   continue to receive forum unread notices via bridge tool footers rather than
   the steering queue.
   [Steering queue](../plugins/codex/scripts/lib/steering.mjs) ·

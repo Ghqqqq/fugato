@@ -2,7 +2,8 @@
 
 A run preserves the orchestrator's goal, acceptance criteria, worker verdicts
 and decisions across context compaction and session resume. It also keeps each
-linked task's exact submitted brief and final compact report independently of
+linked task's dispatch brief (with the standard worker contract appended when
+report-enabled) and final compact report independently of
 the latest-50 job history. Journals live in Fugato's isolated home; no journal
 files are written in the user's checkout.
 
@@ -221,7 +222,7 @@ Under `<CODEX_COMPANION_HOME>/duet/state/` (the directory returned by
 run-sessions/<sessionId>.json         # atomic {runId, stateDir} pointer
 <workspace-key>/runs/
   <runId>/journal.jsonl               # append-only event records
-  <runId>/jobs/<jobId>.brief.md        # exact text sent to the worker
+  <runId>/jobs/<jobId>.brief.md        # dispatch brief plus worker contract when report-enabled (excludes Git context preamble)
   <runId>/jobs/<jobId>.report.json     # final compact report
 ```
 

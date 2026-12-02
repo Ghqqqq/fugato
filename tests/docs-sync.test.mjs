@@ -92,11 +92,11 @@ function parseRoleTable(relPath, hasBackendCol) {
   return rows;
 }
 
-test("built-in role table in lib/roles.mjs matches models skill, core protocol and docs/ultra-codex.md", () => {
+test("built-in role table in lib/roles.mjs matches models skill, core protocol and docs/ultra.md", () => {
   for (const [relPath, hasBackendCol] of [
     ["plugins/codex/skills/models/SKILL.md", false],
     ["plugins/codex/prompts/protocol/core.md", true],
-    ["docs/ultra-codex.md", false]
+    ["docs/ultra.md", false]
   ]) {
     const table = parseRoleTable(relPath, hasBackendCol);
     assert.deepEqual([...table.keys()].sort(), [...ROLE_IDS].sort(), `Role IDs drifted in ${relPath}`);

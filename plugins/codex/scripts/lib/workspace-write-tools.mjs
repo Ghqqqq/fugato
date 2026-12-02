@@ -1,14 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import { evaluatePath } from "./acp-policy.mjs";
 import { pathWithin } from "./permission-policy.mjs";
-import { resolveWorkspaceExecRoot } from "./workspace-read-tools.mjs";
+import { boundWorkspaceDirectory, directoryIdentity, verifyDirectoryIdentity, verifyWorkspaceDirectories } from "./workspace-read-tools.mjs";
 
 export const WORKSPACE_WRITE_MAX_BYTES = 256 * 1024;
 const MAX_REPORTED_MATCH_LINES = 10;
+const MAX_EXPECTED_OCCURRENCES = 10000;
 const MAX_MYERS_EDIT_DISTANCE = 4096;
+const LOCK_HOST = createHash("sha256").update(hostname()).digest("hex").slice(0, 16);
+const EMPTY_LOCK_GRACE_MS = 15_000;
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 
 export const WORKSPACE_WRITE_TOOLS = [
@@ -23,7 +27,7 @@ export const WORKSPACE_WRITE_TOOLS = [
         target: { type: "string", minLength: 1, maxLength: WORKSPACE_WRITE_MAX_BYTES },
         replacement: { type: "string", maxLength: WORKSPACE_WRITE_MAX_BYTES },
         replace_all: { type: "boolean" },
-        expected_occurrences: { type: "integer", minimum: 1, maximum: 10000 }
+        expected_occurrences: { type: "integer", minimum: 1, maximum: MAX_EXPECTED_OCCURRENCES }
       },
       additionalProperties: false
     },
@@ -31,7 +35,7 @@ export const WORKSPACE_WRITE_TOOLS = [
   },
   {
     name: "workspace_write",
-    description: "Create, overwrite, or append to a UTF-8 text file inside the job execution directory without a shell. Defaults to mode='create' (fails if the file already exists). Creates missing parent directories only inside the execution directory. Refuses symlinks, .git paths, absolute or '..' paths, and results over 256 KiB.",
+    description: "Create, overwrite, or append to a UTF-8 text file inside the job execution directory without a shell. Defaults to mode='create' (fails if the file already exists). Uses atomic hard-link publication, with an exclusive descriptor fallback on filesystems without hard links. Only that fallback can expose partially written content to concurrent readers, and it never replaces another writer's file. Creates missing parent directories only inside the execution directory. Refuses symlinks, .git paths, absolute or '..' paths, and results over 256 KiB.",
     inputSchema: {
       type: "object",
       required: ["path", "content"],
@@ -57,7 +61,7 @@ export class WorkspaceWriteToolError extends Error {
 
 function safeLstat(filePath) {
   try {
-    return fs.lstatSync(filePath);
+    return fs.lstatSync(filePath, { bigint: true });
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
     throw error;
@@ -80,10 +84,9 @@ function assertPlainArgs(args, allowedKeys, toolName) {
 }
 
 function resolveConfinedWriteTarget(inputPath, executionRoot, env = process.env) {
-  const root = resolveWorkspaceExecRoot(executionRoot);
-  if (!root) {
-    throw new WorkspaceWriteToolError("Invalid or unavailable workspace execution directory.");
-  }
+  const binding = boundWorkspaceDirectory(executionRoot);
+  const root = binding.directory;
+  const parents = [binding];
   if (typeof inputPath !== "string" || !inputPath || inputPath.length > 4096 || inputPath.includes("\0")) {
     throw new WorkspaceWriteToolError("path must be a non-empty string up to 4096 characters without NUL bytes.");
   }
@@ -134,6 +137,7 @@ function resolveConfinedWriteTarget(inputPath, executionRoot, env = process.env)
     if (!isLast && !stat.isDirectory()) {
       throw new WorkspaceWriteToolError(`Parent path is not a directory: ${relSegments.slice(0, i + 1).join("/")}`);
     }
+    if (!isLast) parents.push({ directory: current, dev: stat.dev, ino: stat.ino });
     if (isLast) {
       if (stat.isDirectory()) {
         throw new WorkspaceWriteToolError(`Target path is a directory, not a file: ${relative}`);
@@ -145,35 +149,41 @@ function resolveConfinedWriteTarget(inputPath, executionRoot, env = process.env)
     }
   }
 
-  return { root, candidate, relative, relSegments, existingTargetStat };
+  verifyWorkspaceDirectories(parents);
+  return { candidate, relative, relSegments, existingTargetStat, parents };
 }
 
-function ensureParentsInsideRoot(root, relSegments) {
-  const parentSegments = relSegments.slice(0, -1);
-  let current = root;
-  for (let i = 0; i < parentSegments.length; i++) {
-    current = path.join(current, parentSegments[i]);
-    if (!pathWithin(root, current)) {
-      throw new WorkspaceWriteToolError("Refused creating directory outside workspace execution root.");
+function ensureParentsInsideRoot({ relSegments, parents }) {
+  for (let i = parents.length - 1; i < relSegments.length - 1; i++) {
+    verifyWorkspaceDirectories(parents);
+    const directory = path.join(parents.at(-1).directory, relSegments[i]);
+    try {
+      fs.mkdirSync(directory);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
     }
-    const stat = safeLstat(current);
-    if (!stat) {
-      fs.mkdirSync(current);
-      const created = safeLstat(current);
-      if (!created || created.isSymbolicLink() || !created.isDirectory()) {
-        throw new WorkspaceWriteToolError(`Parent directory check failed: ${parentSegments.slice(0, i + 1).join("/")}`);
-      }
-    } else if (stat.isSymbolicLink()) {
-      throw new WorkspaceWriteToolError(`Symlink parent directory refused: ${parentSegments.slice(0, i + 1).join("/")}`);
-    } else if (!stat.isDirectory()) {
-      throw new WorkspaceWriteToolError(`Parent path is not a directory: ${parentSegments.slice(0, i + 1).join("/")}`);
+    parents.push(directoryIdentity(directory));
+    verifyWorkspaceDirectories(parents);
+  }
+}
+
+function sameFileVersion(left, right) {
+  return left?.isFile() && right?.isFile() && left.dev === right.dev && left.ino === right.ino &&
+    left.size === right.size && left.ctimeNs === right.ctimeNs && left.mtimeNs === right.mtimeNs;
+}
+
+function readOriginal({ candidate, existingTargetStat, parents }) {
+  verifyWorkspaceDirectories(parents);
+  const fd = fs.openSync(candidate, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    if (!sameFileVersion(existingTargetStat, fs.fstatSync(fd, { bigint: true }))) {
+      throw new WorkspaceWriteToolError("File changed before it could be read. Retry the operation.");
     }
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+    verifyWorkspaceDirectories(parents);
   }
-  const realParent = fs.realpathSync.native(current);
-  if (!pathWithin(root, realParent)) {
-    throw new WorkspaceWriteToolError("Parent directory resolves outside workspace execution root.");
-  }
-  return realParent;
 }
 
 function splitLines(text) {
@@ -260,43 +270,185 @@ function assertContentWithinCap(content) {
   return bytes;
 }
 
-function atomicWriteFile(targetPath, content, { existingStat = null, requireNotExists = false } = {}) {
-  const dir = path.dirname(targetPath);
-  const base = path.basename(targetPath);
-  const tmpPath = path.join(dir, `.${base}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
-  const buffer = Buffer.from(content, "utf8");
-  let fd;
-  let tmpCreated = false;
+function removeOwnedEntry(entryPath, identity, publicationDirectory, enclosingDirectory = null) {
+  if (!identity) return;
+  const current = safeLstat(entryPath);
+  if (!current || current.dev !== identity.dev || current.ino !== identity.ino) return;
+  if (enclosingDirectory) verifyDirectoryIdentity(enclosingDirectory);
+  // Parent verification may already have failed. Only touch this exact inode
+  // through the physical parent in which we created or observed it.
+  const parent = fs.realpathSync.native(path.dirname(entryPath));
+  if ((enclosingDirectory ? path.dirname(parent) : parent) !== publicationDirectory || current.isSymbolicLink()) {
+    throw new WorkspaceWriteToolError("Workspace cleanup path changed.");
+  }
+  if (current.isDirectory()) fs.rmdirSync(entryPath);
+  else fs.unlinkSync(entryPath);
+}
+
+function writeLockBusy() {
+  return new WorkspaceWriteToolError("Workspace file is locked for writing. Retry the operation.");
+}
+
+function lockOwnerIsGone(pid) {
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === "ESRCH"; }
+  return false;
+}
+
+// Like the state lock, publish a nonempty directory by rename. Its unique
+// staged file is also the owner marker. Another reaper cannot unlink a new
+// owner's marker, and rmdir cannot remove a populated lock.
+function reclaimWriteLock(lockPath, physicalParent, verifyParents) {
+  const stat = safeLstat(lockPath);
+  if (!stat) return;
+  if (!stat.isDirectory()) throw writeLockBusy();
+  const lock = { directory: lockPath, dev: stat.dev, ino: stat.ino };
+  verifyParents();
+  verifyDirectoryIdentity(lock);
+  const handle = fs.opendirSync(lockPath, { bufferSize: 2 });
+  let entry;
+  try {
+    entry = handle.readSync();
+    if (entry && handle.readSync()) throw writeLockBusy();
+  } finally {
+    handle.closeSync();
+  }
+  verifyDirectoryIdentity(lock);
+  if (entry) {
+    const match = /^owner-([1-9]\d{0,9})-([0-9a-f]{16})-[0-9a-f]{12}$/.exec(entry.name);
+    if (!match || match[2] !== LOCK_HOST || !entry.isFile() || !lockOwnerIsGone(Number(match[1]))) throw writeLockBusy();
+    const marker = path.join(lockPath, entry.name);
+    const markerStat = safeLstat(marker);
+    if (!markerStat?.isFile()) throw writeLockBusy();
+    verifyParents();
+    verifyDirectoryIdentity(lock);
+    removeOwnedEntry(marker, markerStat, physicalParent, lock);
+  } else if (Date.now() - Number(stat.mtimeMs) < EMPTY_LOCK_GRACE_MS) {
+    // Earlier bridge versions acquired an empty directory before publishing.
+    throw writeLockBusy();
+  }
+  verifyParents();
+  removeOwnedEntry(lockPath, stat, physicalParent);
+}
+
+function publishByLink(stagedPath, candidate) {
+  try {
+    fs.linkSync(stagedPath, candidate);
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") throw new WorkspaceWriteToolError("File already exists. Retry with the current file.");
+    if (["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+function atomicWriteFile({ candidate, parents, existingTargetStat }, content) {
+  const dir = path.dirname(candidate);
+  const base = path.basename(candidate);
+  const nonce = randomBytes(6).toString("hex");
+  const tempName = `owner-${process.pid}-${LOCK_HOST}-${nonce}`;
+  const lockPath = path.join(dir, `.${base}.fugato-write-lock`);
+  const verifyParents = () => verifyWorkspaceDirectories(parents);
+  verifyParents();
+  const physicalParent = fs.realpathSync.native(dir);
+  if (!pathWithin(parents[0].directory, physicalParent)) throw new WorkspaceWriteToolError("Workspace publication path changed.");
+  let stageDir = path.join(dir, `.fugato-stage-${process.pid}-${nonce}`);
+  let stagedPath = path.join(stageDir, tempName);
+  let fd, stageIdentity, tempIdentity, partialDestination;
+  const errors = [];
+  function closeFile() {
+    const openFd = fd;
+    fd = undefined;
+    fs.closeSync(openFd);
+  }
+  function cleanup(action) {
+    try { action(); }
+    catch (error) {
+      if (!errors.some(previous => previous.message === error.message)) errors.push(error);
+    }
+  }
   try {
     const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
-    const createMode = existingStat ? (existingStat.mode & 0o777) : 0o666;
-    fd = fs.openSync(tmpPath, flags, createMode);
-    tmpCreated = true;
-    let written = 0;
-    while (written < buffer.length) {
-      written += fs.writeSync(fd, buffer, written, buffer.length - written);
-    }
-    if (existingStat && process.platform !== "win32") {
-      fs.fchmodSync(fd, existingStat.mode & 0o777);
-    }
-    fs.closeSync(fd);
-    fd = undefined;
+    const mode = existingTargetStat ? Number(existingTargetStat.mode & 0o777n) : 0o666;
+    verifyParents();
+    fs.mkdirSync(stageDir, { mode: 0o700 });
+    stageIdentity = directoryIdentity(stageDir);
+    verifyParents();
+    fd = fs.openSync(stagedPath, flags, mode);
+    tempIdentity = fs.fstatSync(fd, { bigint: true });
+    verifyParents();
+    verifyDirectoryIdentity(stageIdentity);
+    fs.writeFileSync(fd, content);
+    if (existingTargetStat && process.platform !== "win32") fs.fchmodSync(fd, mode);
+    const staged = fs.fstatSync(fd, { bigint: true });
+    closeFile();
 
-    const currentTarget = safeLstat(targetPath);
-    if (currentTarget?.isSymbolicLink()) {
-      throw new WorkspaceWriteToolError("Refused atomic replace: target became a symlink.");
+    verifyParents();
+    verifyDirectoryIdentity(stageIdentity);
+    if (!sameFileVersion(staged, safeLstat(stagedPath))) throw new WorkspaceWriteToolError("Staged file changed before publication.");
+    if (existingTargetStat || !publishByLink(stagedPath, candidate)) {
+      reclaimWriteLock(lockPath, physicalParent, verifyParents);
+      verifyParents();
+      try {
+        fs.renameSync(stageDir, lockPath);
+      } catch (error) {
+        if (["ENOTEMPTY", "EEXIST", "EPERM", "EACCES"].includes(error.code) && safeLstat(lockPath)) throw writeLockBusy();
+        throw error;
+      }
+      stageDir = lockPath;
+      stageIdentity.directory = lockPath;
+      stagedPath = path.join(lockPath, tempName);
+      verifyParents();
+      verifyDirectoryIdentity(stageIdentity);
+      if (!sameFileVersion(staged, safeLstat(stagedPath))) throw new WorkspaceWriteToolError("Staged file changed before publication.");
+      if (existingTargetStat) {
+        if (!sameFileVersion(existingTargetStat, safeLstat(candidate))) {
+          throw new WorkspaceWriteToolError("File changed before publication. Retry the operation.");
+        }
+        fs.renameSync(stagedPath, candidate);
+        tempIdentity = null;
+      } else {
+        // Without hard links, claim the destination name exclusively and
+        // write through that same descriptor. This fallback can expose
+        // partial content to concurrent readers, but it never replaces a
+        // competing writer's file.
+        try { fd = fs.openSync(candidate, flags, mode); }
+        catch (error) {
+          if (error.code === "EEXIST") throw new WorkspaceWriteToolError("File already exists. Retry with the current file.");
+          throw error;
+        }
+        partialDestination = fs.fstatSync(fd, { bigint: true });
+        verifyParents();
+        if (!sameFileVersion(partialDestination, safeLstat(candidate))) throw new WorkspaceWriteToolError("Destination claim changed during creation.");
+        fs.writeFileSync(fd, content);
+        fs.fsyncSync(fd);
+        const completed = fs.fstatSync(fd, { bigint: true });
+        closeFile();
+        if (!sameFileVersion(completed, safeLstat(candidate))) throw new WorkspaceWriteToolError("Destination changed during creation.");
+        partialDestination = null;
+      }
     }
-    if (requireNotExists && currentTarget) {
-      throw new WorkspaceWriteToolError("File already exists.");
-    }
-    fs.renameSync(tmpPath, targetPath);
-    tmpCreated = false;
+    verifyParents();
+  } catch (error) {
+    errors.push(error);
   } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch { /* ignore close errors during cleanup */ }
-    }
-    if (tmpCreated) {
-      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore cleanup errors */ }
+    if (fd !== undefined) cleanup(closeFile);
+    cleanup(verifyParents);
+    cleanup(() => removeOwnedEntry(candidate, partialDestination, physicalParent));
+    cleanup(() => removeOwnedEntry(stagedPath, tempIdentity, physicalParent, stageIdentity));
+    cleanup(() => removeOwnedEntry(stageDir, stageIdentity, physicalParent));
+    cleanup(verifyParents);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, errors.map(error => error.message).join("\n"));
+}
+
+function checkEditLength(value, label) {
+  if (value.length <= WORKSPACE_WRITE_MAX_BYTES) return;
+  let characters = 0;
+  for (const _ of value) {
+    if (++characters > WORKSPACE_WRITE_MAX_BYTES) {
+      throw new WorkspaceWriteToolError(`${label} exceeds the ${WORKSPACE_WRITE_MAX_BYTES}-character limit.`);
     }
   }
 }
@@ -309,19 +461,28 @@ export function workspaceEdit(args, executionRoot, { env = process.env } = {}) {
   if (typeof args.replacement !== "string") {
     throw new WorkspaceWriteToolError("replacement must be a string.");
   }
+  checkEditLength(args.target, "target");
+  checkEditLength(args.replacement, "replacement");
   if (args.replace_all !== undefined && typeof args.replace_all !== "boolean") {
     throw new WorkspaceWriteToolError("replace_all must be a boolean.");
   }
   if (args.expected_occurrences !== undefined &&
-      (!Number.isSafeInteger(args.expected_occurrences) || args.expected_occurrences < 1)) {
-    throw new WorkspaceWriteToolError("expected_occurrences must be a positive integer.");
+      (!Number.isSafeInteger(args.expected_occurrences) || args.expected_occurrences < 1 || args.expected_occurrences > MAX_EXPECTED_OCCURRENCES)) {
+    throw new WorkspaceWriteToolError(`expected_occurrences must be an integer from 1 to ${MAX_EXPECTED_OCCURRENCES}.`);
   }
 
-  const { candidate, relative, existingTargetStat } = resolveConfinedWriteTarget(args.path, executionRoot, env);
+  const target = resolveConfinedWriteTarget(args.path, executionRoot, env);
+  const { relative, existingTargetStat } = target;
   if (!existingTargetStat) {
     throw new WorkspaceWriteToolError(`File does not exist inside workspace: ${relative}`);
   }
-  const original = fs.readFileSync(candidate, "utf8");
+  const originalBytes = readOriginal(target);
+  let original;
+  try {
+    original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(originalBytes);
+  } catch {
+    throw new WorkspaceWriteToolError("workspace_edit requires an existing file with valid UTF-8.");
+  }
   const offsets = findMatchOffsets(original, args.target);
   const count = offsets.length;
   const replaceAll = args.replace_all === true;
@@ -345,10 +506,13 @@ export function workspaceEdit(args, executionRoot, { env = process.env } = {}) {
   }
 
   // Use split/join so special `$` sequences in replacement are always literal.
+  if (original.length + count * (args.replacement.length - args.target.length) > WORKSPACE_WRITE_MAX_BYTES) {
+    throw new WorkspaceWriteToolError("Resulting content would exceed the 256 KiB limit.");
+  }
   const updated = original.split(args.target).join(args.replacement);
   assertContentWithinCap(updated);
 
-  atomicWriteFile(candidate, updated, { existingStat: existingTargetStat });
+  atomicWriteFile(target, updated);
   const { added, removed } = diffLineCounts(original, updated);
   return {
     text: `Edited ${relative} (${count} replacement${count === 1 ? "" : "s"}, +${added} -${removed} lines).`,
@@ -366,7 +530,9 @@ export function workspaceWrite(args, executionRoot, { env = process.env } = {}) 
     throw new WorkspaceWriteToolError("mode must be one of: create, overwrite, append.");
   }
 
-  const { root, candidate, relative, relSegments, existingTargetStat } = resolveConfinedWriteTarget(args.path, executionRoot, env);
+  assertContentWithinCap(args.content);
+  const target = resolveConfinedWriteTarget(args.path, executionRoot, env);
+  const { relative, existingTargetStat } = target;
   if (mode === "create" && existingTargetStat) {
     throw new WorkspaceWriteToolError(
       `File already exists: ${relative}. Use mode='overwrite' or workspace_edit to modify it.`
@@ -374,32 +540,23 @@ export function workspaceWrite(args, executionRoot, { env = process.env } = {}) 
   }
 
   let previous = "";
-  let nextContent;
-  if (mode === "append" && existingTargetStat) {
-    if (existingTargetStat.size > WORKSPACE_WRITE_MAX_BYTES) {
-      throw new WorkspaceWriteToolError(
-        `Existing file (${existingTargetStat.size} bytes) already exceeds the ${WORKSPACE_WRITE_MAX_BYTES}-byte (256 KiB) limit.`
-      );
+  let nextContent = args.content;
+  if (existingTargetStat) {
+    if (mode === "append" && existingTargetStat.size + BigInt(Buffer.byteLength(args.content)) > WORKSPACE_WRITE_MAX_BYTES) {
+      throw new WorkspaceWriteToolError("Appending would exceed the 256 KiB limit.");
     }
-    previous = fs.readFileSync(candidate, "utf8");
-    nextContent = previous + args.content;
-  } else if (mode === "overwrite" && existingTargetStat) {
-    previous = fs.readFileSync(candidate, "utf8");
-    nextContent = args.content;
-  } else {
-    nextContent = args.content;
+    const original = readOriginal(target);
+    previous = original.toString("utf8"); // Used only for display line counts.
+    if (mode === "append") nextContent = Buffer.concat([original, Buffer.from(args.content)]);
   }
 
   const bytes = assertContentWithinCap(nextContent);
-  ensureParentsInsideRoot(root, relSegments);
-  atomicWriteFile(candidate, nextContent, {
-    existingStat: existingTargetStat,
-    requireNotExists: mode === "create"
-  });
+  ensureParentsInsideRoot(target);
+  atomicWriteFile(target, nextContent);
 
   const { added, removed } = existingTargetStat
-    ? diffLineCounts(previous, nextContent)
-    : { added: splitLines(nextContent).length, removed: 0 };
+    ? diffLineCounts(previous, nextContent.toString())
+    : { added: splitLines(args.content).length, removed: 0 };
   const verb = mode === "create" ? "Created" : mode === "overwrite" ? "Overwrote" : "Appended to";
   return {
     text: `${verb} ${relative} (+${added} -${removed} lines, ${bytes} bytes).`,
