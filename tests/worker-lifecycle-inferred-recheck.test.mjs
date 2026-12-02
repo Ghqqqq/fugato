@@ -43,6 +43,12 @@ test("automatic inferred-turn recheck reconciles without a command and remains b
   const helper = (f, id) => f.call("inferred-turn-recheck", id, "--cwd", f.repo);
   const quiet = result => { assert.equal(result.status, 0, result.stderr); assert.equal(result.stdout, ""); assert.equal(result.stderr, ""); };
   const reads = f => f.requests().filter(request => request.method === "thread/read");
+  // The original broker retires an abandoned stream with its own turn/interrupt
+  // on a timer, independent of any helper. Compare everything else.
+  const helperRequests = f => {
+    const brokerServer = f.requests().find(request => request.method === "turn/start")?.serverId;
+    return f.requests().filter(request => !(request.method === "turn/interrupt" && request.serverId === brokerServer));
+  };
   const bytes = (f, id) => {
     const record = storedJob(f, id);
     return [path.join(resolveStateDir(f.repo, f.env), "jobs", `${id}.json`), path.join(resolveStateDir(f.repo, f.env), "state.json"),
@@ -73,10 +79,10 @@ test("automatic inferred-turn recheck reconciles without a command and remains b
       assert.equal(reads(f).length, 2, "confirmation plus one automatic recheck");
       assert.ok(reads(f).every(request => request.params.threadId === original.threadId && request.params.includeTurns));
       await until(() => !alive(resolved.inferredRecheck.pid));
-      const before = bytes(f, original.id), requestsBefore = f.requests();
+      const before = bytes(f, original.id), requestsBefore = helperRequests(f);
       quiet(helper(f, original.id)); quiet(helper(f, original.id));
       assert.deepEqual(bytes(f, original.id), before, "already recovered jobs receive no writes");
-      assert.deepEqual(f.requests(), requestsBefore);
+      assert.deepEqual(helperRequests(f), requestsBefore);
     }),
 
     t.test("a busy broker rechecks privately and retries an unreachable read", async t => {
@@ -122,10 +128,10 @@ test("automatic inferred-turn recheck reconciles without a command and remains b
       const terminal = false;
       const { f, original } = launch(false, "6000", "250");
       const claimed = await until(() => storedJob(f, original.id).inferredRecheck?.pid && storedJob(f, original.id));
-      const before = bytes(f, original.id), requestsBefore = f.requests();
+      const before = bytes(f, original.id), requestsBefore = helperRequests(f);
       quiet(helper(f, original.id));
       assert.deepEqual(bytes(f, original.id), before, "a duplicate helper cannot claim the scheduled job");
-      assert.deepEqual(f.requests(), requestsBefore);
+      assert.deepEqual(helperRequests(f), requestsBefore);
       await until(() => storedJob(f, original.id).recovery?.status === "running");
       await until(() => !alive(claimed.inferredRecheck.pid));
       const resolved = storedJob(f, original.id);
