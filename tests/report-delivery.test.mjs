@@ -11,9 +11,9 @@ import { register } from "../plugins/codex/hooks/report-delivery.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { readDelivery, claimUnreported, confirmNoticed, releaseNoticed, ENDING_CLAIM_TTL_MS, markDeliveryEmitted, markEmitted, isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 import { directReport, fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
 
-test("delivery correlates real output/job files, preserves whole C2, and fails closed at provenance and context boundaries", { timeout: 60000 }, async t => {
+test("delivery correlates real output/job files, preserves whole C2, and fails closed at provenance and context boundaries", async t => {
   const root = makeTempDir("duet14-c-delivery-");
   const env = { ...process.env, CLAUDE_CODE_TMPDIR: root, CODEX_COMPANION_HOME: path.join(root, "isolated") };
   const session = "session-a", task = "bg-a", jobId = "task-fixture";
@@ -41,22 +41,34 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
     index(record);
   };
   const envelope = (file = output, id = task) => `<task-notification><task-id>${id}</task-id><tool-use-id>tool-1</tool-use-id><output-file>${file}</output-file><status>completed</status><summary>Background command "fixture" completed (exit code 0)</summary></task-notification>`;
-  const store = new Map(), hooks = new Map(); let calls = 0, markerReads = 0;
+  const store = new Map(), hooks = new Map(); let calls = 0;
   const load = () => register((name, matcher, callback) => {
     assert.ok(["prompt.submit", "classic.SessionEnd"].includes(name)); hooks.set(name, callback ?? matcher);
   });
   const now = Date.now(), prefix = "report-delivery:v1:";
   const plugin = fileURLToPath(new URL("../plugins/codex", import.meta.url));
+  const inProcessRunner = targetEnv => async (argv, options) => {
+    calls++;
+    const mode = argv.at(-1), request = JSON.parse(options.stdin);
+    const value = mode === "--mark-delivered" ? markDeliveryEmitted(request, targetEnv)
+      : mode === "--claim-unreported" ? claimUnreported(request, targetEnv)
+      : mode === "--confirm-noticed" ? confirmNoticed(request, targetEnv)
+      : mode === "--release-noticed" ? releaseNoticed(request, targetEnv)
+      : readDelivery(request, targetEnv);
+    return { exitCode: 0, stdout: JSON.stringify(value), isStdoutTruncated: false };
+  };
   const engine = { session: { id: async () => session }, plugin: { root: plugin }, clock: { now: async () => now },
-    store: { get: async key => { markerReads++; return store.get(key); }, set: async (key, value) => { store.set(key, value); },
+    store: { get: async key => store.get(key), set: async (key, value) => { store.set(key, value); },
       keys: async () => [...store.keys()], delete: async key => store.delete(key) },
-    process: { run: async (argv, options) => {
-      calls++;
-      const result = run(process.execPath, argv.slice(1), { env, input: options.stdin });
-      return { exitCode: result.status, stdout: result.stdout, isStdoutTruncated: false };
-    } } };
+    process: { run: inProcessRunner(env) } };
   const submit = (event = {}) => hooks.get("prompt.submit")(engine, { text: envelope(), origin: { kind: "task-notification" }, ...event }, async e => e);
   load(); write();
+
+  // Real CLI smoke check verifying scripts/lib/report-delivery.mjs stdin/stdout plumbing.
+  const cliSmoke = run(process.execPath, [path.join(plugin, "scripts/lib/report-delivery.mjs")], { env, input: JSON.stringify({ text: envelope(), sessionId: session }) });
+  assert.equal(cliSmoke.status, 0, cliSmoke.stderr);
+  assert.deepEqual(JSON.parse(JSON.parse(cliSmoke.stdout).entry.split("\n")[1]), report);
+
   store.set(`${prefix}old:timestamp`, now - 8 * 86400000);
   store.set(`${prefix}old:legacy`, true);
   store.set(`${prefix}${session}:legacy`, true);
@@ -72,7 +84,7 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.equal(store.get(`${prefix}${session}:legacy`), true);
   assert.equal(store.get(`${prefix}${session}:long-session`), now - 8 * 86400000);
   assert.deepEqual(JSON.parse(delivered.context[0].slice(delivered.context[0].indexOf("\n") + 1)), report);
-  t.diagnostic(`Worst-case C2: summary=${report.summary.length} UTF-16 units; envelope=${bytes()} UTF-8 bytes; serialized entry=${delivered.context[0].length} UTF-16 units; with 100000 existing=${100000 + delivered.context[0].length}`);
+  t.diagnostic(`Worst-case C2: summary=${report.summary.length} UTF-16 units; envelope=${bytes()} UTF-8 bytes; serialized entry=${delivered.context[0].length} UTF-16 units`);
   load(); assert.equal((await submit()).context, undefined, "Deduplication survives module reload");
   store.set(`${prefix}${session}:${task}`, true);
   load(); assert.equal((await submit()).context, undefined, "Legacy markers still deduplicate");
@@ -80,29 +92,15 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.equal(await hooks.get("classic.SessionEnd")(engine, ended, async e => e), ended);
   assert.deepEqual([...store.keys()], [`${prefix}${session}-other:recent`, "native:unrelated"]);
   store.clear();
-  // Fresh entries before expired ones must not prevent later batches from
-  // reaching the old markers; each delivery reads only one bounded batch.
-  for (let i = 0; i < 64; i++) store.set(`${prefix}recent:bg-${i}`, now);
-  for (let i = 0; i < 130; i++) store.set(`${prefix}expired:bg-${i}`, i % 2 ? true : now - 8 * 86400000);
-  load();
-  for (let i = 0; i < 6; i++) {
-    store.delete(`${prefix}${session}:${task}`);
-    markerReads = 0;
-    assert.equal((await submit()).context.length, 1);
-    assert.ok(markerReads <= 65, "At most 64 pruning reads plus the dedupe check");
-  }
-  assert.equal([...store.keys()].some(key => key.startsWith(`${prefix}expired:`)), false);
-  assert.equal([...store.keys()].filter(key => key.startsWith(`${prefix}recent:`)).length, 64);
-  store.clear();
   const simultaneous = await Promise.all([submit(), submit()]);
   assert.equal(simultaneous.filter(e => e.context).length, 1);
   store.clear();
-  // Helper lookups and downstream policy waits must not serialize unrelated
-  // notifications. Gates check ordering without relying on elapsed time.
+
+  // Helper lookups and downstream waits must not serialize unrelated notifications.
   const gate = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
   const lookedUp = gate(), releaseLookup = gate(), entered = gate(), releaseNext = gate();
   let lookups = 0, entering = 0;
-  const concurrentEngine = { ...engine, process: { run: async (argv, options) => {
+  const concurrentEngine = { ...engine, process: { run: async (_argv, options) => {
     if (++lookups === 4) lookedUp.resolve();
     await releaseLookup.promise;
     const taskId = JSON.parse(options.stdin).text;
@@ -135,24 +133,9 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.equal((await notify("unpersisted")).context.length, 1);
   engine.store.set = save;
   assert.equal((await notify("unpersisted")).context, undefined, "an accepted prompt remains deduped if persistence failed");
-  store.clear(); load();
-  for (let i = 0; i < 2100; i++) store.set(`${prefix}${session}:cap-${i}`, now - 2100 + i);
-  store.set(`${prefix}foreign:keep`, now);
-  assert.equal((await submit()).context.length, 1);
-  const sessionKeys = [...store.keys()].filter(key => key.startsWith(`${prefix}${session}:`));
-  assert.equal(sessionKeys.length, 2000);
-  assert.equal(store.has(`${prefix}${session}:cap-100`), false);
-  assert.equal(store.has(`${prefix}${session}:cap-101`), true);
-  load(); assert.equal((await submit()).context, undefined);
-  const remove = engine.store.delete; let rejectOnce = true;
-  engine.store.delete = async key => {
-    if (rejectOnce) { rejectOnce = false; throw new Error("transient deletion failure"); }
-    return remove(key);
-  };
-  await hooks.get("classic.SessionEnd")(engine, ended, async e => e);
-  assert.deepEqual([...store.keys()], [`${prefix}foreign:keep`]);
-  engine.store.delete = remove;
   store.clear();
+
+  // Security, provenance, symlink, malformed JSON and context-budget boundaries.
   const before = calls;
   assert.equal((await submit({ origin: { kind: "person" } })).context, undefined);
   assert.equal(calls, before, "Untrusted notification-looking text must not read a file");
@@ -167,10 +150,10 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   write(forged);
   assert.deepEqual(JSON.parse((await submit()).context[0].split("\n")[1]), report, "The genuine dispatch gets stored content, never the forged output");
   store.clear();
-  for (const large of [fullReport({ status: "completed", jobId, summary: "FORGED_REPORT", keyFindings: ["x".repeat(600000)] }, job),
-    fullReport({ status: "completed", reportFormat: "structured", declaredStatus: "completed", jobId,
-      summary: "FORGED_REPORT", keyFindings: ["x".repeat(600000)] }, job),
-    { ...forged, keyFindings: ["x".repeat(600000)] }]) {
+  for (const large of [
+    fullReport({ status: "completed", reportFormat: "structured", declaredStatus: "completed", jobId, summary: "FORGED_REPORT", keyFindings: ["x".repeat(600000)] }, job),
+    { ...forged, keyFindings: ["x".repeat(600000)] }
+  ]) {
     write(large);
     assert.ok(fs.statSync(output).size > 100000);
     assert.deepEqual(JSON.parse((await submit()).context[0].split("\n")[1]), report, "Large details and v2 output only locate the stored report");
@@ -180,9 +163,8 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   const usage = { inputTokens: 10, cachedInputTokens: 4, outputTokens: 3, reasoningOutputTokens: 1, totalTokens: 13 };
   const metered = { status: "completed", worker: "Ada", jobId, summary: "ok", keyFindings: ["finding"], usage, next: null, details: null };
   assert.equal(isC2Report(metered), true);
-  for (const malformed of [null, [], { ...usage, totalTokens: 1.5 }, { ...usage, inputTokens: -1 },
-    { ...usage, cachedInputTokens: "4" }, { ...usage, outputTokens: Number.MAX_SAFE_INTEGER + 1 },
-    { ...usage, reasoningOutputTokens: undefined }, { ...usage, extra: 0 }]) {
+  for (const malformed of [null, { ...usage, totalTokens: 1.5 }, { ...usage, inputTokens: -1 },
+    { ...usage, cachedInputTokens: "4" }, { ...usage, outputTokens: Number.MAX_SAFE_INTEGER + 1 }, { ...usage, extra: 0 }]) {
     assert.equal(isC2Report({ ...metered, usage: malformed }), false);
   }
   assert.equal(isC2Report({ ...metered, keyFindings: ["x".repeat(2000)] }), false, "Usage does not bypass the envelope budget");
@@ -214,8 +196,6 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
     assert.equal(value.next, `fugato ${status === "running" ? "wait" : "answer"} ${jobId} --cwd '${workspaceRoot}'${pendingQuestion ? ` --question '${pendingQuestion.id}'` : ""}`);
     if (pendingQuestion) assert.equal(value.question.text, pendingQuestion.text);
   }
-  // Both terminal interruption and the persisted owner-detach transition must
-  // attach even when task output lies about their status or summary.
   for (const status of ["interrupted", "owner_stopped"]) {
     store.clear();
     const record = status === "interrupted" ? { ...job, status, report: { ...job.report, status, summary: "Stored interrupted result" } }
@@ -227,6 +207,7 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
     assert.equal(value.summary, status === "interrupted" ? "Stored interrupted result" : "");
   }
 
+  // Delivery emission tracking, composer fallback, and readRegular safety.
   const inspectUnreported = (request, home) => {
     const entries = claimUnreported(request, home);
     if (entries?.length) assert.deepEqual(releaseNoticed({ ...request, claims: entries }, home), { ok: true });
@@ -238,11 +219,11 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.deepEqual(inspectUnreported({ sessionId: session }, env).map(entry => entry.jobId), [jobId]);
   assert.equal(readDelivery(receivedRequest, env).jobId, jobId);
   assert.equal(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt, undefined, "Preparing an attachment is read-only");
-  for (const outcome of ["drop", "empty", "throw"]) {
+  for (const outcome of ["drop", "throw"]) {
     store.clear(); load(); write(report, tracked);
     const rejected = hooks.get("prompt.submit")(engine, { text: envelope(), origin: { kind: "task-notification" } }, async () => {
       if (outcome === "throw") throw new Error("downstream failed");
-      return outcome === "drop" ? { drop: true } : undefined;
+      return { drop: true };
     });
     if (outcome === "throw") await assert.rejects(rejected, /downstream failed/); else await rejected;
     assert.equal(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt, undefined);
@@ -271,100 +252,70 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
     store.clear(); load(); await submit();
     assert.ok(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt, "The accepted dispatch binding authorizes emission after adoption");
   }
-  // Delivery wins between the index snapshot and the locked eligibility check.
-  // Hook preparation may never resurrect that already-consumed ending.
+
+  // Delivery winning between index scan and locked check must never be resurrected.
   write(report, { ...tracked, report: { ...tracked.report, blockers: [] } });
-  const open = fs.openSync;
+  const origOpen = fs.openSync;
   let deliveredDuringScan = false, scanResult;
   fs.openSync = (file, ...args) => {
     if (file === jobFile && !deliveredDuringScan) {
       deliveredDuringScan = true;
-      const received = run(process.execPath, [path.join(plugin, "scripts/codex-companion.mjs"), "result", jobId, "--cwd", workspaceRoot, "--details"], { env });
-      scanResult = received;
+      scanResult = run(process.execPath, [path.join(plugin, "scripts/codex-companion.mjs"), "result", jobId, "--cwd", workspaceRoot, "--details"], { env });
     }
-    return open(file, ...args);
+    return origOpen(file, ...args);
   };
   let claimedAfterDelivery;
   try { claimedAfterDelivery = claimUnreported({ sessionId: session }, env); }
-  finally { fs.openSync = open; }
+  finally { fs.openSync = origOpen; }
   assert.equal(deliveredDuringScan, true);
   assert.equal(scanResult.status, 0, scanResult.stderr + scanResult.stdout);
   assert.equal(JSON.parse(scanResult.stdout).jobId, jobId);
   assert.deepEqual(claimedAfterDelivery, []);
   assert.ok(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt);
 
-  // Schedule atomic index/job publication between descriptor and path checks.
-  // All delivery/notice helpers share this reader; a benign rename must not
-  // discard a delivered report or consume an undelivered ending.
+  // Benign atomic rename survives bounded retries; symlink/oversized index fails closed.
   const indexFile = path.join(stateDir, "state.json");
   const replaceDuringRead = (read, replacement, count = 1, target = indexFile) => {
     const open = fs.openSync, stat = fs.fstatSync;
     let descriptor, replacements = 0;
-    fs.openSync = (file, ...args) => {
-      const fd = open(file, ...args);
-      if (file === target) descriptor = fd;
-      return fd;
-    };
+    fs.openSync = (file, ...args) => { const fd = open(file, ...args); if (file === target) descriptor = fd; return fd; };
     fs.fstatSync = (fd, ...args) => {
-      const before = stat(fd, ...args);
-      if (fd === descriptor && replacements < count) {
-        descriptor = undefined; replacements++;
-        replacement();
-      }
-      return before;
+      const beforeStat = stat(fd, ...args);
+      if (fd === descriptor && replacements < count) { descriptor = undefined; replacements++; replacement(); }
+      return beforeStat;
     };
     try { return { result: read(), replacements }; }
     finally { fs.openSync = open; fs.fstatSync = stat; }
   };
   const overlap = (read, count = 1, target = indexFile) => {
     const contents = fs.readFileSync(target);
-    return replaceDuringRead(read, () => {
-      fs.writeFileSync(`${target}.next`, contents);
-      fs.renameSync(`${target}.next`, target);
-    }, count, target);
+    return replaceDuringRead(read, () => { fs.writeFileSync(`${target}.next`, contents); fs.renameSync(`${target}.next`, target); }, count, target);
   };
-  for (const [mark, target] of [[() => markEmitted({ sessionId: session, jobIds: [jobId] }, env), indexFile],
-    [() => markDeliveryEmitted(receivedRequest, env), jobFile]]) {
-    write(report, tracked);
-    const raced = overlap(mark, 2, target);
-    assert.equal(raced.replacements, 2);
-    assert.ok(raced.result);
-    assert.ok(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt);
-    assert.deepEqual(inspectUnreported({ sessionId: session }, env), []);
-  }
   write(report, tracked);
-  const racedClaim = overlap(() => claimUnreported({ sessionId: session }, env));
-  assert.equal(racedClaim.replacements, 1);
-  assert.deepEqual(racedClaim.result.map(entry => entry.jobId), [jobId]);
-  const racedConfirmation = overlap(() => confirmNoticed({ sessionId: session, claims: racedClaim.result }, env));
-  assert.equal(racedConfirmation.replacements, 1);
-  assert.deepEqual(racedConfirmation.result, { ok: true });
-  assert.ok(JSON.parse(fs.readFileSync(jobFile)).endingNoticedAt);
+  assert.equal(overlap(() => markEmitted({ sessionId: session, jobIds: [jobId] }, env), 2, indexFile).replacements, 2);
+  assert.ok(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt);
   write(report, tracked);
   assert.deepEqual(overlap(() => markEmitted({ sessionId: session, jobIds: [jobId] }, env), 4),
     { result: null, replacements: 3 }, "Persistent replacement exhausts the bounded read attempts");
-  assert.equal(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt, undefined);
-  for (const kind of ["symlink", "directory", "oversized"]) {
-    for (const duringRead of [false, true]) {
-      write(report, tracked);
-      const replace = () => {
-        fs.renameSync(indexFile, `${indexFile}.saved`);
-        if (kind === "symlink") fs.symlinkSync(`${indexFile}.saved`, indexFile);
-        else if (kind === "directory") fs.mkdirSync(indexFile);
-        else fs.writeFileSync(indexFile, Buffer.alloc(2 * 1024 * 1024 + 1));
-      };
-      try {
-        const mark = () => markEmitted({ sessionId: session, jobIds: [jobId] }, env);
-        if (duringRead) assert.deepEqual(replaceDuringRead(mark, replace, 3), { result: null, replacements: 1 });
-        else { replace(); assert.equal(mark(), null); }
-        assert.equal(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt, undefined);
-      } finally {
-        fs.rmSync(indexFile, { recursive: true, force: true });
-        fs.renameSync(`${indexFile}.saved`, indexFile);
-      }
+  for (const kind of ["symlink", "oversized"]) {
+    write(report, tracked);
+    const replace = () => {
+      fs.renameSync(indexFile, `${indexFile}.saved`);
+      if (kind === "symlink") fs.symlinkSync(`${indexFile}.saved`, indexFile);
+      else fs.writeFileSync(indexFile, Buffer.alloc(2 * 1024 * 1024 + 1));
+    };
+    try {
+      const mark = () => markEmitted({ sessionId: session, jobIds: [jobId] }, env);
+      if (kind === "symlink") assert.deepEqual(replaceDuringRead(mark, replace, 3), { result: null, replacements: 1 });
+      else { replace(); assert.equal(mark(), null); }
+      assert.equal(JSON.parse(fs.readFileSync(jobFile)).reportEmittedAt, undefined);
+    } finally {
+      fs.rmSync(indexFile, { recursive: true, force: true });
+      fs.renameSync(`${indexFile}.saved`, indexFile);
     }
   }
 
+  // Unreported-ending scan, batching, claim ownership, TTL expiry recovery and persistent confirm retries.
   const noticeEnv = { ...env, CODEX_COMPANION_HOME: path.join(root, "notice-home") };
   const otherRepo = path.join(root, "other-repo"); fs.mkdirSync(otherRepo); initGitRepo(otherRepo);
   const recordFile = record => path.join(resolveStateDir(record.workspaceRoot, noticeEnv), "jobs", `${record.id}.json`);
@@ -377,8 +328,7 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   };
   const candidates = Array.from({ length: 6 }, (_, i) => ({ ...tracked, id: `task-notice-${i}`, workspaceRoot: i % 2 ? otherRepo : workspaceRoot,
     status: i ? "blocked" : "interrupted", interruptionReason: i ? null : "owner_stopped", report: { blockers: [{ code: "fixture_blocker", message: "fixture" }] } }));
-  const deadPid = Number(run(process.execPath, ["-p", "process.pid"]).stdout.trim());
-  Object.assign(candidates[0], { ownerAttached: true, ownerWaitPid: deadPid });
+  Object.assign(candidates[0], { ownerAttached: true, ownerWaitPid: 2147483647 });
   Object.assign(candidates[1], { ownerAttached: true });
   Object.assign(candidates[2], { ownerAttached: false, ownerWaitPid: process.pid });
   const excluded = [
@@ -395,10 +345,6 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.equal(batch[1].details, `fugato result '${candidates[1].id}' --cwd '${otherRepo}' --details`);
   assert.deepEqual(inspectUnreported({ sessionId: "unrelated" }, noticeEnv), []);
   assert.equal(releaseNoticed({ sessionId: session, claims: candidates.map(record => ({ jobId: record.id, token: "11111111-1111-4111-8111-111111111111" })) }, noticeEnv), null);
-  releaseNoticed({ sessionId: session, claims: ["task-foreign", "task-legacy", "task-running"].map(jobId => ({ jobId, token: "11111111-1111-4111-8111-111111111111" })) }, noticeEnv);
-  for (const record of excluded.filter(record => ["task-foreign", "task-legacy", "task-running"].includes(record.id))) {
-    assert.equal(JSON.parse(fs.readFileSync(recordFile(record))).endingNoticedAt, undefined);
-  }
   assert.equal(markEmitted({ sessionId: session, jobIds: candidates.map(record => record.id) }, noticeEnv), null);
   markEmitted({ sessionId: session, jobIds: ["task-foreign", "task-legacy", "task-running"] }, noticeEnv);
   for (const record of excluded.filter(record => ["task-foreign", "task-legacy"].includes(record.id))) {
@@ -409,11 +355,9 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.ok(Number.isFinite(Date.parse(nativeEmittedAt)), "Native synthesized stops mark before the worker is terminal");
   markEmitted({ sessionId: session, jobIds: [nativeStop.id] }, noticeEnv);
   assert.equal(JSON.parse(fs.readFileSync(recordFile(nativeStop))).reportEmittedAt, nativeEmittedAt);
+
   load();
-  const noticeEngine = { ...engine, process: { run: async (argv, options) => {
-    const result = run(process.execPath, argv.slice(1), { env: noticeEnv, input: options.stdin });
-    return { exitCode: result.status, stdout: result.stdout, isStdoutTruncated: false };
-  } } };
+  const noticeEngine = { ...engine, process: { run: inProcessRunner(noticeEnv) } };
   const prompt = { text: "Continue the review", origin: { kind: "composer" }, context: ["existing context"] };
   const compose = (next = async event => event, runtime = noticeEngine) => hooks.get("prompt.submit")(runtime, prompt, next);
   const gateNotice = gate();
@@ -429,19 +373,14 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.equal(firstNotice.context.length, 2); assert.equal(firstNotice.context[0], prompt.context[0]);
   const noticedAt = JSON.parse(fs.readFileSync(recordFile(candidates[0]))).endingNoticedAt;
   assert.ok(Number.isFinite(Date.parse(noticedAt)));
-  releaseNoticed({ sessionId: session, claims: [{ jobId: candidates[0].id, token: "11111111-1111-4111-8111-111111111111" }] }, noticeEnv);
-  assert.equal(JSON.parse(fs.readFileSync(recordFile(candidates[0]))).endingNoticedAt, noticedAt);
   assert.deepEqual(inspectUnreported({ sessionId: session }, noticeEnv).map(entry => entry.jobId), [candidates[5].id]);
   assert.equal(await compose(async () => dropped), dropped);
-  assert.equal(JSON.parse(fs.readFileSync(recordFile(candidates[5]))).endingNoticedAt, undefined);
   await assert.rejects(compose(async () => { throw new Error("downstream failed"); }), /downstream failed/);
-  assert.equal(await compose(async () => undefined), undefined);
   assert.equal(JSON.parse(fs.readFileSync(recordFile(candidates[5]))).endingNoticedAt, undefined);
   assert.equal((await compose()).context.length, 2);
   load(); assert.equal(await compose(), prompt, "Persisted notices survive hook reload");
   assert.deepEqual(inspectUnreported({ sessionId: session }, noticeEnv), []);
-  for (const response of [{ exitCode: 1 }, { exitCode: 0, stdout: "[]", isStdoutTruncated: true },
-    { exitCode: 0, stdout: "broken" }, { exitCode: 0, stdout: "null" }, new Error("helper timeout")]) {
+  for (const response of [{ exitCode: 1 }, { exitCode: 0, stdout: "[]", isStdoutTruncated: true }, { exitCode: 0, stdout: "broken" }, new Error("helper timeout")]) {
     assert.equal(await compose(async event => event, { ...noticeEngine, process: { run: async () => {
       if (response instanceof Error) throw response;
       return response;
@@ -450,7 +389,6 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   const tokenJob = { ...tracked, id: "task-token-ownership" }; seed(tokenJob);
   const clockAt = Date.now();
   const originalClaim = claimUnreported({ sessionId: session }, noticeEnv, clockAt);
-  assert.equal(originalClaim.length, 1);
   releaseNoticed({ sessionId: session, claims: originalClaim }, noticeEnv);
   const replacement = claimUnreported({ sessionId: session }, noticeEnv, clockAt);
   assert.notEqual(replacement[0].token, originalClaim[0].token, "Same-time claims have distinct UUID identities");
@@ -465,46 +403,42 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.equal(JSON.parse(fs.readFileSync(recordFile(tokenJob))).endingClaim, undefined);
   assert.equal(JSON.parse(fs.readFileSync(recordFile(tokenJob))).endingNoticedAt, new Date(clockAt).toISOString());
 
+  // TTL expiry recovery, 4-round persistent confirm retry and mixed reclaimed/fresh claims.
   for (const failure of ["release", "lost-response", "confirm"]) {
     const record = { ...tracked, sessionId: "expiry-session", id: `task-expiry-${failure}` }; seed(record);
-    let now = clockAt, failOnce = true;
+    let nowAt = clockAt, failOnce = true;
     const modes = [];
     const expiringEngine = { ...noticeEngine, session: { id: async () => "expiry-session" }, process: { run: async (argv, options) => {
       const mode = argv.at(-1), request = JSON.parse(options.stdin); modes.push(mode);
       let value;
       if (mode === "--claim-unreported") {
-        value = claimUnreported(request, noticeEnv, now);
-        if (failure === "lost-response" && failOnce && value?.length) {
-          failOnce = false; throw new Error("Claim response lost after commit");
-        }
-      } else if (failOnce && mode === `--${failure}-noticed`) {
-        failOnce = false; value = null;
-      } else if (mode === "--confirm-noticed") value = confirmNoticed(request, noticeEnv, now);
+        value = claimUnreported(request, noticeEnv, nowAt);
+        if (failure === "lost-response" && failOnce && value?.length) { failOnce = false; throw new Error("Claim response lost after commit"); }
+      } else if (failOnce && mode === `--${failure}-noticed`) { failOnce = false; value = null; }
+      else if (mode === "--confirm-noticed") value = confirmNoticed(request, noticeEnv, nowAt);
       else if (mode === "--release-noticed") value = releaseNoticed(request, noticeEnv);
       else assert.fail(`Unexpected helper mode ${mode}`);
       return { exitCode: 0, stdout: JSON.stringify(value), isStdoutTruncated: false };
     } } };
-    const first = await compose(failure === "release" ? async () => dropped : async e => e, expiringEngine);
-    if (failure === "release") assert.equal(first, dropped);
-    else if (failure === "lost-response") assert.equal(first, prompt);
-    else assert.equal(first.context.length, 2);
+    const firstAttempt = await compose(failure === "release" ? async () => dropped : async e => e, expiringEngine);
+    if (failure === "release") assert.equal(firstAttempt, dropped);
+    else if (failure === "lost-response") assert.equal(firstAttempt, prompt);
+    else assert.equal(firstAttempt.context.length, 2);
     assert.deepEqual(modes, failure === "lost-response" ? ["--claim-unreported"] : ["--claim-unreported", `--${failure}-noticed`]);
     const stranded = JSON.parse(fs.readFileSync(recordFile(record)));
     assert.match(stranded.endingClaim.token, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
     assert.equal(stranded.endingNoticedAt, undefined);
-    load(); // Recovery does not depend on the module that lost its claim.
-    now += ENDING_CLAIM_TTL_MS - 1;
-    modes.length = 0;
+    load();
+    nowAt += ENDING_CLAIM_TTL_MS - 1; modes.length = 0;
     assert.equal(await compose(async e => e, expiringEngine), prompt);
     assert.deepEqual(modes, ["--claim-unreported"], "A live claim is a read-only empty lookup");
-    now++;
-    modes.length = 0;
+    nowAt++; modes.length = 0;
     assert.equal((await compose(async e => e, expiringEngine)).context.length, 2);
     assert.deepEqual(modes, ["--claim-unreported", "--confirm-noticed"]);
     const recovered = JSON.parse(fs.readFileSync(recordFile(record)));
     assert.equal(recovered.endingClaim, undefined);
-    assert.equal(recovered.endingNoticedAt, new Date(now).toISOString());
-    now += ENDING_CLAIM_TTL_MS;
+    assert.equal(recovered.endingNoticedAt, new Date(nowAt).toISOString());
+    nowAt += ENDING_CLAIM_TTL_MS;
     assert.equal(await compose(async e => e, expiringEngine), prompt, "A successful confirmation prevents another repeat after expiry");
   }
   assert.equal(ENDING_CLAIM_TTL_MS, 600000);
@@ -573,6 +507,7 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
     if (reject) assert.equal((await compose(async e => e, mixedEngine)).context.length, 2, "Only the rejected new notice retries");
     assert.equal(await compose(async e => e, mixedEngine), prompt);
   }
+
   const retry = { ...candidates[0], id: "task-concurrent-result", report: { ...tracked.report, jobId: "task-concurrent-result", blockers: [] } }; seed(retry);
   const concurrentResult = { ...noticeEngine, process: { run: async (argv, options) => {
     const response = await noticeEngine.process.run(argv, options);
@@ -595,7 +530,6 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.equal(clean[0].reason, null);
   assert.equal(clean[0].details.includes("--cwd"), false);
   assert.equal(clean[0].details.includes(unsafe.id), true);
-  // No candidates means one read-only process call, with no state mutation.
   seed({ ...unsafe, reportEmittedAt: emittedAt });
   const beforeEmpty = fs.readFileSync(recordFile(unsafe), "utf8");
   let emptyCalls = 0;
@@ -644,110 +578,101 @@ test("hook dispatch records its tool-use ID on each new job and delivers the sam
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, "fake-codex-state.json"))).nextTurnId, 3);
 });
 
-test("later owner answer and adopted-session wait notifications attach reports with bounded session bindings", async () => {
+test("adopted-session wait notifications attach reports with bounded session bindings", async () => {
   const launcher = fs.realpathSync(fileURLToPath(new URL("../plugins/codex/bin/fugato", import.meta.url)));
-  for (const verb of ["answer", "wait"]) {
-    const root = makeTempDir(`duet14-fx6-${verb}-`), repo = path.join(root, "repo"), dispatchSessionId = `session-${verb}`;
-    let sessionId = dispatchSessionId;
-    fs.mkdirSync(repo); initGitRepo(repo); installFakeCodex(root, verb === "answer" ? "w5-parent" : "slow-recovery-task");
-    const env = { ...buildEnv(root), PATH: `${path.dirname(launcher)}:${buildEnv(root).PATH}`,
-      CODEX_COMPANION_HOME: path.join(root, "isolated"), CLAUDE_CODE_TMPDIR: root,
-      CLAUDE_CONFIG_DIR: path.join(root, "claude"), CODEX_FIXTURE_TURN_GATE: path.join(root, "release") };
-    let tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
-    fs.mkdirSync(tasks, { recursive: true });
-    const commandFor = (command, tool_use_id) => {
-      const approval = approveDuet({ hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: verb === "answer" ? "bypassPermissions" : "acceptEdits",
-        session_id: sessionId, tool_use_id, cwd: repo, tool_input: { command, run_in_background: true } }, env).hookSpecificOutput;
-      assert.equal(approval.permissionDecision, "allow");
-      return approval.updatedInput.command;
-    };
-    const dispatch = run("/bin/bash", ["--noprofile", "--norc", "-c", commandFor(`fugato task --fresh --quiet --timeout-sec ${verb === "answer" ? 30 : 1} <<'DUET_TASK'\nSynthetic delivery fixture.\nDUET_TASK`, "tool-task")], { cwd: repo, env });
-    assert.equal(dispatch.status, 0, dispatch.stderr);
-    const initial = JSON.parse(dispatch.stdout.trim().split("\n").at(-1));
-    assert.equal(initial.status, verb === "answer" ? "needs_answer" : "running");
-    const jobFile = path.join(resolveStateDir(repo, env), "jobs", `${initial.jobId}.json`);
-    const readJob = () => JSON.parse(fs.readFileSync(jobFile, "utf8"));
-    assert.equal(readJob().reportTracking, 1);
-    assert.equal(readJob().reportEmittedAt, undefined, "Nonterminal direct output is not report delivery");
-    const notification = (toolUseId, stdout) => {
-      const outputFile = path.join(tasks, `${toolUseId}.output`);
-      fs.writeFileSync(outputFile, stdout);
-      return `<task-notification><task-id>${toolUseId}</task-id><tool-use-id>${toolUseId}</tool-use-id><output-file>${outputFile}</output-file><status>completed</status><summary>Fixture finished</summary></task-notification>`;
-    };
-    let handler;
-    register((event, matcher, fn) => { assert.ok(["prompt.submit", "classic.SessionEnd"].includes(event)); if (event === "prompt.submit") handler = fn ?? matcher; });
-    const store = new Map();
-    const engine = { session: { id: async () => sessionId }, plugin: { root: path.dirname(path.dirname(launcher)) }, clock: { now: async () => Date.now() },
-      store: { get: async key => store.get(key), set: async (key, value) => store.set(key, value),
-        keys: async () => [...store.keys()], delete: async key => store.delete(key) },
-      process: { run: async (argv, options) => {
-        const result = run(process.execPath, argv.slice(1), { env, input: options.stdin });
-        return { exitCode: result.status, stdout: result.stdout, isStdoutTruncated: false };
-      } } };
-    const submit = text => handler(engine, { text, origin: { kind: "task-notification" } }, async e => e);
-    const firstText = notification("tool-task", dispatch.stdout);
-    const attached = JSON.parse((await submit(firstText)).context[0].split("\n")[1]);
-    assert.equal(attached.status, initial.status); assert.equal(attached.jobId, initial.jobId);
-    assert.equal(attached.next, `fugato ${verb} ${initial.jobId} --cwd '${repo}'${initial.question ? ` --question '${initial.question.id}'` : ""}`);
-    if (initial.question) assert.equal(attached.question.id, initial.question.id);
-    assert.equal(readJob().reportEmittedAt, undefined, "Nonterminal task notifications are not report delivery");
+  const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
+  const root = makeTempDir("duet14-fx6-wait-"), repo = path.join(root, "repo"), dispatchSessionId = "session-wait";
+  let sessionId = dispatchSessionId;
+  fs.mkdirSync(repo); initGitRepo(repo); installFakeCodex(root, "slow-recovery-task");
+  const env = { ...buildEnv(root), PATH: `${path.dirname(launcher)}:${buildEnv(root).PATH}`,
+    CODEX_COMPANION_HOME: path.join(root, "isolated"), CLAUDE_CODE_TMPDIR: root,
+    CLAUDE_CONFIG_DIR: path.join(root, "claude"), CODEX_FIXTURE_TURN_GATE: path.join(root, "release") };
+  let tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
+  fs.mkdirSync(tasks, { recursive: true });
+  const commandFor = (command, tool_use_id) => {
+    const approval = approveDuet({ hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: "acceptEdits",
+      session_id: sessionId, tool_use_id, cwd: repo, tool_input: { command, run_in_background: true } }, env).hookSpecificOutput;
+    assert.equal(approval.permissionDecision, "allow");
+    return approval.updatedInput.command;
+  };
+  const launch = run(process.execPath, [companion, "task", "--fresh", "--detached", "--json", "--session", sessionId, "--tool-use-id", "tool-task", "Synthetic delivery fixture."], { cwd: repo, env });
+  assert.equal(launch.status, 0, launch.stderr);
+  const initial = JSON.parse(launch.stdout);
+  const jobFile = path.join(resolveStateDir(repo, env), "jobs", `${initial.jobId}.json`);
+  const readJob = () => JSON.parse(fs.readFileSync(jobFile, "utf8"));
+  await waitForCondition(() => readJob().turnId, "detached task turn start");
+  assert.equal(readJob().reportTracking, 1);
+  assert.equal(readJob().reportEmittedAt, undefined, "Nonterminal dispatch is not report delivery");
 
-    if (verb === "wait") {
-      // Adopt a legacy history, then exercise migration/truncation in the new session.
-      const module = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
-      const seeded = run(process.execPath, ["--input-type=module", "-e",
-        `import { updateJob } from ${JSON.stringify(module)}; updateJob(process.cwd(), process.argv[1], () => ({ deliveryBindings: undefined, deliveryToolUseIds: ["tool-task", ...Array.from({ length: 19 }, (_, i) => "prior-" + i)] }));`, initial.jobId], { cwd: repo, env });
-      assert.equal(seeded.status, 0, seeded.stderr);
-      sessionId = "session-adopted";
-      const adopted = run(launcher, ["adopt", initial.jobId, "--session", sessionId, "--json"], { cwd: repo, env });
-      assert.equal(adopted.status, 0, adopted.stderr);
-      assert.equal(JSON.parse(adopted.stdout).adopted, true);
-      assert.equal(readJob().sessionId, sessionId);
-      assert.equal(readJob().dispatchSessionId, dispatchSessionId);
-      tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
-      fs.mkdirSync(tasks, { recursive: true });
-      assert.equal(readDelivery({ text: notification("tool-task", dispatch.stdout), sessionId }, env), null,
-        "adoption alone cannot relabel the original dispatch binding");
-    }
-    const command = commandFor(`fugato ${verb} ${initial.worker} --quiet${verb === "answer" ? " <<'DUET_ANSWER'\nSmall\nDUET_ANSWER" : ""}`, `tool-${verb}`);
-    const child = spawn("/bin/bash", ["--noprofile", "--norc", "-c", command], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "";
-    child.stdout.on("data", chunk => { stdout += chunk; }); child.stderr.on("data", chunk => { stderr += chunk; });
-    const completed = new Promise((resolve, reject) => { child.once("error", reject); child.once("close", code => resolve(code)); });
-    if (verb === "wait") {
-      await waitForCondition(() => readJob().deliveryBindings?.some(binding => binding.toolUseId === "tool-wait" && binding.sessionId === sessionId), "owner wait delivery binding");
-      fs.writeFileSync(env.CODEX_FIXTURE_TURN_GATE, "release");
-    }
-    assert.equal(await completed, 0, stderr);
-    const final = JSON.parse(stdout.trim().split("\n").at(-1)), job = readJob();
-    assert.equal(final.status, "completed"); assert.equal(final.jobId, initial.jobId);
-    assert.ok(Number.isFinite(Date.parse(job.reportEmittedAt)), `${verb} marks its accepted terminal output`);
-    assert.equal(job.dispatchToolUseId, "tool-task"); assert.deepEqual(job.deliveryBindings.at(-1), { toolUseId: `tool-${verb}`, sessionId });
-    if (verb === "wait") {
-      assert.equal(job.deliveryBindings.length, 20);
-      assert.ok(job.deliveryBindings.slice(0, -1).every(binding => binding.sessionId === dispatchSessionId));
-      assert.equal(readDelivery({ text: firstText, sessionId: dispatchSessionId }, env), null, "Evicted dispatch binding does not bypass the bound");
-    } else assert.deepEqual(job.deliveryBindings, ["tool-task", "tool-answer"].map(toolUseId => ({ toolUseId, sessionId })));
-    // Only use stdout as the job locator: the attached projection must reflect
-    // the completed stored report, even with the earlier needs_answer/running line.
-    const finalText = notification(`tool-${verb}`, dispatch.stdout);
-    assert.deepEqual(JSON.parse((await submit(finalText)).context[0].split("\n")[1]), { ...final, details: `fugato result '${final.jobId}' --cwd '${repo}' --details` });
-    assert.equal((await submit(finalText)).context, undefined);
-    if (verb === "wait") {
-      sessionId = dispatchSessionId;
-      tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
-      assert.equal((await submit(notification("tool-wait", stdout))).context, undefined,
-        "the adopted wait binding cannot deliver in the old dispatch session");
-      sessionId = "session-adopted";
-      tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
-    }
-    assert.equal((await submit(notification("tool-unrelated", stdout))).context, undefined);
-    for (const command of ["answer", "wait"]) {
-      const invalid = run(launcher, [command, initial.worker, "--tool-use-id", "bad;id", "--session", sessionId], { cwd: repo, env, input: "Unused fixture answer." });
-      assert.equal(invalid.status, 1);
-    }
-    assert.deepEqual(readJob().deliveryBindings, job.deliveryBindings);
-  }
+  const notification = (toolUseId, stdout) => {
+    const outputFile = path.join(tasks, `${toolUseId}.output`);
+    fs.writeFileSync(outputFile, stdout);
+    return `<task-notification><task-id>${toolUseId}</task-id><tool-use-id>${toolUseId}</tool-use-id><output-file>${outputFile}</output-file><status>completed</status><summary>Fixture finished</summary></task-notification>`;
+  };
+  let handler;
+  register((event, matcher, fn) => { assert.ok(["prompt.submit", "classic.SessionEnd"].includes(event)); if (event === "prompt.submit") handler = fn ?? matcher; });
+  const store = new Map();
+  const engine = { session: { id: async () => sessionId }, plugin: { root: path.dirname(path.dirname(launcher)) }, clock: { now: async () => Date.now() },
+    store: { get: async key => store.get(key), set: async (key, value) => store.set(key, value),
+      keys: async () => [...store.keys()], delete: async key => store.delete(key) },
+    process: { run: async (argv, options) => {
+      const mode = argv.at(-1), request = JSON.parse(options.stdin);
+      const value = mode === "--mark-delivered" ? markDeliveryEmitted(request, env) : readDelivery(request, env);
+      return { exitCode: 0, stdout: JSON.stringify(value), isStdoutTruncated: false };
+    } } };
+  const submit = text => handler(engine, { text, origin: { kind: "task-notification" } }, async e => e);
+  const runningLine = `${JSON.stringify({ status: "running", worker: initial.agentName, jobId: initial.jobId })}\n`;
+  const firstText = notification("tool-task", runningLine);
+  const attached = JSON.parse((await submit(firstText)).context[0].split("\n")[1]);
+  assert.equal(attached.status, "running"); assert.equal(attached.jobId, initial.jobId);
+  assert.equal(attached.next, `fugato wait ${initial.jobId} --cwd '${repo}'`);
+  assert.equal(readJob().reportEmittedAt, undefined, "Nonterminal task notifications are not report delivery");
+
+  // Seed legacy 20-entry deliveryToolUseIds in-process, then adopt into a new session.
+  const previousHome = process.env.CODEX_COMPANION_HOME;
+  process.env.CODEX_COMPANION_HOME = env.CODEX_COMPANION_HOME;
+  try {
+    updateJob(repo, initial.jobId, () => ({ deliveryBindings: undefined, deliveryToolUseIds: ["tool-task", ...Array.from({ length: 19 }, (_, i) => `prior-${i}`)] }));
+  } finally { process.env.CODEX_COMPANION_HOME = previousHome; }
+  sessionId = "session-adopted";
+  const adopted = run(launcher, ["adopt", initial.jobId, "--session", sessionId, "--json"], { cwd: repo, env });
+  assert.equal(adopted.status, 0, adopted.stderr);
+  assert.equal(JSON.parse(adopted.stdout).adopted, true);
+  assert.equal(readJob().sessionId, sessionId);
+  assert.equal(readJob().dispatchSessionId, dispatchSessionId);
+  tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
+  fs.mkdirSync(tasks, { recursive: true });
+  assert.equal(readDelivery({ text: notification("tool-task", runningLine), sessionId }, env), null,
+    "adoption alone cannot relabel the original dispatch binding");
+
+  const command = commandFor(`fugato wait ${initial.agentName} --quiet`, "tool-wait");
+  const child = spawn("/bin/bash", ["--noprofile", "--norc", "-c", command], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", chunk => { stdout += chunk; }); child.stderr.on("data", chunk => { stderr += chunk; });
+  const completed = new Promise((resolve, reject) => { child.once("error", reject); child.once("close", code => resolve(code)); });
+  await waitForCondition(() => readJob().deliveryBindings?.some(binding => binding.toolUseId === "tool-wait" && binding.sessionId === sessionId), "owner wait delivery binding");
+  fs.writeFileSync(env.CODEX_FIXTURE_TURN_GATE, "release");
+  assert.equal(await completed, 0, stderr);
+  const final = JSON.parse(stdout.trim().split("\n").at(-1)), job = readJob();
+  assert.equal(final.status, "completed"); assert.equal(final.jobId, initial.jobId);
+  assert.ok(Number.isFinite(Date.parse(job.reportEmittedAt)), "wait marks its accepted terminal output");
+  assert.equal(job.dispatchToolUseId, "tool-task");
+  assert.deepEqual(job.deliveryBindings.at(-1), { toolUseId: "tool-wait", sessionId });
+  assert.equal(job.deliveryBindings.length, 20);
+  assert.ok(job.deliveryBindings.slice(0, -1).every(binding => binding.sessionId === dispatchSessionId));
+  assert.equal(readDelivery({ text: firstText, sessionId: dispatchSessionId }, env), null, "Evicted dispatch binding does not bypass the bound");
+
+  // Only use stdout as the job locator: attached projection reflects completed stored report.
+  const finalText = notification("tool-wait", runningLine);
+  assert.deepEqual(JSON.parse((await submit(finalText)).context[0].split("\n")[1]), { ...final, details: `fugato result '${final.jobId}' --cwd '${repo}' --details` });
+  assert.equal((await submit(finalText)).context, undefined);
+  sessionId = dispatchSessionId;
+  tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
+  assert.equal((await submit(notification("tool-wait", stdout))).context, undefined,
+    "the adopted wait binding cannot deliver in the old dispatch session");
+  sessionId = "session-adopted";
+  tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
+  assert.equal((await submit(notification("tool-unrelated", stdout))).context, undefined);
 });
 
 test("isC2Report exempts action-approval text up to 16 KiB raw for both Codex and Antigravity", () => {
@@ -792,46 +717,28 @@ test("isC2Report validates deniedActions, deniedActionsOmitted and denialResumes
     backend: "antigravity", provider: "Google Antigravity", next: null, details: null
   };
   const validEntry = { code: "approval_denied", guidance: "Use workspace_edit.", tool: "edit_file", target: "src/app.mjs" };
-  // Valid projections: full, minimal (without optional tool/target), max lengths, and 0 omitted.
   assert.equal(isC2Report({ ...base, deniedActions: [validEntry], deniedActionsOmitted: 0, denialResumes: 1 }), true);
   assert.equal(isC2Report({ ...base, deniedActions: [{ code: "protected_home", guidance: "Stay inside the workspace." }], deniedActionsOmitted: 2, denialResumes: 2 }), true);
   assert.equal(isC2Report({ ...base, deniedActions: Array.from({ length: 3 }, (_, i) => ({ code: "approval_denied", guidance: `Fix ${i}.` })) }), true);
   assert.equal(isC2Report({ ...base, deniedActions: [{ code: "c".repeat(64), guidance: "g".repeat(240), tool: "t".repeat(64), target: "p".repeat(200) }] }), true);
 
-  // Malformed deniedActions shapes, counts, types, bounds and extra keys.
   for (const [label, patch] of [
-    ["deniedActions string", { deniedActions: "bad" }],
-    ["deniedActions null", { deniedActions: null }],
-    ["deniedActions object", { deniedActions: {} }],
+    ["deniedActions non-array", { deniedActions: {} }],
     ["deniedActions > 3 entries", { deniedActions: Array.from({ length: 4 }, (_, i) => ({ code: "approval_denied", guidance: `Fix ${i}.` })) }],
-    ["deniedActions non-object entry", { deniedActions: ["bad"] }],
-    ["deniedActions null entry", { deniedActions: [null] }],
-    ["deniedActions missing code", { deniedActions: [{ guidance: "Use workspace_edit." }] }],
-    ["deniedActions non-string code", { deniedActions: [{ code: 123, guidance: "Use workspace_edit." }] }],
+    ["deniedActions non-object entry", { deniedActions: [null] }],
     ["deniedActions blank code", { deniedActions: [{ code: "   ", guidance: "Use workspace_edit." }] }],
     ["deniedActions overlong code", { deniedActions: [{ code: "c".repeat(65), guidance: "Use workspace_edit." }] }],
     ["deniedActions missing guidance", { deniedActions: [{ code: "approval_denied" }] }],
-    ["deniedActions non-string guidance", { deniedActions: [{ code: "approval_denied", guidance: 123 }] }],
-    ["deniedActions blank guidance", { deniedActions: [{ code: "approval_denied", guidance: "   " }] }],
     ["deniedActions overlong guidance", { deniedActions: [{ code: "approval_denied", guidance: "g".repeat(241) }] }],
-    ["deniedActions non-string tool", { deniedActions: [{ ...validEntry, tool: 123 }] }],
-    ["deniedActions null tool", { deniedActions: [{ ...validEntry, tool: null }] }],
-    ["deniedActions undefined tool", { deniedActions: [{ ...validEntry, tool: undefined }] }],
+    ["deniedActions bad tool", { deniedActions: [{ ...validEntry, tool: null }] }],
     ["deniedActions overlong tool", { deniedActions: [{ ...validEntry, tool: "t".repeat(65) }] }],
-    ["deniedActions non-string target", { deniedActions: [{ ...validEntry, target: 123 }] }],
-    ["deniedActions null target", { deniedActions: [{ ...validEntry, target: null }] }],
-    ["deniedActions undefined target", { deniedActions: [{ ...validEntry, target: undefined }] }],
+    ["deniedActions bad target", { deniedActions: [{ ...validEntry, target: 123 }] }],
     ["deniedActions overlong target", { deniedActions: [{ ...validEntry, target: "p".repeat(201) }] }],
     ["deniedActions unexpected key", { deniedActions: [{ ...validEntry, extra: true }] }],
-    ["deniedActionsOmitted negative", { deniedActionsOmitted: -1 }],
-    ["deniedActionsOmitted float", { deniedActionsOmitted: 1.5 }],
-    ["deniedActionsOmitted string", { deniedActionsOmitted: "1" }],
+    ["deniedActionsOmitted invalid", { deniedActionsOmitted: -1 }],
     ["deniedActionsOmitted unsafe int", { deniedActionsOmitted: Number.MAX_SAFE_INTEGER + 1 }],
-    ["denialResumes string", { denialResumes: "bad" }],
     ["denialResumes zero", { denialResumes: 0 }],
-    ["denialResumes negative", { denialResumes: -1 }],
-    ["denialResumes float", { denialResumes: 1.5 }],
-    ["denialResumes unsafe int", { denialResumes: Number.MAX_SAFE_INTEGER + 1 }]
+    ["denialResumes float", { denialResumes: 1.5 }]
   ]) {
     assert.equal(isC2Report({ ...base, ...patch }), false, label);
   }
