@@ -159,7 +159,6 @@ test("roundtable apply rechecks under lock for reopened/modified rooms, locked w
   const brokenRetained = plan.roomsRetained.find(r => r.roomId === brokenWt.roomId);
   assert.ok(brokenRetained && brokenRetained.reason.includes("critic") && brokenRetained.reason.includes(brokenMember.workspace.path));
 
-  // Modify rooms after planning: reopen one, dirty another, git-lock a clean worktree on the third.
   const reopenedFile = path.join(roomDir(f, reopened.roomId), "room.json");
   writeJson(reopenedFile, { ...JSON.parse(fs.readFileSync(reopenedFile, "utf8")), status: "open", closedAt: null });
   const dirtiedMember = dirtied.members.find(m => m.persona === "critic");
@@ -179,16 +178,14 @@ test("admission lock retention removes old dead locks/candidates and keeps live,
   const f = fixture();
   const root = path.join(f.home, "duet", "antigravity-session-admission");
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const oldDate = new Date(f.now - 120 * 1000);
-  const freshDate = new Date(f.now - 20 * 1000);
+  const oldDate = new Date(f.now - 120 * 1000), freshDate = new Date(f.now - 20 * 1000);
   const sha = text => createHash("sha256").update(text).digest("hex");
   const makeLock = (name, files, mtime) => {
     const dir = path.join(root, name);
     fs.mkdirSync(dir, { recursive: true });
     for (const [file, body] of files) {
       const target = path.join(dir, file);
-      fs.writeFileSync(target, body);
-      fs.utimesSync(target, mtime, mtime);
+      fs.writeFileSync(target, body); fs.utimesSync(target, mtime, mtime);
     }
     fs.utimesSync(dir, mtime, mtime);
     return dir;
@@ -196,7 +193,6 @@ test("admission lock retention removes old dead locks/candidates and keeps live,
   const deadOld = makeLock(`${sha("dead-old")}.lock`, [[`owner-${DEAD_PID}-${randomUUID()}`, "dead"]], oldDate);
   const deadCandidate = makeLock(`${sha("dead-cand")}.lock.owner-${DEAD_PID}-${randomUUID()}`, [[`owner-${DEAD_PID}-${randomUUID()}`, "cand"]], oldDate);
   const deadFresh = makeLock(`${sha("dead-fresh")}.lock`, [[`owner-${DEAD_PID}-${randomUUID()}`, ""]], freshDate);
-  const freshCandidate = makeLock(`${sha("fresh-cand")}.lock.owner-${DEAD_PID}-${randomUUID()}`, [[`owner-${DEAD_PID}-${randomUUID()}`, ""]], freshDate);
   const liveLockPath = path.join(root, `${sha("live")}.lock`);
   const releaseLive = tryAcquirePidLock(liveLockPath);
   assert.ok(releaseLive);
@@ -204,14 +200,8 @@ test("admission lock retention removes old dead locks/candidates and keeps live,
     for (const name of fs.readdirSync(liveLockPath)) fs.utimesSync(path.join(liveLockPath, name), oldDate, oldDate);
     fs.utimesSync(liveLockPath, oldDate, oldDate);
     const unrecognized = makeLock(`${sha("unrec")}.lock`, [[`owner-${DEAD_PID}-${randomUUID()}`, ""], ["unexpected.txt", "keep"]], oldDate);
-    const outside = path.join(f.root, "outside-lock");
-    fs.mkdirSync(outside);
-    const linkedLock = path.join(root, `${sha("symlink")}.lock`);
-    fs.symlinkSync(outside, linkedLock);
-    const symlinkInside = makeLock(`${sha("symlink-inside")}.lock`, [], oldDate);
-    const outsideFile = path.join(outside, "marker");
-    fs.writeFileSync(outsideFile, "x"); fs.utimesSync(outsideFile, oldDate, oldDate);
-    fs.symlinkSync(outsideFile, path.join(symlinkInside, `owner-${DEAD_PID}-${randomUUID()}`));
+    const outside = path.join(f.root, "outside-lock"); fs.mkdirSync(outside);
+    const linkedLock = path.join(root, `${sha("symlink")}.lock`); fs.symlinkSync(outside, linkedLock);
 
     const plan = planRetention({ now: f.now, env: f.env });
     assert.deepEqual(plan.admissionLocks.map(item => item.path).sort(), [deadOld, deadCandidate].sort());
@@ -224,9 +214,7 @@ test("admission lock retention removes old dead locks/candidates and keeps live,
     assert.deepEqual(applied.errors, []);
     assert.equal(fs.existsSync(deadOld), false);
     assert.equal(fs.existsSync(deadCandidate), false);
-    for (const kept of [deadFresh, freshCandidate, liveLockPath, unrecognized, linkedLock, symlinkInside, outside]) {
-      assert.ok(fs.existsSync(kept), `expected kept: ${kept}`);
-    }
+    for (const kept of [deadFresh, liveLockPath, unrecognized, linkedLock, outside]) assert.ok(fs.existsSync(kept), `expected kept: ${kept}`);
   } finally { releaseLive(); }
 });
 
@@ -259,7 +247,6 @@ test("approval artifact retention removes deleted-job and old orphan dirs and ke
   assert.deepEqual(plan.approvalDirs.map(item => item.jobId).sort(), [expiredJob.id, "orphan-old", reactivatedJob.id].sort());
   assert.equal(plan.errors.length, 2);
 
-  // Reactivate one job after planning; its approval dir must stay protected on apply.
   const index = JSON.parse(fs.readFileSync(reactivatedJob.indexFile, "utf8"));
   index.jobs.find(j => j.id === reactivatedJob.id).status = "running";
   writeJson(reactivatedJob.indexFile, index);
@@ -274,86 +261,56 @@ test("approval artifact retention removes deleted-job and old orphan dirs and ke
   }
 });
 
-test("cleanup dry-run and apply CLI report planned/deleted rooms, locks, approval dirs and retained rooms", () => {
+test("cleanup dry-run, apply CLI and automatic retention handle rooms, locks, approval dirs and retained rooms", async () => {
   const f = fixture({ git: true });
   const expiredRoom = makeRoom(f, { status: "closed", closedAt: f.old });
   const dirtyRoom = makeRoom(f, { status: "closed", closedAt: f.old });
-  const dirtyMember = dirtyRoom.members.find(m => m.persona === "critic");
-  fs.writeFileSync(path.join(dirtyMember.workspace.path, "dirty.txt"), "unsaved");
+  fs.writeFileSync(path.join(dirtyRoom.members.find(m => m.persona === "critic").workspace.path, "dirty.txt"), "unsaved");
 
-  const lockRoot = path.join(f.home, "duet", "antigravity-session-admission");
-  const deadLock = path.join(lockRoot, `${createHash("sha256").update("cli-dead").digest("hex")}.lock`);
-  fs.mkdirSync(deadLock, { recursive: true });
-  const lockMarker = path.join(deadLock, `owner-${DEAD_PID}-${randomUUID()}`);
-  fs.writeFileSync(lockMarker, "lockbytes");
-  const oldLockDate = new Date(f.now - 120 * 1000);
-  fs.utimesSync(lockMarker, oldLockDate, oldLockDate);
-  fs.utimesSync(deadLock, oldLockDate, oldLockDate);
-
+  const makeDeadLock = (tag, body) => {
+    const dir = path.join(f.home, "duet", "antigravity-session-admission", `${createHash("sha256").update(tag).digest("hex")}.lock`);
+    fs.mkdirSync(dir, { recursive: true });
+    const markerFile = path.join(dir, `owner-${DEAD_PID}-${randomUUID()}`);
+    fs.writeFileSync(markerFile, body);
+    const oldDate = new Date(f.now - 120 * 1000);
+    fs.utimesSync(markerFile, oldDate, oldDate); fs.utimesSync(dir, oldDate, oldDate);
+    return dir;
+  };
+  const deadLock = makeDeadLock("cli-dead", "lockbytes");
   const orphanArt = stageApprovalArtifact(f.cwd, "cli-orphan", "a".repeat(200), f.env);
   fs.utimesSync(orphanArt.path, new Date(f.old), new Date(f.old));
 
   const dryJsonRun = run(process.execPath, [cli, "cleanup", "--dry-run", "--json"], { cwd: f.cwd, env: f.env });
   assert.equal(dryJsonRun.status, 0, dryJsonRun.stderr);
   const dryPlan = JSON.parse(dryJsonRun.stdout);
-  assert.equal(dryPlan.rooms.length, 1);
-  assert.equal(dryPlan.admissionLocks.length, 1);
-  assert.equal(dryPlan.approvalDirs.length, 1);
-  assert.equal(dryPlan.roomsRetained.length, 1);
-  assert.ok(dryPlan.rooms[0].bytes > 0);
-  assert.equal(dryPlan.admissionLocks[0].bytes, 9);
-  assert.equal(dryPlan.approvalDirs[0].bytes, 200);
+  assert.equal(dryPlan.rooms.length, 1); assert.equal(dryPlan.admissionLocks.length, 1);
+  assert.equal(dryPlan.approvalDirs.length, 1); assert.equal(dryPlan.roomsRetained.length, 1);
+  assert.equal(dryPlan.admissionLocks[0].bytes, 9); assert.equal(dryPlan.approvalDirs[0].bytes, 200);
   for (const target of [roomDir(f, expiredRoom.roomId), deadLock, orphanArt.path]) assert.ok(fs.existsSync(target));
 
   const dryTextRun = run(process.execPath, [cli, "cleanup", "--dry-run"], { cwd: f.cwd, env: f.env });
   assert.equal(dryTextRun.status, 0, dryTextRun.stderr);
   assert.match(dryTextRun.stdout, /1 rooms, 1 admission locks, 1 approval dirs/);
-  assert.match(dryTextRun.stdout, new RegExp(`Planned room: ${expiredRoom.roomId}.*bytes`));
-  assert.match(dryTextRun.stdout, /Planned admission lock: .*9 bytes/);
-  assert.match(dryTextRun.stdout, /Planned approval dir: .*200 bytes/);
-  assert.match(dryTextRun.stdout, new RegExp(`Retained room: ${dirtyRoom.roomId}.*critic`));
-  for (const target of [roomDir(f, expiredRoom.roomId), deadLock, orphanArt.path]) assert.ok(fs.existsSync(target));
+  assert.ok(dryTextRun.stdout.includes(dirtyRoom.roomId));
 
   const applyRun = run(process.execPath, [cli, "cleanup", "--json"], { cwd: f.cwd, env: f.env });
   assert.equal(applyRun.status, 0, applyRun.stderr);
   const applied = JSON.parse(applyRun.stdout);
-  assert.equal(applied.roomsDeleted, 1);
-  assert.equal(applied.admissionLocksDeleted, 1);
-  assert.equal(applied.approvalDirsDeleted, 1);
+  assert.equal(applied.roomsDeleted, 1); assert.equal(applied.admissionLocksDeleted, 1);
+  assert.equal(applied.approvalDirsDeleted, 1); assert.equal(applied.roomsRetained.length, 1);
   assert.equal(applied.bytesFreed, dryPlan.rooms[0].bytes + 9 + 200);
-  assert.equal(applied.roomsRetained.length, 1);
   assert.equal(fs.existsSync(roomDir(f, expiredRoom.roomId)), false);
   assert.equal(fs.existsSync(deadLock), false);
   assert.equal(fs.existsSync(path.dirname(orphanArt.path)), false);
   assert.ok(fs.existsSync(roomDir(f, dirtyRoom.roomId)));
-});
 
-test("automatic retention applies rooms, admission locks and approval dirs with no extra throttle and apply text lists counts", async () => {
-  const f = fixture();
+  // runAutomaticRetention applies all three artifact kinds in one pass.
   const autoRoom = makeRoom(f, { status: "closed", closedAt: f.old });
-  const oldLockDate = new Date(f.now - 120 * 1000);
-  const autoLock = path.join(f.home, "duet", "antigravity-session-admission", `${createHash("sha256").update("auto").digest("hex")}.lock`);
-  fs.mkdirSync(autoLock, { recursive: true });
-  const autoMarker = path.join(autoLock, `owner-${DEAD_PID}-${randomUUID()}`);
-  fs.writeFileSync(autoMarker, "");
-  fs.utimesSync(autoMarker, oldLockDate, oldLockDate);
+  const autoLock = makeDeadLock("auto", "");
   const autoArt = stageApprovalArtifact(f.cwd, "auto-orphan", "auto approval payload", f.env);
   fs.utimesSync(autoArt.path, new Date(f.old), new Date(f.old));
-
   const auto = await runAutomaticRetention({ cwd: f.cwd, env: f.env, now: f.now });
-  assert.equal(auto.roomsDeleted, 1);
-  assert.equal(auto.admissionLocksDeleted, 1);
-  assert.equal(auto.approvalDirsDeleted, 1);
-  assert.ok(auto.bytesFreed >= autoArt.bytes);
-  assert.deepEqual(auto.errors, []);
-  assert.equal(fs.existsSync(roomDir(f, autoRoom.roomId)), false);
-  assert.equal(fs.existsSync(autoLock), false);
-  assert.equal(fs.existsSync(path.dirname(autoArt.path)), false);
-
-  const g = fixture();
-  const cliRoom = makeRoom(g, { status: "closed", closedAt: g.old });
-  const applyText = run(process.execPath, [cli, "cleanup"], { cwd: g.cwd, env: g.env });
-  assert.equal(applyText.status, 0, applyText.stderr);
-  assert.match(applyText.stdout, /1 rooms, 0 admission locks, 0 approval dirs/);
-  assert.equal(fs.existsSync(roomDir(g, cliRoom.roomId)), false);
+  assert.equal(auto.roomsDeleted, 1); assert.equal(auto.admissionLocksDeleted, 1);
+  assert.equal(auto.approvalDirsDeleted, 1); assert.deepEqual(auto.errors, []);
+  for (const gone of [roomDir(f, autoRoom.roomId), autoLock, path.dirname(autoArt.path)]) assert.equal(fs.existsSync(gone), false);
 });

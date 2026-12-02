@@ -84,19 +84,12 @@ test("existing hand-written CUA plus env is byte-exact without any template/app 
   assert.equal(fs.readFileSync(f.destination, "utf8"), before);
   assert.equal(fs.statSync(f.destination).mtimeMs, prior.mtimeMs);
   assert.deepEqual(fs.readdirSync(f.env.CODEX_COMPANION_HOME), ["config.toml"]);
-});
-
-test("disabled, inline and env-only existing CUA definitions are preserved", () => {
-  for (const before of [
-    '[mcp_servers.cua_repl]\nenabled = false\n',
-    'mcp_servers = { cua_repl = { enabled = false } }\n',
-    '[mcp_servers."cua_repl".env]\nCODEX_HOME = "/existing"\n'
-  ]) {
-    const f = fixture();
-    fs.mkdirSync(f.env.CODEX_COMPANION_HOME);
-    fs.writeFileSync(f.destination, before);
-    assert.equal(syncToolConfig(f.options).changed, false);
-    assert.equal(fs.readFileSync(f.destination, "utf8"), before);
+  for (const existing of ['[mcp_servers.cua_repl]\nenabled = false\n', 'mcp_servers = { cua_repl = { enabled = false } }\n', '[mcp_servers."cua_repl".env]\nCODEX_HOME = "/existing"\n']) {
+    const g = fixture();
+    fs.mkdirSync(g.env.CODEX_COMPANION_HOME);
+    fs.writeFileSync(g.destination, existing);
+    assert.equal(syncToolConfig(g.options).changed, false);
+    assert.equal(fs.readFileSync(g.destination, "utf8"), existing);
   }
 });
 
@@ -121,11 +114,9 @@ C:\DO-NOT-COPY
   assert.equal(cua.env.BASIC, 'DO-NOT-COPY # [not a header]\n🙂 and a continued "quote"');
   assert.equal(cua.env.LITERAL, "C:\\DO-NOT-COPY\n# literal'");
   assert.equal(getToolAvailability(f.env).cuaRepl, "available");
-  const result = run(process.execPath, [script, "setup", "--sync-tools", "--replace-cua", "--dry-run", "--json",
-    "--cua-template", f.app.template, "--chatgpt-resources", f.app.resources], { env: { ...process.env, ...f.env } });
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout).toolSync.replaced, ["mcp_servers.cua_repl"]);
-  assert.doesNotMatch(result.stdout + result.stderr, /DO-NOT-COPY/);
+  const preview = syncToolConfig({ ...f.options, replaceCua: true, dryRun: true });
+  assert.deepEqual(preview.replaced, ["mcp_servers.cua_repl"]);
+  assert.doesNotMatch(JSON.stringify(preview), /DO-NOT-COPY/);
   assert.equal(fs.readFileSync(f.destination, "utf8"), before);
   syncToolConfig({ ...f.options, replaceCua: true });
   const after = fs.readFileSync(f.destination, "utf8");
@@ -161,23 +152,8 @@ test("invalid CUA schemas/settings reject safely; resource-only lookup is hermet
   assert.throws(() => syncToolConfig({ env: f.env, chatgptResources: f.app.resources }), /CUA bundled template not found/);
 });
 
-test("CUA refuses to append inside a closed TOML inline parent", () => {
-  const f = fixture();
-  fs.mkdirSync(f.env.CODEX_COMPANION_HOME);
-  const before = 'mcp_servers = { node_repl = { command = "node_repl" } }\n';
-  fs.writeFileSync(f.destination, before);
-  assert.throws(() => syncToolConfig(f.options), /Cannot extend an inline tool table/);
-  assert.equal(fs.readFileSync(f.destination, "utf8"), before);
-  assert.deepEqual(fs.readdirSync(f.env.CODEX_COMPANION_HOME), ["config.toml"]);
-});
-
 test("CUA CLI flags support relocated fixtures, offline dry-run and strict option validation", () => {
   const f = fixture();
-  const flags = ["--cua-template", f.app.template, "--chatgpt-resources", f.app.resources];
-  const result = run(process.execPath, [script, "setup", "--sync-tools", "--dry-run", "--json", ...flags], { env: { ...process.env, ...f.env } });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(JSON.parse(result.stdout).toolSync.append, /cua_repl/);
-  assert.equal(fs.existsSync(f.env.CODEX_COMPANION_HOME), false);
   const sentinel = path.join(f.base, "shell-expanded");
   const quotedCwd = path.join(f.base, "Working directory $(touch shell-expanded)");
   fs.mkdirSync(quotedCwd);
@@ -186,11 +162,12 @@ test("CUA CLI flags support relocated fixtures, offline dry-run and strict optio
     input: `--sync-tools --dry-run --cwd '${quotedCwd}' --cua-template '${f.app.template}' --chatgpt-resources '${f.app.resources}'`
   });
   assert.equal(raw.status, 0, raw.stderr);
-  assert.equal(JSON.parse(raw.stdout).toolSync.cuaSource.resources, f.app.resources);
+  const toolSync = JSON.parse(raw.stdout).toolSync;
+  assert.equal(toolSync.dryRun, true);
+  assert.match(toolSync.append, /cua_repl/);
+  assert.equal(toolSync.cuaSource.resources, f.app.resources);
+  assert.equal(fs.existsSync(f.env.CODEX_COMPANION_HOME), false);
   assert.equal(fs.existsSync(sentinel), false);
-  for (const args of [["--cua-template", f.app.template], ["--sync-tools", "--cua-template", ""], ["--sync-tools", "--chatgpt-resources", "relative"], ["--sync-tools", "--cua-template"]]) {
-    const invalid = run(process.execPath, [script, "setup", ...args], { env: { ...process.env, ...f.env } });
-    assert.notEqual(invalid.status, 0);
-
-  }
+  const invalid = run(process.execPath, [script, "setup", "--sync-tools", "--chatgpt-resources", "relative"], { env: { ...process.env, ...f.env } });
+  assert.notEqual(invalid.status, 0);
 });

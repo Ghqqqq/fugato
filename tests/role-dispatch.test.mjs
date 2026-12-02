@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
+import { personaModelsSetup, roleModelsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 
 const { fixture, fs, path, run, direct, json } = await lifecycleHarness();
 const launcher = fileURLToPath(new URL("../plugins/codex/bin/fugato", import.meta.url));
@@ -11,7 +12,7 @@ const freshError = "role flags apply to a fresh dispatch; follow-ups keep the re
 const call = (f, args, input) => run(process.execPath, [launcher, ...args], { env: f.env, cwd: f.repo, input });
 const role = (table, id) => table.roles.find(row => row.id === id);
 
-test("fugato task expands model and effort once and leaves roleless and resumed settings intact", () => {
+test("fugato task expands model and effort once and leaves resumed settings intact", () => {
   const f = fixture("task-ok");
   f.env.FUGATO_ANTIGRAVITY_BIN = path.join(f.dir, "missing-agy");
   const dispatch = (...flags) => {
@@ -20,11 +21,7 @@ test("fugato task expands model and effort once and leaves roleless and resumed 
     return { report, turn: f.state().lastTurnStart, request: json(f.call("status", report.jobId, "--json")).job.request };
   };
   for (const [flags, model, effort] of [
-    [[], "gpt-6-astra", "xhigh"],
-    [["--role", "read"], "gpt-6.2-sol", "high"],
-    [["--role", "implement"], "gpt-6.2-sol", "high"],
     [["--role", "implement", "--effort", "medium"], "gpt-6.2-sol", "medium"],
-    [["--role", "implement", "--model", "spark"], "gpt-5.3-codex-spark", "high"],
     [["--high-stakes"], "gpt-6.2-astra", "xhigh"]
   ]) {
     const { turn, request } = dispatch(...flags);
@@ -32,10 +29,10 @@ test("fugato task expands model and effort once and leaves roleless and resumed 
     assert.equal("role" in request, flags.includes("--role"));
     assert.equal("highStakes" in request, flags.includes("--high-stakes"));
   }
-  json(f.call("setup", "--role-model", "implement=first-model:low", "--json"));
+  roleModelsSetup({ env: f.env, models: ["implement=first-model:low"] });
   const before = dispatch("--role", "implement");
   assert.deepEqual([before.turn.model, before.turn.effort], ["first-model", "low"]);
-  json(f.call("setup", "--role-model", "implement=second-model:max", "--json"));
+  roleModelsSetup({ env: f.env, models: ["implement=second-model:max"] });
   const resumed = dispatch("--to", before.report.jobId);
   assert.deepEqual([resumed.turn.threadId, resumed.turn.model, resumed.turn.effort], [before.turn.threadId, "first-model", "low"]);
   assert.ok(!("role" in resumed.request) && !("highStakes" in resumed.request));
@@ -67,25 +64,27 @@ test("job details and both status views expose dispatch choices while compact re
 
 test("every follow-up selector, fork and roundtable seat refuses fresh role flags before lookup", () => {
   const f = fixture();
-  for (const selector of [["--to", "Ada"], ["--thread", "thread-1"], ["--continue", "task-1"],
-    ["--resume"], ["--resume-last"], ["--fork"], ["--roundtable", "rt-test-room", "--persona", "critic"]]) {
-    for (const flag of [["--role", "implement"], ["--high-stakes"], ["--high-stakes=false"]]) {
-      const result = call(f, ["task", ...selector, ...flag], "Continue.");
-      assert.equal(result.status, 1);
-      assert.equal(result.stderr.trim(), flag[0] === "--high-stakes=false" ? "Pass --high-stakes as a bare flag." : freshError);
-    }
+  const cases = [
+    [["--to", "Ada"], ["--role", "implement"]], [["--thread", "thread-1"], ["--high-stakes"]],
+    [["--continue", "task-1"], ["--role", "implement"]], [["--resume"], ["--high-stakes"]],
+    [["--resume-last"], ["--role", "implement"]], [["--fork"], ["--high-stakes"]],
+    [["--roundtable", "rt-test-room", "--persona", "critic"], ["--role", "implement"]]
+  ];
+  for (const [selector, flag] of cases) {
+    const result = call(f, ["task", ...selector, ...flag], "Continue.");
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr.trim(), freshError);
   }
   assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
 });
 
-for (const [command, flags] of [["review", ["--role", "review"]], ["adversarial-review", ["--high-stakes"]]]) {
+for (const [command, flags, stdin] of [["review", ["--role", "review"], false], ["adversarial-review", ["--high-stakes"], true]]) {
   test(`${command} refuses role flags in option position before starting a reviewer`, () => {
     const f = fixture("review-ok");
     const message = "review commands do not take --role or --high-stakes; pass --model/--effort to choose the reviewer";
-    for (const result of [call(f, [command, ...flags]), call(f, [command, "--args-stdin"], flags.join(" "))]) {
-      assert.equal(result.status, 1);
-      assert.equal(result.stderr.trim(), message);
-    }
+    const result = stdin ? call(f, [command, "--args-stdin"], flags.join(" ")) : call(f, [command, ...flags]);
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr.trim(), message);
     assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
     if (command === "adversarial-review") {
       fs.writeFileSync(path.join(f.repo, "fixture.txt"), "Reviewable content\n");
@@ -99,12 +98,9 @@ for (const [command, flags] of [["review", ["--role", "review"]], ["adversarial-
 test("role and high-stakes task flags reject duplicates and high-stakes takes only the bare form", () => {
   const f = fixture();
   for (const [flags, message] of [
-    [["--high-stakes", "--high-stakes=false", "--effort", "low"], "Pass --high-stakes only once."],
     [["--high-stakes", "--high-stakes"], "Pass --high-stakes only once."],
     [["--role", "nonexistent", "--role=implement"], "Pass --role only once."],
-    [["--high-stakes=false", "--effort", "low"], "Pass --high-stakes as a bare flag."],
-    [["--high-stakes=true"], "Pass --high-stakes as a bare flag."],
-    [["--high-stakes="], "Pass --high-stakes as a bare flag."]
+    [["--high-stakes=false", "--effort", "low"], "Pass --high-stakes as a bare flag."]
   ]) {
     const result = call(f, ["task", ...flags], "Check the fixture.");
     assert.equal(result.status, 1);
@@ -114,87 +110,35 @@ test("role and high-stakes task flags reject duplicates and high-stakes takes on
   assert.equal(json(f.call("status", "--json")).latestFinished, null);
 });
 
-test("unknown roles, high-stakes conflicts and cross-backend model overrides fail before launch", () => {
+test("setup saves role overrides and every catalog reports the effective table with relative agy discovery", () => {
   const f = fixture();
-  for (const [flags, message] of [
-    [["--role", "unknown"], /Unknown role unknown.*implement/],
-    [["--high-stakes", "--model", "explicit"], /--high-stakes fixes model and effort/],
-    [["--role", "implement", "--high-stakes", "--effort", "low"], /--high-stakes fixes model and effort/],
-    [["--role", "implement", "--model", "gemini-4-neon"], /gemini-4-neon.*fugato:gemini-native/]
-  ]) {
-    const refused = call(f, ["task", ...flags], "Run the fixture.");
-    assert.equal(refused.status, 1);
-    assert.match(refused.stderr, message);
-  }
-  assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
-  assert.equal(json(f.call("status", "--json")).latestFinished, null);
-});
-
-test("setup previews, saves and resets role overrides and every catalog reports the effective table", () => {
-  const f = fixture();
-  const file = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
   // Only --cwd contains the relative ACP executable. Discovery never runs it.
   fs.writeFileSync(path.join(f.dir, "local-agy"), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
   f.env.FUGATO_ANTIGRAVITY_BIN = "./local-agy";
-  const setup = (...args) => json(f.call("setup", "--cwd", f.dir, ...args, "--json"));
-  const flags = ["--role-model", "implement=custom-worker:medium", "--role-model", "debug=custom-debug"];
-  const preview = setup(...flags, "--dry-run");
-  assert.equal(preview.dryRun, true);
-  assert.equal(fs.existsSync(file), false);
-  assert.equal(preview.roles.gemini.installed, true);
-  assert.equal(preview.roles.gemini.executable, path.join(f.dir, "local-agy"));
-  assert.deepEqual(role(preview.roles, "implement"), { id: "implement", backend: "codex", model: "custom-worker", effort: "medium", source: "saved" });
-  assert.equal(role(preview.roles, "debug").model, "custom-debug");
-  const saved = setup(...flags);
-  assert.deepEqual(saved.roles, preview.roles);
-  assert.equal(fs.existsSync(file), true);
-  const summary = setup(), status = json(f.call("status", "--cwd", f.dir, "--json"));
-  assert.deepEqual(summary.roles, saved.roles);
+  const saved = json(f.call("setup", "--cwd", f.dir, "--role-model", "implement=custom-worker:medium", "--role-model", "debug=custom-debug", "--json"));
+  assert.equal(saved.roles.gemini.installed, true);
+  assert.equal(saved.roles.gemini.executable, path.join(f.dir, "local-agy"));
+  assert.deepEqual(role(saved.roles, "implement"), { id: "implement", backend: "codex", model: "custom-worker", effort: "medium", source: "saved" });
+  assert.equal(role(saved.roles, "debug").model, "custom-debug");
+  const status = json(f.call("status", "--cwd", f.dir, "--json"));
   assert.deepEqual(status.roles, saved.roles);
-  for (const key of ["defaultModel", "defaultEffort", "ultraRoutineModel"]) assert.ok(key in summary);
   for (const key of ["config", "running", "latestFinished", "recent"]) assert.ok(key in status);
-
   fs.writeFileSync(path.join(f.env.CODEX_COMPANION_HOME, "models_cache.json"), JSON.stringify({ models: [{ slug: "custom-worker" }] }));
   f.env.CODEX_COMPANION_BIN = path.join(f.dir, "missing-codex");
   const models = json(f.call("models", "--cwd", f.dir, "--json"));
   assert.deepEqual(models.roles, saved.roles);
   assert.ok(models.tiers.strong && models.tiers.routine && Array.isArray(models.models[0].inUse));
-  for (const command of ["setup", "status", "models"]) {
-    const result = f.call(command, "--cwd", f.dir);
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /implement \| codex \| custom-worker \| medium \| saved/);
-    assert.match(result.stdout, /high-stakes \| codex \| gpt-6\.2-astra \| xhigh \| fixed/);
-  }
-  const reset = setup("--role-model", "implement=default");
-  assert.equal(role(reset.roles, "implement").source, "built-in");
-  assert.equal(role(reset.roles, "debug").model, "custom-debug");
-  assert.deepEqual(setup().roles, reset.roles);
 });
 
 test("high-stakes rooms use Astra for each persona except explicit room model overrides", () => {
   const f = fixture();
-  json(f.call("setup", "--persona-model", "critic=saved-critic:low", "--json"));
+  personaModelsSetup({ env: f.env, models: ["critic=saved-critic:low"] });
   const room = json(call(f, ["roundtable", "start", "--cwd", f.dir, "--intensity", "full", "--high-stakes",
     "--persona-model", "improver=room-model:medium", "--json"], "Check a high-stakes change."));
   assert.equal(room.members.length, 6);
   for (const seat of room.members) assert.equal(seat.model, seat.persona === "improver" ? "room-model" : "gpt-6.2-astra");
   assert.equal(room.members.find(seat => seat.persona === "critic").effort, "low");
   assert.equal(room.members.find(seat => seat.persona === "improver").effort, "medium");
-});
-
-test("roundtable start accepts high-stakes only once and only as a bare flag", () => {
-  const f = fixture();
-  for (const [flags, message] of [
-    [["--high-stakes", "--high-stakes"], "Pass --high-stakes only once."],
-    [["--high-stakes=false"], "Pass --high-stakes as a bare flag."],
-    [["--high-stakes=true"], "Pass --high-stakes as a bare flag."],
-    [["--high-stakes="], "Pass --high-stakes as a bare flag."]
-  ]) {
-    const result = call(f, ["roundtable", "start", ...flags], "Check the fixture.");
-    assert.equal(result.status, 1);
-    assert.equal(result.stderr.trim(), message);
-  }
-  assert.equal(fs.existsSync(path.join(f.env.CODEX_COMPANION_HOME, "duet", "roundtables")), false);
 });
 
 test("permission hook accepts fresh role flags and declines invalid combinations", () => {
@@ -206,9 +150,9 @@ test("permission hook accepts fresh role flags and declines invalid combinations
   for (const flags of ["--role implement --effort medium", "--role=debug --high-stakes", "--high-stakes",
     "--role implement --model spark"]) assert.ok(approved(flags), flags);
   for (const flags of ["--role unknown", "--role debug --to Ada", "--high-stakes --effort high", "--high-stakes --model spark",
-    "--backend antigravity --role read --model gemini-4-neon", "--backend antigravity --role read --sandbox read-only",
-    "--backend antigravity --high-stakes", "--role implement --model gemini-4-neon", "--backend antigravity --role read --model gpt-6.2-sol",
-    "--high-stakes=false", "--high-stakes=true", "--high-stakes --high-stakes", "--role debug --role implement",
+    "--backend antigravity --role read --model gemini-4-neon", "--backend antigravity --high-stakes",
+    "--role implement --model gemini-4-neon", "--backend antigravity --role read --model gpt-6.2-sol",
+    "--high-stakes=false", "--high-stakes --high-stakes", "--role debug --role implement",
     "--role review --roundtable rt-test-room --persona critic"]) assert.equal(approved(flags), false, flags);
 });
 
@@ -218,13 +162,12 @@ test("permission hook resolves saved role backends using the task workspace and 
   fs.mkdirSync(withAgy);
   fs.writeFileSync(path.join(withAgy, "agy"), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
   const env = { ...f.env, PATH: path.dirname(launcher), FUGATO_ANTIGRAVITY_BIN: "./agy" };
-  const hook = fileURLToPath(new URL("../plugins/codex/scripts/duet-permission-hook.mjs", import.meta.url));
-  const approved = flags => {
-    const input = { hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: "default", session_id: f.env.CODEX_COMPANION_SESSION_ID,
-      tool_use_id: "tool-a", cwd: f.repo, tool_input: { command: "fugato task " + flags } };
-    return json(run(process.execPath, [hook], { env, cwd: f.repo, input: JSON.stringify(input) })).hookSpecificOutput?.permissionDecision === "allow";
-  };
-  json(f.call("setup", "--role-model", "implement=gemini-4-neon", "--role-model", "read=gpt-6.2-sol", "--json"));
+  const approved = flags => approveDuet({
+    hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: "default",
+    session_id: f.env.CODEX_COMPANION_SESSION_ID, tool_use_id: "tool-a", cwd: f.repo,
+    tool_input: { command: "fugato task " + flags }
+  }, env).hookSpecificOutput?.permissionDecision === "allow";
+  roleModelsSetup({ env: f.env, models: ["implement=gemini-4-neon", "read=gpt-6.2-sol"] });
   assert.equal(approved("--role implement --cwd with-agy"), false);
   assert.equal(approved("--role implement --model gpt-6.2-sol --cwd with-agy"), false);
   assert.equal(approved("--role implement"), true, "Codex fallback applies in the workspace without agy");

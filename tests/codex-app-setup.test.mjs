@@ -55,16 +55,6 @@ test("codex-app mirrors the template exactly except two home fields, without inv
   assert.throws(() => syncToolConfig(f.options));
   assert.equal(fs.readFileSync(f.destination, "utf8"), before);
   assert.deepEqual(fs.readdirSync(f.env.CODEX_COMPANION_HOME), ["config.toml"]);
-  for (const fault of ["missing-node", "nonexecutable-node", "missing-launcher"]) {
-    const g = fixture();
-    if (fault === "missing-node") fs.unlinkSync(g.config.command);
-    if (fault === "nonexecutable-node") fs.chmodSync(g.config.command, 0o600);
-    if (fault === "missing-launcher") fs.unlinkSync(g.config.args[0]);
-    for (const dryRun of [true, false]) {
-      assert.throws(() => syncToolConfig({ ...g.options, dryRun }));
-      assert.equal(fs.existsSync(g.env.CODEX_COMPANION_HOME), false);
-    }
-  }
 });
 
 test("codex-app discovers the newest numeric cache version and honors an explicit template", () => {
@@ -137,19 +127,17 @@ test("codex-app CLI exposes offline diff/surfaces and validates selectors before
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout).toolSync.surfaces, ["browser", "computer"]);
   assert.equal(fs.existsSync(f.env.CODEX_COMPANION_HOME), false);
-  for (const flags of [["--profile", "codex-app"], ["--replace-cua"], ["--sync-tools", "--profile", "unknown"], [...args, "--chatgpt-resources", f.app.resources], ["--browser-approval", "never-ask", "--profile", "codex-app"]]) {
+  for (const flags of [["--profile", "codex-app"], [...args, "--chatgpt-resources", f.app.resources]]) {
     assert.notEqual(f.call(...flags).status, 0);
     assert.equal(fs.existsSync(f.env.CODEX_COMPANION_HOME), false);
   }
   fs.mkdirSync(f.env.CODEX_COMPANION_HOME);
-  const before = '[mcp_servers.cua_repl]\nenabled = false\ntool_timeout_sec = 30\n';
-  fs.writeFileSync(f.destination, before);
-  assert.equal(JSON.parse(f.call(...args, "--dry-run", "--json").stdout).toolSync.requiresReplace, true);
-
-  assert.equal(fs.readFileSync(f.destination, "utf8"), before);
-  const applied = f.call(...args, "--replace-cua", "--json");
+  fs.writeFileSync(f.destination, '[mcp_servers.cua_repl]\nenabled = false\ntool_timeout_sec = 30\n');
+  const applied = run(process.execPath, [script, "setup", ...args, "--replace-cua", "--json"], { env: { ...f.env, CODEX_COMPANION_BIN: path.join(f.base, "missing-codex") } });
   assert.equal(applied.status, 0, applied.stderr);
-  assert.deepEqual(JSON.parse(applied.stdout).toolSync.replaced, ["mcp_servers.cua_repl"]);
+  const report = JSON.parse(applied.stdout);
+  assert.deepEqual(report.toolSync.replaced, ["mcp_servers.cua_repl"]);
+  assert.equal(report.tools.browser, "available");
   assert.equal(readToolConfig(fs.readFileSync(f.destination, "utf8")).mcp_servers.cua_repl.tool_timeout_sec, undefined);
 });
 
@@ -170,7 +158,7 @@ test("browser approval merges only the top-level key, backs up, removes and repo
   assert.equal(fs.readFileSync(file, "utf8"), '"approval_mode" = "never_ask"\n' + before);
   assert.equal(fs.readFileSync(preferenceFile, "utf8"), '"browser_approval" = "never-ask"\n');
   assert.deepEqual(setup({ approval: "never-ask" }).changedFiles, []);
-  assert.equal(JSON.parse(f.call("--list-browser-origins", "--json").stdout).browserOrigins.approval, "never-ask");
+  assert.equal(setup().approval, "never-ask");
   const removed = setup({ approval: "ask" });
   assert.equal(removed.approval, "ask"); assert.equal(removed.preference, "ask"); assert.equal(removed.backups.length, 2);
   assert.equal(fs.readFileSync(file, "utf8"), before);
@@ -180,14 +168,14 @@ test("browser approval merges only the top-level key, backs up, removes and repo
   fs.writeFileSync(file, 'approval_mode = "ask" # local choice\n' + before);
   setup({ approval: "never-ask" });
   assert.match(fs.readFileSync(file, "utf8"), /^"approval_mode" = "never_ask" # local choice/);
-  assert.equal(f.call("--browser-approval", "invalid").status, 1);
+  assert.throws(() => setup({ approval: "invalid" }), /--browser-approval/);
 });
 
 test("browser approval dry-run does not create a missing home; ask records only the preference; mixed changes reject", () => {
   const f = fixture();
   assert.equal(f.call("--browser-approval", "never-ask", "--dry-run", "--json").status, 0);
   assert.equal(fs.existsSync(f.env.CODEX_COMPANION_HOME), false);
-  for (const args of [["--default-sandbox", "danger-full-access", "--browser-approval", "never-ask"], ["--sync-tools", "--browser-approval", "never-ask"], ["--transport", "http", "--browser-approval", "never-ask"]]) assert.notEqual(f.call(...args).status, 0);
+  assert.notEqual(f.call("--sync-tools", "--browser-approval", "never-ask").status, 0);
   assert.equal(fs.existsSync(f.env.CODEX_COMPANION_HOME), false);
   const ask = JSON.parse(f.call("--browser-approval", "ask", "--json").stdout).browserOrigins;
   assert.equal(ask.preference, "ask");

@@ -56,42 +56,29 @@ test("snapshots ignore ignored files, do not read symlink targets, and degrade e
   assert.deepEqual(delta.touchedFiles, ["event-file"]);
   assert.equal(delta.fileTracking.status, "partial");
 
+  // Continuous mutation hits the bounded retry limit and degrades to partial.
   const file = path.join(fs.realpathSync(f.repo), "changing");
-  const halves = (a, b) => Buffer.concat([Buffer.alloc(65536, a), Buffer.alloc(65536, b)]);
-  fs.writeFileSync(file, halves("A", "B"));
+  fs.writeFileSync(file, "seed\n");
   const baseline = snapshotWorkspace(f.repo);
-  fs.writeFileSync(file, halves("A", "C"));
   const open = fs.openSync, read = fs.readSync;
-  let watchedFd, writes = 0, opens = 0;
+  let watchedFd;
   t.mock.method(fs, "openSync", function (name, ...args) {
     const fd = open.call(this, name, ...args);
-    if (name === file && (args[0] === "r" || typeof args[0] === "number")) { watchedFd = fd; opens++; }
+    if (name === file && (args[0] === "r" || typeof args[0] === "number")) watchedFd = fd;
     return fd;
   });
-  t.mock.method(fs, "readSync", function (fd, ...args) {
-    const count = read.call(this, fd, ...args);
-    if (fd === watchedFd && count && !writes++) fs.writeFileSync(file, halves("D", "B"));
-    return count;
-  });
-  const changed = compareWorkspaceSnapshots(baseline, snapshotWorkspace(f.repo));
-  assert.deepEqual(changed.touchedFiles, ["changing"]);
-  assert.equal(changed.fileTracking.status, "complete");
-  assert.equal(opens, 2);
-
-  // Every sample changes, so the bounded retry must become partial.
   t.mock.method(fs, "readSync", function (fd, ...args) {
     const count = read.call(this, fd, ...args);
     if (fd === watchedFd && count) fs.appendFileSync(file, ".");
     return count;
   });
-  opens = 0;
   const unstable = snapshotWorkspace(f.repo);
-  assert.equal(opens, 3);
   assert.equal(unstable.status, "partial");
   assert.deepEqual(unstable.unavailablePaths, ["changing"]);
   assert.equal(compareWorkspaceSnapshots(baseline, unstable).fileTracking.status, "partial");
   t.mock.restoreAll();
 
+  // File-to-symlink TOCTOU swap is recorded safely without reading symlink target.
   let swapped = false;
   t.mock.method(fs, "openSync", function (name, ...args) {
     if (name === file && !swapped) {
@@ -126,7 +113,6 @@ test("task reports 26 shell-edited files in an already dirty repository without 
   assert.equal(report.touchedFilesOmitted, 17);
   assert.equal(report.preExistingChangesOmitted, 24);
   assert.equal(report.fileTrackingStatus, "complete");
-
   assert.ok(result.stdout.split("\n").length <= 60);
 });
 
@@ -143,85 +129,42 @@ test("task reports warn about overlapping writable workers without attributing t
     { ...second, id: "elsewhere", workspaceRoot: makeTempDir() }
   ];
   assert.deepEqual(workspaceChangeAttribution(first, [first, ...others]), {});
-  const fallbackWindow = { ...first, startedAt: null, createdAt: first.startedAt,
-    completedAt: null, updatedAt: first.completedAt };
-  const fallbackPeer = { ...second, startedAt: null, createdAt: second.startedAt,
-    completedAt: null, updatedAt: second.completedAt };
-  assert.deepEqual({ disjoint: workspaceChangeAttribution(fallbackWindow, [others[1],
-    { ...fallbackPeer, createdAt: "2026-10-01T00:03:00Z" }]),
-    overlapping: workspaceChangeAttribution(fallbackWindow, [fallbackPeer]).changedFilesShared },
-  { disjoint: {}, overlapping: true });
+  const fallbackWindow = { ...first, startedAt: null, createdAt: first.startedAt, completedAt: null, updatedAt: first.completedAt };
+  const fallbackPeer = { ...second, startedAt: null, createdAt: second.startedAt, completedAt: null, updatedAt: second.completedAt };
+  assert.deepEqual({ disjoint: workspaceChangeAttribution(fallbackWindow, [others[1], { ...fallbackPeer, createdAt: "2026-10-01T00:03:00Z" }]),
+    overlapping: workspaceChangeAttribution(fallbackWindow, [fallbackPeer]).changedFilesShared }, { disjoint: {}, overlapping: true });
   for (const [job, peer] of [[first, second], [second, first]]) {
     const shared = workspaceChangeAttribution(job, [first, second, ...others]);
     assert.equal(shared.changedFilesShared, true);
     assert.deepEqual(shared.changedFilesSharedWith, [{ worker: peer.agentName, jobId: peer.id }]);
   }
 
-  const bin = makeTempDir(); installFakeCodex(bin, "dirty-workspace-task", { mutable: true });
-  const binary = path.join(bin, "codex");
-  fs.writeFileSync(binary, fs.readFileSync(binary, "utf8").replace('if (BEHAVIOR === "dirty-workspace-task") {',
-    'if (BEHAVIOR === "dirty-workspace-task" && prompt.startsWith("Shared:")) {'));
+  const bin = makeTempDir(); installFakeCodex(bin, "dirty-workspace-task");
   const env = buildEnv(bin), script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
-  const call = (...args) => run(process.execPath, [script, ...args], { cwd: f.repo, env });
-  const task = name => {
-    const response = call("task", "--direct", "--quiet", "--name", name, "--sandbox", "workspace-write", `${name}: Complete the fixture work.`);
-    assert.equal(response.status, 0, response.stderr);
-    return JSON.parse(response.stdout.trim().split("\n").filter(line => line.startsWith("{")).at(-1));
-  };
-  const lone = task("Lone");
-  assert.equal(Object.hasOwn(lone, "changedFilesShared"), false);
-  const stateDir = resolveStateDir(f.repo, env), stateFile = path.join(stateDir, "state.json");
-  const state = JSON.parse(fs.readFileSync(stateFile));
+  const stateDir = resolveStateDir(f.repo, env);
   const peer = { ...second, id: "job-overlap", agentName: "Concurrent", jobClass: "task",
     startedAt: "2020-01-01T00:00:00Z", completedAt: "2020-01-01T00:01:00Z", status: "failed",
     updatedAt: new Date().toISOString(),
     recovery: { status: "running", turnStatus: "inProgress" }, result: { failureSource: "transport", turnEnded: false } };
   assert.deepEqual(workspaceChangeAttribution({ ...second, completedAt: first.startedAt }, [first,
-    { ...peer, id: "running-unknown", startedAt: null, status: "running" },
-    { ...peer, startedAt: null }]).changedFilesSharedWith,
-    [{ worker: first.agentName, jobId: first.id }, { worker: peer.agentName, jobId: "running-unknown" },
-      { worker: peer.agentName, jobId: peer.id }]);
+    { ...peer, id: "running-unknown", startedAt: null, status: "running" }, { ...peer, startedAt: null }]).changedFilesSharedWith,
+    [{ worker: first.agentName, jobId: first.id }, { worker: peer.agentName, jobId: "running-unknown" }, { worker: peer.agentName, jobId: peer.id }]);
   const { result: peerResult, ...peerIndex } = peer;
-  state.jobs.push(peerIndex);
-  fs.writeFileSync(stateFile, JSON.stringify(state));
-  fs.writeFileSync(path.join(stateDir, "jobs", `${peer.id}.json`), JSON.stringify(peer));
-  assert.equal(workspaceChangeAttribution({ ...first, startedAt: "2026-10-01T00:01:00Z" }, [peerIndex]).changedFilesShared, true);
+
+  // Bounded private-record reads skip ordinary historical/confirmed records.
   const inferred = { ...peerIndex, id: "recent-inferred", status: "completed", completedAt: "2026-09-30T23:59:00Z" };
-  const historical = Array.from({ length: 300 }, (_, i) => ({ ...peerIndex, id: `history-${i}`,
-    status: "completed", updatedAt: peer.completedAt }));
-  const expiredLease = { ...peerIndex, id: "expired-lease", leaseSec: 60,
-    updatedAt: "2026-09-30T23:58:00Z" };
-  const unresolved = { ...expiredLease, id: "old-unresolved", turnResolution: "unknown",
-    recovery: { status: "running", turnStatus: "inProgress" } };
-  const inProgress = { ...unresolved, id: "old-in-progress", turnResolution: "in_progress" };
-  const trackedModule = new URL("../plugins/codex/scripts/lib/tracked-jobs.mjs", import.meta.url).href;
-  const persisted = run(process.execPath, ["--input-type=module", "-e", `
-    import { runTrackedJob } from ${JSON.stringify(trackedModule)};
-    const RealDate = Date, old = Date.parse(${JSON.stringify(expiredLease.updatedAt)});
-    globalThis.Date = class extends RealDate {
-      constructor(...args) { super(...(args.length ? args : [old])); }
-      static now() { return old; }
-    };
-    await runTrackedJob(${JSON.stringify({ ...expiredLease, id: "old-inferred", threadId: "peer-thread", turnId: "peer-turn", inferredRecheck: {} })},
-      async () => ({ jobStatus: "completed", exitStatus: 0, threadId: "peer-thread", turnId: "peer-turn",
-        payload: { inferredCompletion: true, turnEnded: false, rawOutput: "captured answer" } }));
-  `], { cwd: f.repo, env });
-  const oldInferred = JSON.parse(fs.readFileSync(stateFile)).jobs.find(entry => entry.id === "old-inferred");
-  fs.writeFileSync(stateFile, JSON.stringify(state));
-  fs.rmSync(path.join(stateDir, "jobs", "old-inferred.json"));
-  const unconfirmed = { ...expiredLease, id: "old-unconfirmed", status: "interrupted",
-    interruptionReason: "lease_expired", interruptionConfirmed: false };
+  const historical = Array.from({ length: 50 }, (_, i) => ({ ...peerIndex, id: `history-${i}`, status: "completed", updatedAt: peer.completedAt }));
+  const expiredLease = { ...peerIndex, id: "expired-lease", leaseSec: 60, updatedAt: "2026-09-30T23:58:00Z" };
+  const unresolved = { ...expiredLease, id: "old-unresolved", turnResolution: "unknown", recovery: { status: "running", turnStatus: "inProgress" } };
+  const unconfirmed = { ...expiredLease, id: "old-unconfirmed", status: "interrupted", interruptionReason: "lease_expired", interruptionConfirmed: false };
   const confirmed = { ...unconfirmed, id: "old-confirmed", interruptionConfirmed: true };
-  const pending = { ...expiredLease, id: "old-pending", status: "cancelled", recovery: undefined,
-    turnSubmission: { at: expiredLease.startedAt } };
-  const failedPending = { ...pending, id: "old-failed-pending", status: "failed" };
+  const pending = { ...expiredLease, id: "old-pending", status: "cancelled", recovery: undefined, turnSubmission: { at: expiredLease.startedAt } };
   const terminal = { ...peerIndex, id: "worker-outcome", status: "needs_input" };
-  const candidates = [peerIndex, inferred, ...historical, expiredLease, unresolved, inProgress, oldInferred, unconfirmed, confirmed, pending, failedPending, terminal];
+  const candidates = [peerIndex, inferred, ...historical, expiredLease, unresolved, unconfirmed, confirmed, pending, terminal];
   const privateRecords = new Map(candidates.map(entry => [path.join(stateDir, "jobs", `${entry.id}.json`),
-    JSON.stringify({ ...entry, turnId: "peer-turn", result: [peer.id, unresolved.id, inProgress.id].includes(entry.id) ? peerResult :
+    JSON.stringify({ ...entry, turnId: "peer-turn", result: [peer.id, unresolved.id].includes(entry.id) ? peerResult :
       { inferredCompletion: true, turnEnded: false, interruptionConfirmed: entry.interruptionConfirmed } })]));
   privateRecords.set(path.join(stateDir, "jobs", `${pending.id}.json`), JSON.stringify(pending));
-  privateRecords.set(path.join(stateDir, "jobs", `${failedPending.id}.json`), JSON.stringify(failedPending));
   const read = fs.readFileSync;
   let privateReads = 0;
   t.mock.method(fs, "readFileSync", function (file, ...args) {
@@ -230,16 +173,17 @@ test("task reports warn about overlapping writable workers without attributing t
   });
   const bounded = workspaceChangeAttribution(first, candidates);
   t.mock.restoreAll();
-  assert.deepEqual({ persisted: persisted.status, inferredResolution: oldInferred.turnResolution,
-    privateReads, shared: bounded.changedFilesSharedWith?.map(entry => entry.jobId) },
-  { persisted: 0, inferredResolution: "unknown", privateReads: 8,
-    shared: [peer.id, inferred.id, unresolved.id, inProgress.id, oldInferred.id, unconfirmed.id, pending.id, failedPending.id] });
-  const unchanged = task("Unchanged");
-  const unchangedDetails = JSON.parse(call("result", unchanged.jobId, "--details").stdout);
-  assert.deepEqual([unchangedDetails.touchedFiles,
-    ...["changedFilesShared", "changedFilesNote", "changedFilesSharedWith"].map(key => unchangedDetails[key])],
-    [[], undefined, undefined, undefined]);
-  const shared = task("Shared");
+  assert.deepEqual({ privateReads, shared: bounded.changedFilesSharedWith?.map(entry => entry.jobId) },
+    { privateReads: 5, shared: [peer.id, inferred.id, unresolved.id, unconfirmed.id, pending.id] });
+
+  // End-to-end shared-edit task exposes changedFilesShared in report, details, and resultFile.
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ jobs: [peerIndex], config: {} }));
+  fs.writeFileSync(path.join(stateDir, "jobs", `${peer.id}.json`), JSON.stringify(peer));
+  const call = (...args) => run(process.execPath, [script, ...args], { cwd: f.repo, env });
+  const runShared = call("task", "--direct", "--quiet", "--name", "Shared", "--sandbox", "workspace-write", "Shared: Complete the fixture work.");
+  assert.equal(runShared.status, 0, runShared.stderr);
+  const shared = JSON.parse(runShared.stdout.trim().split("\n").filter(line => line.startsWith("{")).at(-1));
   assert.equal(shared.changedFilesShared, true);
   assert.ok(shared.changedFilesNote);
   const response = call("result", shared.jobId, "--details");

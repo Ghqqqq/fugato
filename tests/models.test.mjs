@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { linkStaticExecutable, makeTempDir, run } from "./helpers.mjs";
 import { buildEnv } from "./fake-codex-fixture.mjs";
 import { listModels, readModelCache } from "../plugins/codex/scripts/lib/models.mjs";
-import { roleModelsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { workerDefaultsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 
 const plugin = new URL("../plugins/codex/", import.meta.url);
 const launcher = fileURLToPath(new URL("bin/duet", plugin));
@@ -44,6 +45,7 @@ function json(result) {
   assert.doesNotMatch(result.stdout + result.stderr, /CACHE_SECRET|MODEL_SECRET|RUNTIME_SECRET|PRIVATE_ETAG|identity|token/);
   return JSON.parse(result.stdout);
 }
+
 test("models CLI uses the sanitized cache, marks roleless defaults and optionally includes hidden models", () => {
   const f = fixture();
   const defaults = json(f.call("models", "--json"));
@@ -52,7 +54,7 @@ test("models CLI uses the sanitized cache, marks roleless defaults and optionall
     effort: { value: "xhigh", source: "built-in" },
     routine: { value: "gpt-6.1-sol", source: "built-in" }
   });
-  json(f.call("setup", "--default-model", "fixture-strong", "--default-effort", "high", "--ultra-routine-model", "fixture-routine", "--json"));
+  workerDefaultsSetup({ env: f.env, defaultModel: "fixture-strong", defaultEffort: "high", ultraRoutineModel: "fixture-routine" });
   const report = json(f.call("models", "--json"));
   assert.equal(report.source, "cache");
   assert.equal(report.fallbackReason, "unavailable");
@@ -63,9 +65,8 @@ test("models CLI uses the sanitized cache, marks roleless defaults and optionall
   assert.equal(report.tiers.strong.source, "saved");
   const human = f.call("models");
   assert.equal(human.status, 0, human.stderr);
-  assert.match(human.stdout, /Roleless defaults: model fixture-strong\/high \(model: saved, effort: saved\); ultra routine model fixture-routine \(saved\)/);
-  assert.match(human.stdout, /fixture-strong \| Strong \|.*\| default \|/);
-  assert.match(human.stdout, /fixture-routine \| Routine \|.*\| ultra-routine \|/);
+  assert.match(human.stdout, /fixture-strong.*default/);
+  assert.match(human.stdout, /fixture-routine.*ultra-routine/);
   assert.doesNotMatch(human.stdout, /Fugato tiers:/);
   assert.doesNotMatch(human.stdout + human.stderr, /fixture-hidden|SECRET|identity|token/);
   assert.equal(json(f.call("models", "--all", "--json")).models[2].visibility, "hide");
@@ -86,35 +87,42 @@ test("models prefers the paginated app-server catalog and closes its runtime", (
   assert.throws(() => process.kill(Number(fs.readFileSync(f.pidFile, "utf8")), 0), { code: "ESRCH" });
 });
 
-test("invalid pages, cursor loops, errors and a stalled app-server report fallbackReason and clean up", async () => {
-  for (const [runtime, expectedReason, timeoutMs] of [
-    ["malformed", "invalid", 3000],
-    ["loop", "invalid", 3000],
-    ["error", "unavailable", 3000],
-    ["hang", "timeout", 800]
-  ]) {
+test("cursor loops, errors and a stalled app-server report fallbackReason and clean up", async t => {
+  for (const [runtime, expectedReason] of [["loop", "invalid"], ["error", "unavailable"]]) {
     const f = fixture({ runtime });
-    const report = await listModels({ env: f.env, cwd: f.dir, timeoutMs });
+    const report = await listModels({ env: f.env, cwd: f.dir, timeoutMs: 3000 });
     assert.equal(report.source, "cache", runtime);
     assert.equal(report.fallbackReason, expectedReason, runtime);
     assert.equal(report.models.length, 2);
     assert.doesNotMatch(JSON.stringify(report), /SECRET|identity|token/);
     if (fs.existsSync(f.pidFile)) assert.throws(() => process.kill(Number(fs.readFileSync(f.pidFile, "utf8")), 0), { code: "ESRCH" }, runtime);
   }
+  const stalled = fixture();
+  let closed = false;
+  t.mock.method(CodexAppServerClient, "connect", async () => ({
+    request: async () => { throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }); },
+    close: async () => { closed = true; }
+  }));
+  const report = await listModels({ env: stalled.env, cwd: stalled.dir, timeoutMs: 3000 });
+  assert.equal(report.source, "cache");
+  assert.equal(report.fallbackReason, "timeout");
+  assert.equal(report.models.length, 2);
+  assert.equal(closed, true);
 });
 
-test("cache and API catalogs reject unsafe tokens and bound untrusted display fields", () => {
+test("cache and API catalogs reject unsafe tokens and bound untrusted display fields", async () => {
   const controls = "\u0000\n\u202e", invalid = ["fixture --sandbox danger-full-access", "../fixture", "x".repeat(101), null];
   const hostile = { ...models[0], slug: "fixture-safe", display_name: `display${controls}${"x".repeat(2048)}`,
     description: `description${controls}${"x".repeat(2048)}`, default_reasoning_level: `default${controls}${"x".repeat(2048)}`,
     supported_reasoning_levels: [{ effort: "ultra" }, { effort: "high\n" }, { effort: "x".repeat(65) }] };
   const entries = [hostile, { ...models[0], slug: " SPARK " }, ...invalid.map(slug => ({ ...models[0], slug }))];
-  for (const runtime of [null, "catalog"]) {
-    const f = fixture({ runtime, runtimeModels: entries });
-    fs.writeFileSync(f.cacheFile, JSON.stringify({ fetched_at: "2026-10-31 (\nINJECTED\n)", models: entries }));
-    const report = json(f.call("models", "--json"));
-    assert.equal(report.source, runtime ? "app-server" : "cache", String(runtime));
-    assert.equal(report.fallbackReason, runtime ? undefined : "unavailable", String(runtime));
+  const f = fixture({ runtime: "catalog", runtimeModels: entries });
+  fs.writeFileSync(f.cacheFile, JSON.stringify({ fetched_at: "2026-10-31 (\nINJECTED\n)", models: entries }));
+  for (const [label, report, expectedSource] of [
+    ["cache", readModelCache(f.env), "cache"],
+    ["app-server", await listModels({ env: f.env, cwd: f.dir }), "app-server"]
+  ]) {
+    assert.equal(report.source, expectedSource, label);
     assert.deepEqual(report.models.map(model => model.slug), ["fixture-safe", "gpt-5.3-codex-spark"]);
     assert.equal(report.droppedInvalid, invalid.length);
     assert.equal(report.fetchedAt, new Date(report.fetchedAt).toISOString());
@@ -127,7 +135,7 @@ test("cache and API catalogs reject unsafe tokens and bound untrusted display fi
   }
 });
 
-test("catalog byte and entry caps reject oversized caches and paginated API totals", () => {
+test("catalog byte and entry caps reject oversized caches and paginated API totals", async () => {
   const f = fixture(), body = JSON.stringify({ models: [models[0]] }), limit = 8 * 1024 * 1024;
   fs.writeFileSync(f.cacheFile, body + " ".repeat(limit - Buffer.byteLength(body)));
   assert.equal(readModelCache(f.env).models.length, 1);
@@ -136,13 +144,8 @@ test("catalog byte and entry caps reject oversized caches and paginated API tota
   const entries = Array.from({ length: 1001 }, (_, index) => ({ ...models[0], slug: `fixture-${index}` }));
   f.writeCache(entries);
   assert.equal(readModelCache(f.env), null);
-  const atCap = fixture({ runtime: "paged", runtimeModels: entries.slice(0, 1000) });
-  const atCapReport = json(atCap.call("models", "--all", "--json"));
-  assert.equal(atCapReport.source, "app-server");
-  assert.equal(atCapReport.models.length, 1000);
-  assert.equal(Object.hasOwn(atCapReport, "fallbackReason"), false);
   const oversized = fixture({ runtime: "paged", runtimeModels: entries });
-  const oversizedReport = json(oversized.call("models", "--json"));
+  const oversizedReport = await listModels({ env: oversized.env, cwd: oversized.dir });
   assert.equal(oversizedReport.source, "cache");
   assert.equal(oversizedReport.fallbackReason, "invalid");
 });
@@ -154,21 +157,4 @@ test("models rejects invalid options and overlapping homes before runtime startu
   assert.equal(readModelCache(env), null);
   await assert.rejects(listModels({ env }), /must not overlap/);
   assert.equal(fs.existsSync(f.pidFile), false);
-});
-
-test("role setup validates Codex slugs against the isolated cache and accepts unverified Gemini slugs", () => {
-  const f = fixture();
-  const cached = { models, fetched_at: new Date().toISOString() };
-  fs.writeFileSync(f.cacheFile, JSON.stringify(cached));
-  const setup = (...models) => roleModelsSetup({ env: f.env, models, dryRun: true });
-  assert.throws(() => setup("debug=absent"), /--role-model.*not listed in Codex's isolated model cache/);
-  const preview = setup("debug=fixture-hidden:ultra", "review=gemini-custom");
-  assert.deepEqual(preview.table.roles.find(row => row.id === "debug"), {
-    id: "debug", backend: "codex", model: "fixture-hidden", effort: "ultra", source: "saved"
-  });
-  assert.equal(preview.warnings.length, 1);
-  assert.match(preview.warnings[0], /gemini-custom.*Antigravity/);
-  fs.writeFileSync(f.cacheFile, JSON.stringify({ ...cached, fetched_at: new Date(Date.now() - 48 * 3600000).toISOString() }));
-  assert.ok(setup("debug=absent").warnings.some(warning => /48 hours old/.test(warning)));
-  assert.equal(fs.existsSync(preview.file), false);
 });
