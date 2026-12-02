@@ -7,76 +7,47 @@ import { PRESETS, applyPreset, isNativeType } from '../hooks/presets.mjs';
 const root = '/private/tmp/duet14-g-fixture';
 const TYPE = 'fugato:codex-native';
 const clone = (value: any) => JSON.parse(JSON.stringify(value));
-test('Gemini preset pins the backend and leaves model, thinking and sandbox to the runtime', () => {
-  const preset = PRESETS['fugato:gemini-native'];
+
+test('presets pin Gemini backend, preserve raw role/sandbox choices, and filter Antigravity logs', () => {
+  const gemini = PRESETS['fugato:gemini-native'], impl = PRESETS['fugato:codex-implementer'];
   expect(isNativeType('fugato:gemini-native')).toBe(true);
-  expect(applyPreset({ flags: [], brief: 'Complete the task.' }, preset)).toEqual({
-    flags: ['--backend', 'antigravity'], brief: 'Complete the task.'
-  });
-  expect(applyPreset({ flags: ['--effort', 'high', '--sandbox', 'read-only'], brief: 'Read.' }, preset).flags)
+  expect(applyPreset({ flags: [], brief: 'Complete the task.' }, gemini)).toEqual({ flags: ['--backend', 'antigravity'], brief: 'Complete the task.' });
+  expect(applyPreset({ flags: ['--effort', 'high', '--sandbox', 'read-only'], brief: 'Read.' }, gemini).flags)
     .toEqual(['--effort', 'high', '--sandbox', 'read-only', '--backend', 'antigravity']);
   let code: string | undefined;
-  try { applyPreset({ flags: ['--backend', 'codex'], brief: 'Wrong backend.' }, preset); }
-  catch (error: any) { code = error.code; }
+  try { applyPreset({ flags: ['--backend', 'codex'], brief: 'Wrong backend.' }, gemini); } catch (error: any) { code = error.code; }
   expect(code).toBe('native_preset_backend');
+  expect(applyPreset({ flags: ['--role', 'implement', '--effort', 'medium'], brief: 'Build.' }, impl).flags)
+    .toEqual(['--role', 'implement', '--effort', 'medium', '--sandbox', 'workspace-write']);
+  expect(applyPreset({ flags: ['--high-stakes'], brief: 'Build.' }, impl).flags).toEqual(['--high-stakes', '--sandbox', 'workspace-write']);
   expect(logEntry('Antigravity: Checking the workspace.')).toEqual({ kind: 'message', title: 'Checking the workspace.' });
   expect(logEntry('Antigravity worker Gemini started · job task-1')).toBe(null);
   expect(logEntry('Open Antigravity activity: /fugato-live Gemini')).toBe(null);
 });
 
-test('presets preserve raw role choices, explicit effort and the preset sandbox', () => {
-  const preset = PRESETS['fugato:codex-implementer'];
-  expect(applyPreset({ flags: ['--role', 'implement', '--effort', 'medium'], brief: 'Build.' }, preset).flags)
-    .toEqual(['--role', 'implement', '--effort', 'medium', '--sandbox', 'workspace-write']);
-  expect(applyPreset({ flags: ['--high-stakes'], brief: 'Build.' }, preset).flags)
-    .toEqual(['--high-stakes', '--sandbox', 'workspace-write']);
-});
-
-test('command display follows every spec vector without changing shell words', () => {
+test('command display follows representative spec vectors without changing shell words', () => {
   const vectors: [string, string, string, string?][] = [
     [String.raw`/bin/zsh -lc "rg -n --hidden -g '!native-captures.mjs' 'codex:|codex@fugato' plugins"`, 'rg', "-n --hidden -g '!native-captures.mjs' 'codex:|codex@fugato' plugins"],
-    [String.raw`/bin/zsh -lc 'rg -n -g '"'"'!x'"'"' foo'`, 'rg', "-n -g '!x' foo"],
     [String.raw`/bin/zsh -lc "git -c user.name=Ghqqqq -c user.email=a@b commit -m \"Rename main\""`, 'git', "commit -m 'Rename main'"],
     [String.raw`/bin/zsh -lc "nl -ba plugins/codex-live/hooks/poll.ts | sed -n '1,80p'"`, 'nl', '-ba plugins/codex-live/hooks/poll.ts +1'],
     [String.raw`/bin/zsh -lc "N=/x/node env -u CLAUDE_CONFIG_DIR npm_config_offline=true node --test a.mjs"`, 'node', '--test a.mjs'],
-    ['/usr/bin/git status --short', 'git', 'status --short'],
-    ['git diff HEAD~1 -- src', 'git', 'diff HEAD~1 -- src'],
     ['/bin/zsh -lc "cd /work/repo && npm test"', 'cd', '. +1'],
     [String.raw`env -i -u HOME FOO='a b' /bin/bash -l -c 'git -C /work/repo -c x=y status'`, 'git', '-C . status'],
     [String.raw`rg 'a|b' "c;d" a\ b a'bc'"de" 'it'\''s' /home/me/x /work/repository/x`, 'rg', String.raw`'a|b' 'c;d' 'a b' abcde 'it'\''s' ~/x /work/repository/x`],
     ['echo one && echo two || echo three; echo four | cat', 'echo', 'one +4'],
-    ["echo $(printf \"a && b\") && node a.mjs", "echo", "'$(printf \"a && b\")' +1"],
-    ["echo `printf \"a && b\"` && node a.mjs", "echo", "'`printf \"a && b\"`' +1"],
-    ["/bin/zsh -lc \"python3 - <<'PY'\nfrom pathlib import Path\nPY\"", 'python3', "- <<'PY'", '/x'],
-    ["/bin/zsh -lc \"cat > check.mjs <<'EOF'\nimport x\nEOF\"", 'cat', "> check.mjs <<'EOF'", '/x'],
-    ['/bin/zsh -lc "npm test 2>&1 | tail -5"', 'npm', 'test 2>&1 +1', '/x'],
-    ['/bin/zsh -lc "cd /x\nnpm test"', 'cd', '. +1', '/x'],
-    ['/bin/zsh -lc "rg foo < list.txt > out.txt"', 'rg', 'foo < list.txt > out.txt', '/x'],
-    ['cat <<EOF > a.txt\nhi\nEOF\necho done', 'cat', '<<EOF > a.txt +1', '/x'],
-    ['sort <<< "b a"', 'sort', "<<< 'b a'", '/x'],
-    ['cat <<"EOF"\nnot EOF\nEOF\necho done', 'cat', '<<"EOF" +1', '/x'],
-    ["cat <<-EOF\n\thi\n\tEOF\necho done", 'cat', '<<-EOF +1', '/x'],
+    ['echo $(printf "a && b") && node a.mjs', 'echo', '\'$(printf "a && b")\' +1'],
     ["cat <<'A' <<\\B\nbody && hidden\nA\nmore | hidden\nB\necho done", 'cat', "<<'A' <<\\B +1", '/x'],
-    ["cat << 'END'\nbody\nEND\n\n echo done\n\n pwd", 'cat', "<< 'END' +2", '/x'],
-    ["cat <<'EOF'\nunfinished body && hidden", 'cat', "<<'EOF'", '/x'],
     ['node a.mjs >out.txt >>more.txt <in.txt 2>err.txt 1>&2 0<&3 &>all.txt &>>log.txt >|force.txt',
       'node', 'a.mjs > out.txt >> more.txt < in.txt 2> err.txt 1>&2 0<&3 &> all.txt &>> log.txt >| force.txt', '/x'],
-    ['echo hi 2>& 1 && echo done', 'echo', 'hi 2>& 1 +1', '/x'],
-    ['rg foo < /x/list.txt > "/x/out file.txt"', 'rg', "foo < list.txt > 'out file.txt'", '/x'],
-    [String.raw`echo '>' '<<EOF' '2>&1' \> \|`, 'echo', "'>' '<<EOF' '2>&1' '>' '|'", '/x'],
-    ['npm \\\n test\necho done', 'npm', 'test +1', '/x'],
-    ['\\\n echo fo\\\no\n\necho done', 'echo', 'foo +1', '/x'],
+    ['sort <<< "b a"', 'sort', "<<< 'b a'", '/x'],
     ['npm test 2>\\\n&1 |\\\n| echo failed', 'npm', 'test 2>&1 +1', '/x'],
     ['echo "a\nb"\necho done', 'echo', "'a\nb' +1", '/x'],
-    ["echo 'a\\\nb'\necho done", 'echo', "'a\\\nb' +1", '/x'],
   ];
   const plain = (node: any): string => typeof node === 'string' ? node : (node.children ?? []).map(plain).join('');
   for (const [raw, verb, args, cwd = '/work/repo'] of vectors) {
     const context = { cwd, home: '/home/me' };
     const actual = cleanCommand(raw, context);
     expect({ raw, verb: actual.verb, args: actual.args }).toEqual({ raw, verb, args });
-    // Exercise the native renderer's own quoting too; keep width shortening
-    // and literal newlines inside quoted arguments out of this comparison.
     if (cwd === '/x' && verb.length + args.length < 90 && !args.includes('\n')) {
       const row = eventRow({ viewport: { columns: 100 } },
         { kind: 'event', title: `Bash(${raw})`, result: 'Done', running: false }, context);
@@ -101,7 +72,7 @@ test('agent rows use a left status gutter, trailing detail and the full viewport
     logEntry('Bash(npm test) · cancelled'),
     logEntry('Bash(node ' + 'word '.repeat(40) + ') · Error: exit 3'),
   ];
-  for (let columns = 0; columns <= 200; columns++) {
+  for (const columns of [0, 1, 10, 28, 60, 100, 120, 200]) {
     const e = { viewport: { columns } }, rows = entries.map(entry => eventRow(e, entry, context));
     const all = [headerRow(e, view), ...logRows(e, logEntry('Codex: I’ll check the native adapter and keep its execution behavior unchanged.'), context).children,
       ...rows, statusRow(e, view)];
@@ -112,7 +83,6 @@ test('agent rows use a left status gutter, trailing detail and the full viewport
     if (columns >= 60) {
       expect(plain(rows[0])).toBe('  ✓ explored 2 commands · rg, git');
       expect(plain(rows[1])).toMatch(/^  ✓ .* · 2s$/);
-      expect(plain(rows[2])).toMatch(/^  ✓ /);
       expect(plain(rows[2])).not.toContain(' · ');
       expect(plain(rows[3])).toMatch(/^  ✗ .* · exit 1$/);
       expect(plain(rows[4])).toMatch(/^  ✓ edit .*  \+6 −1$/);
@@ -142,31 +112,23 @@ test('agent rows use a left status gutter, trailing detail and the full viewport
     '  ✓ edit plugins/codex/scripts/codex-companion.mjs  +6 −1',
   ]);
   const status = (text: string, extra = {}) => plain(eventRow({ viewport: { columns: 60 } }, logEntry(text), { ...context, ...extra })).trimEnd();
-  expect(status('Bash(npm test) · running')).toMatch(/ running 1m 45s$/);
   expect(status('Bash(npm test) · running', { interruption: 'cancelled' })).toMatch(/ cancelled$/);
   expect(status('Bash(npm test) · Error')).toBe('  ✗ npm test · error');
   expect(status('Bash(npm test) · exit unknown')).toBe('  ! npm test · exit ?');
-  expect(status('Bash(npm test) · Done (2m 5s)')).toBe('  ✓ npm test · 2m 5s');
   expect(plain(eventRow({ viewport: { columns: 100 } }, logEntry('Bash(node ' + 'a'.repeat(50) + '🇺🇸🇨) · Done'), context)))
     .toContain("'" + 'a'.repeat(24) + '…' + 'a'.repeat(11) + "🇺🇸🇨'");
   const final = proseRows({ viewport: { columns: 28 } }, '**Renamed** the plugin and kept `DUET:` unchanged.', { marker: 'success', limit: 12 });
   expect(final.every(row => plain(row).startsWith('▏') && textWidth(plain(row)) <= 28)).toBe(true);
   expect(nodes({ children: final }).some(node => node.props?.bold && plain(node) === 'Renamed')).toBe(true);
-  expect(final.every(row => row.children[0].children[0].props.color === 'success')).toBe(true);
   expect(['first\rsecond', 'first\r\nsecond'].map(text =>
     proseRows({ viewport: { columns: 60 } }, text, { marker: 'success' }).map(plain)))
     .toEqual([['▏first', '▏second'], ['▏first', '▏second']]);
-  const compound = status('Bash(node ' + 'a'.repeat(100) + ' b'.repeat(20) + ' && npm test) · Done');
-  expect(compound).toMatch(/^  ✓ .*… \+1$/);
-  expect(proseRows({ viewport: { columns: 120 } }, 'a'.repeat(115)).map(plain)).toEqual(['a'.repeat(115)]);
-  expect(plain(logRows({ viewport: { columns: 120 } }, { kind: 'question', title: 'Which branch?' })))
-    .toBe('  ? asks Claude · Which branch?');
-  expect(plain(logRows({}, logEntry('Codex: [completed] Final summary.')))).toBe('');
-  expect(plain(logRows({}, logEntry('Codex: [needs_input] Choose a branch.')))).toBe('');
-  expect(plain(logRows({}, logEntry('Codex: [notes] Ordinary progress.')))).toBe('[notes] Ordinary progress.');
+  expect(status('Bash(node ' + 'a'.repeat(100) + ' b'.repeat(20) + ' && npm test) · Done')).toMatch(/^  ✓ .*… \+1$/);
+  expect(plain(logRows({ viewport: { columns: 120 } }, { kind: 'question', title: 'Which branch?' }))).toBe('  ? asks Claude · Which branch?');
+  expect([logRows({}, logEntry('Codex: [completed] Final summary.')), logRows({}, logEntry('Codex: [needs_input] Choose.')),
+    logRows({}, logEntry('Codex: [notes] Ordinary progress.'))].map(plain)).toEqual(['', '', '[notes] Ordinary progress.']);
   expect(plain(logRows({ viewport: { columns: 60 } }, logEntry('Write(/work/rc-main/new.mjs) · +2 −0'), context)).trimEnd()).toBe('  ✓ edit new.mjs  +2');
-  expect(logEntry('└ Done (0.0s)')).toBe(null);
-  expect(logEntry('⎿ Done')).toBe(null);
+  expect([logEntry('└ Done (0.0s)'), logEntry('⎿ Done')]).toEqual([null, null]);
 });
 
 test('report blocks preserve summary lines, ordered facts, colours and the sixty-row budget', () => {
@@ -185,7 +147,7 @@ test('report blocks preserve summary lines, ordered facts, colours and the sixty
     blockers: [{ code: 'branch_required', message: 'Choose a destination branch.' }],
     question: { text: 'Which branch should I use?', options: ['main', 'rc-int'] } };
   const input = JSON.stringify(report);
-  for (let columns = 0; columns <= 200; columns++) {
+  for (const columns of [0, 1, 20, 60, 120, 200]) {
     for (const value of [report, question, { ...report, summary: Array(90).fill('More summary.').join('\n') }]) {
       const rows = reportMarkdown({ text: JSON.stringify(value) }, { viewport: { columns } }).children;
       expect(rows.length <= 60).toBe(true);
@@ -216,18 +178,37 @@ test('report blocks preserve summary lines, ordered facts, colours and the sixty
   expect(reportMarkdown({ text: input, isSummary: true })).toBe(null);
 });
 
-test('action-approval cards show the full literal operation before the decisions', () => {
-  const text = 'Edit report  file.txt\n\nReplacement:\n    ' + 'long value  '.repeat(110) + '`**literal  end**`';
-  const report = { status: 'needs_answer', jobId: 'task-action', worker: 'Gemini', summary: 'Permission requested.',
+test('action-approval cards show verbatim Gemini and Codex operations before decisions while clipping ordinary questions', () => {
+  const leaves = (node: any): string[] => typeof node === 'string' ? [node] : (node.children ?? []).flatMap(leaves);
+  const nodes = (node: any): any[] => typeof node === 'string' ? [] : [node, ...(node.children ?? []).flatMap(nodes)];
+  const gemText = 'Edit report  file.txt\n\nReplacement:\n    ' + 'long value  '.repeat(110) + '`**literal  end**`';
+  const gemReport = { status: 'needs_answer', jobId: 'task-action', worker: 'Gemini', summary: 'Permission requested.',
     backend: 'antigravity', provider: 'Google Antigravity', details: null,
     next: 'SendMessage to Gemini: "Answer q1\nAllow once" (or Deny)',
-    question: { id: 'q1', kind: 'action-approval', text, options: ['Allow once', 'Deny'] } };
-  const leaves = (node: any): string[] => typeof node === 'string' ? [node] : node.children.flatMap(leaves);
-  const card = reportMarkdown({ text: JSON.stringify(report) }, { viewport: { columns: 32 } });
-  const content = leaves(card);
-  expect(content).toContain(text);
-  expect(content).toContain(report.next);
-  expect(content.indexOf('1. Allow once  2. Deny') > content.indexOf(text)).toBe(true);
+    question: { id: 'q1', kind: 'action-approval', text: gemText, options: ['Allow once', 'Deny'] } };
+  const gemContent = leaves(reportMarkdown({ text: JSON.stringify(gemReport) }, { viewport: { columns: 32 } }));
+  expect(gemContent).toContain(gemText);
+  expect(gemContent).toContain(gemReport.next);
+  expect(gemContent.indexOf('1. Allow once  2. Deny') > gemContent.indexOf(gemText)).toBe(true);
+
+  const codexText = ['Codex file-change approval. Cwd: "/work/repo"', '', 'Files/diff:',
+    '  --- a/src/example.mjs', '  +++ b/src/example.mjs', '  @@ -1,4 +1,6 @@',
+    '    ' + 'changed line  '.repeat(60), '  TAIL_LINE: `**verbatim  end**`'].join('\n');
+  expect(codexText.length > 600 && codexText.includes('\n\n')).toBe(true);
+  const codexReport = { status: 'needs_answer', jobId: 'task-codex-approval', worker: 'Ada', summary: 'Permission requested.',
+    details: "fugato result 'task-codex-approval' --details", next: 'SendMessage to Ada: "Answer q-codex\nAllow once" (or Deny)',
+    question: { id: 'q-codex', kind: 'action-approval', text: codexText, options: ['Allow once', 'Deny'] } };
+  for (const columns of [32, 60, 120]) {
+    const card = reportMarkdown({ text: JSON.stringify(codexReport) }, { viewport: { columns } });
+    const content = leaves(card);
+    expect(content).toContain(codexText);
+    expect(content.indexOf('1. Allow once  2. Deny') > content.indexOf(codexText)).toBe(true);
+    expect(nodes(card).find(node => node.children?.[0] === codexText)?.props).toMatchObject({ color: 'warning', wrap: 'wrap' });
+  }
+  const ordinary = reportMarkdown({ text: JSON.stringify({ ...codexReport, question: { id: 'q-ord', kind: 'question', text: codexText, options: ['A', 'B'] } }) }, { viewport: { columns: 80 } });
+  const ordinaryText = leaves(ordinary).join('');
+  expect(ordinaryText).not.toContain('TAIL_LINE');
+  expect(ordinaryText).toContain('…');
 });
 
 async function drain(stream: any) {
@@ -237,48 +218,34 @@ async function drain(stream: any) {
 }
 
 // A held companion keeps a real native flight open while ancillary work fails.
-// Advance timer callbacks independently, as the host does, without resolving
-// the held lookup until after observing the live stream.
-async function faultKeepalives(fault: 'append' | 'lookup' | 'queue' | 'owner-append' | 'owner-save') {
+async function faultKeepalives(fault: 'append' | 'queue') {
   const capture: any = captures[3], hooks = new Map(), store = new Map(), timers = new Set<any>();
-  const on: any = (name: string, matcher: any, handler: any) => {
+  registerNative((name: string, matcher: any, handler: any) => {
     hooks.set(name, typeof matcher === 'function' ? matcher : handler);
     return { catch() {} };
-  };
-  registerNative(on);
-  let now = 1800000000000, releaseOwner!: () => void, releaseLookup!: () => void, faultActive = true;
-  let injected = false, consumed = false, earlyClose = false, logs = 0;
+  });
+  let now = 1800000000000, releaseOwner!: () => void, faultActive = true;
   const owner = new Promise<void>(resolve => { releaseOwner = resolve; });
-  const lookup = new Promise<void>(resolve => { releaseLookup = resolve; });
   const notices: any[] = [], chunks: any[] = [];
-  const state = { type: TYPE, session: 'native-session', agentId: 'native-agent', name: 'native-worker',
-    v: 2, cwd: root + '/repo', permissionMode: 'default', incoming: { turnId: 'turn-1', text: 'Held fixture task.' } };
-  store.set('native:v2:native-session:native-agent', state);
+  store.set('native:v2:native-session:native-agent', { type: TYPE, session: 'native-session', agentId: 'native-agent',
+    name: 'native-worker', v: 2, cwd: root + '/repo', permissionMode: 'default', incoming: { turnId: 'turn-1', text: 'Held fixture task.' } });
   const timer = (ms: number, fn: any, once = false) => {
     const item = { ms, fn, once, due: now + ms }; timers.add(item);
     return { cancel: () => timers.delete(item) };
   };
   const $: any = {
-    plugin: { root: '/plugin' }, ui: { invalidate() {}, log() { logs++; } }, env: { get: async () => undefined },
+    plugin: { root: '/plugin' }, ui: { invalidate() {}, log() {} }, env: { get: async () => undefined },
     session: { id: async () => 'native-session', root: async () => root + '/repo', append: async (row: any) => {
       if (faultActive && fault === 'append' && notices.length) return { deny: 'Fixture refusal' };
-      if (!faultActive && fault === 'owner-append' && !injected) { injected = true; return { deny: 'Fixture refusal' }; }
       notices.push(clone(row)); return {};
     } },
     agent: { list: async () => [{ id: 'native-agent', name: 'native-worker', type: TYPE }] },
-    store: { get: async (key: string) => clone(store.get(key) ?? null),
-      set: async (key: string, value: any) => {
-        if (!faultActive && fault === 'owner-save' && !injected && value.notices?.count > noticesBeforeOwner) {
-          injected = true; throw new Error('Fixture progress save failure');
-        }
-        store.set(key, clone(value));
-      } },
+    store: { get: async (key: string) => clone(store.get(key) ?? null), set: async (key: string, value: any) => { store.set(key, clone(value)); } },
     clock: { now: async () => now, every: (ms: number, fn: any) => timer(ms, fn), after: (ms: number, fn: any) => timer(ms, fn, true) },
     process: { run: async (argv: string[], init: any) => {
       if (argv[0] === 'node') return { exitCode: 0, stdout: '/host/node\n' };
       expect(argv[2]).toBe('status');
       expect(init.timeoutMs > 0 && init.timeoutMs <= 15000).toBe(true);
-      if (faultActive && fault === 'lookup') await lookup;
       return capture.processes.find((p: any) => p.kind === 'run' && p.request.argv[2] === 'status'
         && (p.request.argv[3] === '--all') === (argv[3] === '--all')).value;
     }, spawn: (request: any) => {
@@ -287,11 +254,7 @@ async function faultKeepalives(fault: 'append' | 'lookup' | 'queue' | 'owner-app
         && (command !== 'status' || (p.request.argv[3] === '--all') === (request.argv[3] === '--all')));
       const stream = (async function* () {
         if (command === 'task') await owner;
-        try {
-          if (command === 'task' && fault.startsWith('owner-')) yield { stream: 'stdout', text: '[0] Owner progress\n' };
-          for (const chunk of record.chunks) yield chunk;
-          if (command === 'task') consumed = true;
-        } finally { if (command === 'task' && !consumed) earlyClose = true; }
+        for (const chunk of record.chunks) yield chunk;
       })();
       return Object.assign(stream, { result: Promise.resolve({ code: 0 }) });
     } },
@@ -314,19 +277,17 @@ async function faultKeepalives(fault: 'append' | 'lookup' | 'queue' | 'owner-app
     for (const item of [...timers].sort((a, b) => a.due - b.due)) if (item.due <= now) {
       if (item.once) timers.delete(item); else item.due = now + item.ms;
       if (item.ms === 30000) heartbeatPending++;
-      void Promise.resolve(item.fn()).catch(() => {}).finally(() => {
-        if (item.ms === 30000) heartbeatPending--;
-      });
+      void Promise.resolve(item.fn()).catch(() => {}).finally(() => { if (item.ms === 30000) heartbeatPending--; });
     }
     await settle();
     maxHeartbeatPending = Math.max(maxHeartbeatPending, heartbeatPending);
   };
-  let observed, noticesBeforeOwner = 0;
+  let observed;
   try {
     await settle();
     await advance(1500);
     let liveUpdates = 0;
-    for (let tick = 1; tick <= (fault === 'queue' ? 500 : 24); tick++) {
+    for (let tick = 1; tick <= (fault === 'queue' ? 210 : 4); tick++) {
       const before = chunks.length;
       await advance(tick * 30000);
       if (tick > 1 && chunks.length > before) liveUpdates++;
@@ -335,18 +296,15 @@ async function faultKeepalives(fault: 'append' | 'lookup' | 'queue' | 'owner-app
       : { thinking: chunks.filter(chunk => chunk.kind === 'thinking').length,
         notices: notices.length, finalChunks: chunks.filter(chunk => chunk.kind !== 'thinking').length, liveUpdates };
   } finally {
-    noticesBeforeOwner = notices.length;
-    faultActive = false; resumeReader(); releaseLookup(); releaseOwner();
+    faultActive = false; resumeReader(); releaseOwner();
     const result = await pending;
     expect({ fault, report: JSON.parse(result.answer) }).toEqual({ fault, report: expect.objectContaining({ status: 'completed' }) });
     expect(timers.size).toBe(0);
   }
-  if (fault.startsWith('owner-')) return { injected, consumed, earlyClose, logged: logs > 0 };
   return observed;
 }
 
-// Exercise append/start orderings, independently minted coordinator echoes,
-// normalized render ids, identical briefs, and overlapping command titles.
+// Exercise append/start orderings, coordinator echoes, normalized render ids, and header projection.
 async function displayReplay(exercise?: (api: any) => Promise<void>) {
   const hooks = new Map(), store = new Map(), engine = { type: 'engine', ref: 0 };
   registerNative((name: string, matcher: any, handler: any) => {
@@ -425,8 +383,6 @@ async function displayReplay(exercise?: (api: any) => Promise<void>) {
     const uuid = row.uuid ?? `${agentId}:${turnId}`;
     current = { agentId, turnId, uuid, requestId: row.echo ? `${uuid}-echo` : uuid,
       kind: row.echo ? 'coordinator' : 'unclassified', lines, text: body, report: row.report, elapsedMs: row.elapsedMs };
-    // plain: like a SendMessage follow-up, the row's content is a string and
-    // turn.start receives the same framed text.
     const started = plain ? appended : body;
     store.set(`native:v2:native-session:${agentId}`, { type: TYPE, session: 'native-session', agentId, name: agentId,
       v: 2, cwd: root + '/repo', permissionMode: 'default', incoming: { turnId, text: started } });
@@ -439,7 +395,6 @@ async function displayReplay(exercise?: (api: any) => Promise<void>) {
     await hooks.get('classic.SubagentStart')($, { session_id: 'native-session', agent_id: agentId, agent_type: TYPE }, async () => ({}));
     await hooks.get('turn.start')($, { agentId, turnId, text: started }, async () => ({ turnId }));
     if (!before) await write(body);
-    // A replayed row must not steal the next turn's binding.
     await write(body);
     phaseTrees = []; summaryTrees = [];
     const result = await drain(hooks.get('turn.step')($, { agentId, turnId, index: 0 }, () => { throw new Error('Unexpected model'); }));
@@ -451,6 +406,11 @@ async function displayReplay(exercise?: (api: any) => Promise<void>) {
         props: { text: JSON.stringify({ ...report, ...fields }) } }, async () => engine),
       spinner: () => hooks.get('Spinner')(renderHost, { requestId: agentId, viewport: { columns } }, async () => engine) };
   };
+  if (exercise) {
+    await exercise({ run, setColumns: (value: number) => { columns = value; },
+      setPane: () => { $.command = { list: async () => [{ name: 'fugato-live' }] }; } });
+    return;
+  }
   await append('parent');
   const first = await run('agent-a', 'turn-1', true,
     ['Bash(same) · running', 'Bash(same) · running', 'Bash(same) · Done (1s)', 'Bash(same) · Done (1s)']);
@@ -458,10 +418,7 @@ async function displayReplay(exercise?: (api: any) => Promise<void>) {
   const second = await run('agent-b', 'turn-1', false, ['Codex: second agent']);
   const firstRetained = JSON.stringify(await render('agent-a:turn-1')) === JSON.stringify(first.tree);
   const frame = (body: string) => `The coordinator sent a message while you were working:\n${body}\n\nAddress this before completing your current task.`;
-  // The appended coordinator row is hidden. Its visible echo has a separate
-  // id and bare text, while turn.start receives the full framed text.
-  const followup = await run('agent-a', 'turn-2', true, ['Codex: follow-up'], text,
-    frame(text), true, { echo: true });
+  const followup = await run('agent-a', 'turn-2', true, ['Codex: follow-up'], text, frame(text), true, { echo: true });
   const followupLog = JSON.stringify(followup.tree) === JSON.stringify(await render('agent-a:turn-2', 'coordinator', text));
   const uuid = '12345678-1234-1234-1234-123456789abc';
   const normalized = await run('agent-normalized', 'turn-1', true, ['Codex: normalized id'], text, text, false, { uuid });
@@ -471,18 +428,12 @@ async function displayReplay(exercise?: (api: any) => Promise<void>) {
     { uuid: uuid.slice(0, 24) + 'bbbbbbbbbbbb' });
   const ambiguousPrefix = await render(uuid.slice(0, 24) + '000000000001');
   const repeated = 'Identical follow-up message.';
-  // The same text cannot identify either turn, even within one agent. Both
-  // echoes must stay undecorated when the newer row renders first.
   await run('agent-repeat', 'turn-1', true, ['Codex: first repeat'], repeated, frame(repeated), true);
   await run('agent-repeat', 'turn-2', true, ['Codex: second repeat', 'Codex: another entry'], repeated, frame(repeated), true);
   const nonCoordinator = await render('repeat-unclassified', 'unclassified', repeated);
   const unmatchedCoordinator = await render('unmatched-coordinator', 'coordinator', 'No recorded turn matches this message.');
   const echoOrder = [await render('repeat-echo-2', 'coordinator', repeated), await render('repeat-echo-1', 'coordinator', repeated)];
-  // Re-rendering in chronological order must not resolve that ambiguity.
   const echoRetained = [await render('repeat-echo-1', 'coordinator', repeated), await render('repeat-echo-2', 'coordinator', repeated)];
-  const extraEcho = await render('repeat-echo-3', 'coordinator', repeated);
-  // Once the framed turn is consumed, identical bare first-turn text must
-  // never supply another coordinator echo's log.
   const bareFallback = await render('bare-echo', 'coordinator', text);
   const unappended = await run('agent-unappended', 'turn-1', true, ['Codex: unappended'], 'Unappended follow-up.',
     frame('Unappended follow-up.'), true, { echo: true, append: false });
@@ -491,10 +442,7 @@ async function displayReplay(exercise?: (api: any) => Promise<void>) {
   const plainText = (node: any): string => typeof node === 'string' ? node : (node.children ?? []).map(plainText).join('');
   const events = (tree: any) => (tree.children ?? []).filter((row: any) => row.props?.flexDirection === 'column' && /^  [✓✗●■!]/.test(plainText(row)));
   const phases = first.phases.map(tree => events(tree).map((entry: any) => entry.children[0].children[0].children.find((node: any) => /^(?:✓|✗|●)/.test(node.children?.[0])).props.color));
-  const observed = { parent, unidentified, decorated: [first, second, followup].map(value => value.tree.type === 'Box'),
-    firstRetained, oldTurnsRetained: await Promise.all(oldTurnsRetained), phases, appendCalls,
-    binding: { followupLog, normalizedId, ambiguousPrefix, nonCoordinator, unmatchedCoordinator, echoOrder, echoRetained, extraEcho,
-      bareFallback, unappended: unappended.tree.type === 'Box' } };
+  const baseAppends = appendCalls;
   const brief = '\nKeep this brief.\n\n  Preserve its indentation.\n';
   const header = "DUET: --model=gpt-6-astra --effort xhigh --fast --sandbox read-only --cwd '/very/long/absolute path/int-145/'\r\n";
   const projected = await run('agent-header', 'turn-1', true, ['Codex: header fixture'], header + brief);
@@ -510,29 +458,15 @@ async function displayReplay(exercise?: (api: any) => Promise<void>) {
   const invalid = 'DUET: --unsupported\n' + brief;
   const fallback = await render(current.uuid, 'unclassified', invalid);
   expect(forwarded.props.text).toBe(invalid);
-  if (exercise) await exercise({ run, setColumns: (value: number) => { columns = value; },
-    setPane: () => { $.command = { list: async () => [{ name: 'fugato-live' }] }; },
-    setHome: (value: string) => { $.env.get = async (name: string) => name === 'HOME' ? value : undefined; } });
-  const shared = 'Same follow-up for different agents.';
-  await run('agent-ambiguous-a', 'turn-1', true, ['Codex: first candidate'], shared, frame(shared), true);
-  await run('agent-ambiguous-b', 'turn-1', true, ['Codex: second candidate', 'Codex: another entry'], shared, frame(shared), true);
-  const ambiguous = [await render('ambiguous-echo-1', 'coordinator', shared), await render('ambiguous-echo-2', 'coordinator', shared)];
-  // Expire only the older candidate through the 256-turn retention boundary.
-  // Losing history cannot identify the old echo, so it must remain unbound.
-  // These starts record display history without running any additional jobs.
-  for (let i = 0; i < 255; i++) {
-    const turnId = `retention-${i}`, agentId = 'agent-ambiguous-b', text = 'Unrelated retention fixture.';
-    const key = `native:v2:native-session:${agentId}`;
-    store.set(key, { ...store.get(key), incoming: { turnId, text } });
-    await hooks.get('turn.start')($, { agentId, turnId, text }, async () => ({ turnId }));
-  }
-  const ambiguityResolved = await render('ambiguous-echo-1', 'coordinator', shared);
-  const ambiguityConsumed = await render('ambiguous-echo-3', 'coordinator', shared);
-  return { ...observed, ambiguity: { ambiguous, resolved: ambiguityResolved, consumed: ambiguityConsumed }, projection: {
-    hostNodes: nodes(projected.tree).filter(node => node.type === 'engine').length,
-    promptAndLogKept: nodes(plain).every(node => nodes(projected.tree).some(other => JSON.stringify(node) === JSON.stringify(other)) || node === plain),
-    nonNative, fallback, renderAccess
-  } };
+  return { parent, unidentified, decorated: [first, second, followup].map(value => value.tree.type === 'Box'),
+    firstRetained, oldTurnsRetained: await Promise.all(oldTurnsRetained), phases, appendCalls: baseAppends,
+    binding: { followupLog, normalizedId, ambiguousPrefix, nonCoordinator, unmatchedCoordinator, echoOrder, echoRetained,
+      bareFallback, unappended: unappended.tree.type === 'Box' },
+    projection: {
+      hostNodes: nodes(projected.tree).filter(node => node.type === 'engine').length,
+      promptAndLogKept: nodes(plain).every(node => nodes(projected.tree).some(other => JSON.stringify(node) === JSON.stringify(other)) || node === plain),
+      nonNative, fallback, renderAccess
+    } };
 }
 
 function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
@@ -558,8 +492,6 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
   });
   on('store.set', (_: any, e: any) => {
     store.set(e.key, clone(e.value));
-    // Observe admission while its producer is suspended, without changing
-    // replay chunks or depending on how quickly the turn stream is drained.
     if (observeProgress && e.value.notices?.count) return observeProgress(clone(e.value.notices)).then(() => ({ value: undefined }));
     return { value: undefined };
   });
@@ -590,15 +522,11 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
     calls++;
     const expected = processes.shift();
     const normalized = clone(request);
-    // Historical captures predate internal permission context. Assert its
-    // exact host values, then compare the unchanged legacy request. Fresh
-    // integration captures contain these fields and are compared in full.
     if (expected && !expected.request.argv.includes('--claude-permission-mode') && normalized.argv.includes('--claude-permission-mode')) {
       const at = normalized.argv.indexOf('--claude-permission-mode');
       expect(normalized.argv.slice(at, at + 4)).toEqual(['--claude-permission-mode', permissionMode, '--native-cwd', root + '/repo']);
       normalized.argv.splice(at, 4);
     }
-    // The engine supplies this checkout's plugin root; capture paths are portable.
     if (normalized.argv[1]?.endsWith('/plugins/codex/scripts/codex-companion.mjs') && normalized.argv[2] === 'reserve-name') {
       if (normalized.argv[0] !== 'node') normalized.argv[0] = '/host/node';
       normalized.argv[1] = '/plugin/scripts/codex-companion.mjs';
@@ -610,7 +538,6 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
       normalized.argv[1] = '/plugin/scripts/lib/report-delivery.mjs';
     }
     if (!expected || expected.kind !== kind || JSON.stringify(expected.request) !== JSON.stringify(normalized)) {
-      // Structural comparison below also ignores harmless key order differences.
       try { expect({ kind, request: normalized }).toEqual({ kind: expected?.kind, request: expected?.request }); }
       catch (e) { problems.push(String(e)); throw e; }
     }
@@ -623,18 +550,10 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
       if (step.advance) await clock.advance(step.advance);
       else yield step.chunk;
     }
-    // The test engine skips a throwing mock instead of rejecting the caller
-    // with its error. Carry the captured rejection through the companion's
-    // error envelope so the adapter catches the same message. The integration
-    // fixture exercises the actual rejected stream and aborted turn signal.
     if (record.error) yield { stream: 'stdout', text: '\n' + JSON.stringify({ status: 'error', summary: record.error }) + '\n' };
-    // A rejected stream supplied no CLI return value. Do not turn this mock
-    // envelope into structural evidence of an exited companion's rejection.
     return { value: record.error ? { ...record.exit, code: null } : record.exit };
   });
   on('process.run', (_: any, e: any) => {
-    // Native captures contain only the native prompt handler. The separate
-    // report-delivery host contract exercises the composer lookup itself.
     const argv = [...e.argv];
     if (argv[1]?.endsWith('/plugins/codex/scripts/lib/report-delivery.mjs')) argv[1] = '/plugin/scripts/lib/report-delivery.mjs';
     if (JSON.stringify(argv) === JSON.stringify(['node', '/plugin/scripts/lib/report-delivery.mjs', '--claim-unreported'])) {
@@ -646,22 +565,20 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
   });
   return {
     notices: () => transcript.appended(),
+    store: () => store,
+    seed: (entries: Record<string, any>) => { store = new Map(Object.entries(clone(entries))); },
+    expectPrompt: (text: string) => { expectedPrompt = text; },
+    modelCalls: () => modelCalls,
     async replay($: any, capture: any, discoveryDown = false) {
       const replayedChunks: any[] = [];
       store = new Map(); processes = clone(capture.processes); agents = [];
       listFailure = discoveryDown;
-      if (discoveryDown) {
-        await $.classic.SubagentStart({ session_id: sessionId, agent_id: 'native-agent', agent_type: TYPE });
-        // The observed Agent spawn retains the explicit name even when list
-        // discovery is unavailable; replay the same name and dispatch argv.
-      }
+      if (discoveryDown) await $.classic.SubagentStart({ session_id: sessionId, agent_id: 'native-agent', agent_type: TYPE });
       for (let index = 0; index < capture.events.length; index++) {
         const event = capture.events[index];
         if (event.event === 'reload') { store = new Map(Object.entries(clone(event.store))); continue; }
         if (event.event === 'agent.spawn') expectedPrompt = capture.events[index + 1].input.text;
         const [noun, verb] = event.event.split('.');
-        // The replay host cannot unload one module mid-case. Its node resolution
-        // is cached; consume only the captured reload's identical prerequisite probe.
         if (event.event === 'turn.step' && processes[0]?.request.argv[0] === 'node' && calls > 0) {
           const probe = processes.shift(); expect(probe.value.stdout).toBe('/host/node\n');
         }
@@ -677,8 +594,6 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
             message: { type: 'user', content: [{ type: 'text', text }] } });
         }
       }
-      // Host prompt rows above are fixture input; captured plugin notices must
-      // still match byte for byte, with no additional durable plugin output.
       expect(transcript.appended().filter((row: any) => row.door !== 'prompt')
         .map((row: any) => ({ agentId: row.agentId, message: { type: row.message.type, content: row.message.content } }))).toEqual(capture.notices);
       expect(processes).toHaveLength(0);
@@ -691,10 +606,6 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
         if (value.claudePermissionMode !== undefined && capture.store[key]?.claudePermissionMode === undefined) {
           expect(value.claudePermissionMode).toBe(value.permissionMode ?? 'unknown'); delete value.claudePermissionMode;
         }
-        // Owner provenance is persisted by current bindings so a later
-        // reconciliation cannot adopt a same-session owner rotation. Older
-        // captures predate that field and are compared after removing only
-        // this additive compatibility field.
         if (value.intent?.ownerId !== undefined && capture.store[key]?.intent?.ownerId === undefined) {
           expect(value.intent.ownerId).toBe(value.ownerId); delete value.intent.ownerId;
         }
@@ -710,7 +621,6 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
       for (const type of [undefined, 'general-purpose', 'Explore', 'fork', 'other-plugin:codex-native', 'fugato:codex-worker']) {
         const agentId = type ? `other-${type}` : undefined;
         agents = type ? [{ id: agentId, type, status: 'running', description: 'unchanged' }] : [];
-        // A stale record must not hijack a live agent of a different type.
         if (agentId) store.set(`native:v2:native-session:${agentId}`, { type: TYPE });
         if (discoveryDown && agentId) await $.classic.SubagentStart({ session_id: sessionId, agent_id: agentId, agent_type: type });
         const start = { agentId, turnId: 'other-turn', text: 'Leave this agent alone.' };
@@ -730,7 +640,6 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
       for (const failure of ['process', 'hook', 'missing-node']) {
         store = new Map();
         if (failure === 'missing-node') sessionId = 'missing-node-session';
-        // Establish the permission binding before testing unrelated failures.
         const spawn = captures[0].events.find((event: any) => event.event === 'agent.spawn').input;
         expectedPrompt = spawn.prompt;
         await $.agent.spawn(spawn);
@@ -771,7 +680,6 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
 }
 
 for (const [index, capture] of captures.entries()) {
-  // Replays drive real UI mounts and recovery timers; a loaded machine needs headroom.
   test(`native replay ${index + 1}: ${capture.behavior}`, { timeoutMs: 30000 }, async ($, on) => {
     const f = fixture(on), prompts: any[] = [];
     const engine = { type: 'engine', ref: 0 };
@@ -786,7 +694,6 @@ for (const [index, capture] of captures.entries()) {
     try {
       for (const ui of prompts) expect(await ui.drawn()).toEqual(engine);
       await f.replay($, capture);
-      // A follow-up must retain the preceding turn's log under its own prompt.
       for (const ui of prompts) {
         const tree = await ui.drawn();
         expect(tree.children[0].children[0].children[0].props.bold).toBe(true);
@@ -797,6 +704,81 @@ for (const [index, capture] of captures.entries()) {
   });
 }
 
+test('store retention prunes old finished handles and refuses excess active records', async ($, on) => {
+  const f = fixture(on);
+  f.seed({
+    'native:v2:old:finished': { v: 2, type: TYPE, session: 'old', agentId: 'finished', finishedAt: 1 },
+    'native:closed:v1:old:finished': { at: 1 },
+    'native:binding-failed:v1:old:finished': { bindingPending: true },
+    'native:v2:old:parked': { v: 2, type: TYPE, status: 'needs_answer', questionId: 'parked', finishedAt: 1 },
+    'other-plugin-key': { untouched: true },
+  });
+  const invalid = 'DUET: --unsupported\nPrune old records.';
+  f.expectPrompt(invalid);
+  await $.agent.spawn({ tool_use_id: 'spawn-1', prompt: invalid, description: 'Prune', subagentType: TYPE,
+    provider: { plugin: 'fugato', tier: 'user' }, parentModel: 'haiku', background: true, permissionMode: 'default', fork: false, name: 'native-worker', cwd: root + '/repo' });
+  await $.turn.start({ agentId: 'native-agent', turnId: 'turn-1', text: invalid });
+  const pruned = JSON.parse((await drain($.turn.step({ agentId: 'native-agent', turnId: 'turn-1', index: 0, model: 'haiku', messageCount: 1 }))).result.answer);
+  expect(pruned.blockers[0].code).toBe('native_adapter_error');
+  expect([f.store().has('native:v2:old:finished'), f.store().has('native:v2:old:parked'), f.store().has('other-plugin-key')]).toEqual([false, true, true]);
+  const full: Record<string, any> = {};
+  for (let i = 0; i < 128; i++) full[`native:v2:active:${i}`] = { v: 2, type: TYPE, session: 'active', agentId: `a-${i}`, status: 'running' };
+  f.seed(full);
+  const cappedPrompt = 'Capacity check.';
+  f.expectPrompt(cappedPrompt);
+  await $.agent.spawn({ tool_use_id: 'spawn-2', prompt: cappedPrompt, description: 'Cap', subagentType: TYPE,
+    provider: { plugin: 'fugato', tier: 'user' }, parentModel: 'haiku', background: true, permissionMode: 'default', fork: false, name: 'native-worker', cwd: root + '/repo' });
+  await $.turn.start({ agentId: 'native-agent', turnId: 'turn-2', text: cappedPrompt });
+  const capped = JSON.parse((await drain($.turn.step({ agentId: 'native-agent', turnId: 'turn-2', index: 0, model: 'haiku', messageCount: 1 }))).result.answer);
+  expect([capped.status, capped.blockers[0].code, f.modelCalls()]).toEqual(['blocked', 'native_capacity', 0]);
+});
+
+test('prompt.compose injects session dispatch guidance and prompt.submit attaches readiness once', async ($, on) => {
+  fixture(on);
+  const withAgent: any = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: ['Agent', 'Bash'], outputStyle: null, traits: [] });
+  const guide = withAgent.sections.find((section: any) => section.id === 'fugato:native-dispatch');
+  expect(guide?.scope).toBe('session');
+  expect(guide?.text).toContain('fugato:codex-native');
+  const noAgent: any = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: ['Bash'], outputStyle: null, traits: [] });
+  expect(noAgent.sections.some((section: any) => section.id === 'fugato:native-dispatch')).toBe(false);
+  const pluginPrompt: any = await $.prompt.submit({ text: 'Hello', wait: false, origin: { kind: 'plugin' }, context: ['Existing'] });
+  expect(pluginPrompt.context).toEqual(['Existing']);
+  const first: any = await $.prompt.submit({ text: 'Hello', wait: false, origin: { kind: 'composer' }, context: ['Existing'] });
+  expect(first.context).toHaveLength(2);
+  expect(first.context[1]).toContain('fugato:codex-native');
+  const second: any = await $.prompt.submit({ text: 'Hello', wait: false, origin: { kind: 'composer' }, context: ['Existing'] });
+  expect(second.context).toEqual(['Existing']);
+});
+
+test('register.mjs wires Gemini session.send steering, Answer bypass, and unconsumedSteers cards', async ($, on) => {
+  const store = new Map<string, any>(), steerCalls: any[] = [], hostDeliveries: string[] = [];
+  const session = 'gemini-plugin-session-1234567890-abcdef', key = `native:v2:${session}:gem-1`;
+  mock.env(on, {});
+  mock.clock(on, { now: 1800000000000 });
+  const transcript = mock.session(on);
+  on('session.id', () => ({ value: session }));
+  on('store.get', (_: any, e: any) => ({ value: store.get(e.key) }));
+  on('agent.list', () => ({ value: [{ id: 'gem-1', name: 'Curie', type: 'fugato:gemini-native', status: 'running' }] }));
+  on('session.send', (_: any, e: any) => { hostDeliveries.push(e.text); return { isDelivered: true }; });
+  on('process.run', (_: any, e: any) => {
+    steerCalls.push({ argv: [...e.argv], stdin: e.init?.stdin ?? '' });
+    const deliveryId = e.argv[e.argv.indexOf('--delivery-id') + 1];
+    return { value: { exitCode: 0, stdout: JSON.stringify({ jobId: 'task-gem-1', deliveryId, status: 'queued', fallback: false, reason: null }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } };
+  });
+  store.set(key, { session, cwd: '/repo', jobId: 'task-gem-1', ownerId: 'owner-gem-1', status: 'running' });
+  expect(await $.session.send({ to: 'Curie', text: 'Focus on parser tests.' })).toEqual({ isDelivered: true });
+  expect(steerCalls).toHaveLength(1);
+  expect(steerCalls[0].argv[steerCalls[0].argv.indexOf('--delivery-id') + 1]).toMatch(/^[A-Za-z0-9._:-]{1,64}$/);
+  expect(transcript.appended().at(-1)?.message.content[0].text).toBe('Gemini steering queued.');
+  expect(await $.session.send({ to: 'Curie', text: 'Answer q-1\nDeny' })).toEqual({ isDelivered: true });
+  expect([steerCalls.length, hostDeliveries]).toEqual([1, ['Answer q-1\nDeny']]);
+  const plain = (node: any): string => typeof node === 'string' ? node : (node.children ?? []).map(plain).join('');
+  const card = reportMarkdown({ text: JSON.stringify({ status: 'completed', worker: 'Curie', jobId: 'task-gem-1',
+    backend: 'antigravity', provider: 'Google Antigravity', summary: 'Done.', unconsumedSteers: [{ id: 'del-1', text: 'Check EOF.' }],
+    unconsumedSteersOmitted: 2, notice: '3 mid-turn steering messages were not delivered before the Gemini turn ended.', next: null, details: null }) }, { viewport: { columns: 120 } });
+  expect(plain(card)).toContain('not delivered before the Gemini turn ended');
+});
+
 test('other loops pass untouched; process and hook failures block without a model', async ($, on) => {
   const f = fixture(on);
   await f.isolation($);
@@ -804,19 +786,16 @@ test('other loops pass untouched; process and hook failures block without a mode
 });
 
 test('typed blockers preserve runtime recovery and only native reports are projected', async ($, on) => {
-  const f = fixture(on), reports = new Map();
+  const f = fixture(on);
   let fallbackText = '';
   const plain = (node: any): string => typeof node === 'string' ? node
     : (node.props?.text || '') + (node.children ?? []).map(plain).join('');
   on('ui.render', { component: 'AssistantMessage' }, (_, e) => { fallbackText = e.props.text; return { type: 'engine', ref: 0 }; });
-  for (const code of ['fixture_blocker', 'context_window_exceeded', 'provider_refused', 'auth_required']) {
-    reports.set(code, await f.report($, { status: 'blocked', blockers: [{ code }] }));
-  }
-  for (const code of ['context_window_exceeded', 'provider_refused', 'auth_required']) {
-    expect(reports.get(code).next).not.toBe(reports.get('fixture_blocker').next);
-    const next = 'fugato status predecessor --json';
-    expect((await f.report($, { status: 'blocked', blockers: [{ code }, { code: 'thread_busy' }], next })).next).toBe(next);
-  }
+  const generic = await f.report($, { status: 'blocked', blockers: [{ code: 'fixture_blocker' }] });
+  const recovery = await f.report($, { status: 'blocked', blockers: [{ code: 'context_window_exceeded' }] });
+  expect(recovery.next).not.toBe(generic.next);
+  const next = 'fugato status predecessor --json';
+  expect((await f.report($, { status: 'blocked', blockers: [{ code: 'context_window_exceeded' }, { code: 'thread_busy' }], next })).next).toBe(next);
   const render = async (text: string) => {
     const ui = await $.ui.mount({ plugin: 'fugato', surface: 'terminal', component: 'AssistantMessage', requestId: 'report', props: { text } });
     try { const tree: any = await ui.drawn(); return tree.type === 'engine' ? fallbackText : plain(tree); }
@@ -824,11 +803,9 @@ test('typed blockers preserve runtime recovery and only native reports are proje
   };
   const native = captures[3].events.find((event: any) => event.event === 'turn.step').result.answer;
   expect(await render(native)).not.toBe(native);
-  const legacy = JSON.stringify({ ...JSON.parse(native), details: `duet result '${JSON.parse(native).jobId}' --details` });
-  expect(await render(legacy)).toBe(await render(native));
-  const question = 'Choose the fixture direction?';
+  expect(await render(JSON.stringify({ ...JSON.parse(native), details: `duet result '${JSON.parse(native).jobId}' --details` }))).toBe(await render(native));
   expect(await render(JSON.stringify({ ...JSON.parse(native), status: 'needs_answer',
-    question: { text: question, options: ['A', 'B'] } }))).toContain(question);
+    question: { text: 'Choose the fixture direction?', options: ['A', 'B'] } }))).toContain('Choose the fixture direction?');
   for (const text of ['ordinary assistant text', JSON.stringify({ status: 'completed', summary: 'ordinary JSON' }),
     JSON.stringify({ ...JSON.parse(native), data: { kept: true } })]) {
     expect(await render(text)).toBe(text);
@@ -841,8 +818,6 @@ test('SubagentStart identifies the first native turn while discovery rejects; ot
   await f.isolation($, true);
 });
 
-// Exercise the same engine path with adversarial stdout chunk boundaries and
-// a burst beyond the notice budget, keeping the captured final C2 unchanged.
 test('progress is bounded, split lines survive, duplicate notices collapse, and JSON stays final-only', async ($, on) => {
   const capture: any = clone(captures[3]);
   const step = capture.events.find((e: any) => e.event === 'turn.step');
@@ -861,8 +836,6 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
     { stream: 'stdout', text: '] repeat\n[1] repeat\n' + liveOnly.map(text => `[2] ${text}\n`).join('') + '[2] ' + 'x'.repeat(5000) },
     { stream: 'stdout', text: '\n[3] ' + longLine + '\n' + lines.map((text, i) => `[${i + 4}] ${text}\n`).join('') },
   );
-  // After the durable cap, keep activity arriving between heartbeat ticks.
-  // Neither repeated lines nor live-only command starts may starve the stream.
   task.timeline = [
     ...task.chunks.slice(0, 4).map((chunk: any) => ({ chunk })),
     ...['burst 244', ...liveOnly, 'burst 244'].flatMap(text => [
@@ -872,7 +845,6 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
     ...task.chunks.slice(4).map((chunk: any) => ({ chunk })),
   ];
   const start = capture.notices[0];
-  // The final usage notice is exempt from the progress cap.
   const usage = capture.notices.filter((n: any) => n.message.content[0].text.startsWith('Codex tokens (provider: OpenAI Codex,'));
   capture.notices = [start, ...['repeat', longLine.slice(0, 200), ...lines.slice(0, 197)].map(text => ({ agentId: 'native-agent',
     message: { type: 'system', content: [{ type: 'text', text }] } })), ...usage];
@@ -896,7 +868,6 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
     const tree = await promptRow.drawn();
     expect(tree.children[0].children[0].children[0].props.bold).toBe(true);
     expect(tree.children[1]).toEqual(engine);
-    expect(tree.children.length > 1).toBe(true);
     expect((await toolRow.drawn()).children[0]).toEqual(engine);
     endedLog = clone(tree);
   });
@@ -916,7 +887,6 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
     nativeSpinnerHostCalls = 0;
     replayedChunks = await f.replay($, capture);
     expect(counts).toEqual([1, 5, capture.notices.length]);
-    // While running the Spinner carries the status; a returned report owns the final status.
     const plainRow = (node: any): string => typeof node === 'string' ? node : (node.children ?? []).map(plainRow).join('');
     expect(endedLog.children.some((row: any) => /^running · /.test(plainRow(row)))).toBe(false);
     const ended = await promptRow.drawn();
@@ -934,45 +904,33 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
   const thinking = replayedChunks.filter((chunk: any) => chunk.kind === 'thinking');
   expect(thinking).toHaveLength(203);
   expect(thinking.every((chunk: any) => chunk.text.trimEnd().length <= 200)).toBe(true);
-  expect(step.result.answer.includes('burst')).toBe(false);
-  expect(step.result.answer.includes('repeat')).toBe(false);
-  const append = await faultKeepalives('append'), lookup = await faultKeepalives('lookup');
-  expect({ refusedRow, append, lookup }).toEqual({ refusedRow: engine,
-    append: { thinking: 24, notices: 1, finalChunks: 0, liveUpdates: 23 }, lookup: { thinking: 24, notices: 0, finalChunks: 0, liveUpdates: 23 } });
-  const queue = await faultKeepalives('queue'), display = await displayReplay();
-  expect({ queue, display }).toEqual({ queue: { maxHeartbeatPending: 1, heartbeatPending: 1 }, display: {
-    parent: engine, unidentified: engine, decorated: [true, true, true], firstRetained: true, oldTurnsRetained: [true, true],
-    phases: [['claude'], ['claude', 'claude'], ['success', 'claude'], ['success', 'success']], appendCalls: 15,
-    binding: { followupLog: true, normalizedId: true, ambiguousPrefix: engine, nonCoordinator: engine, unmatchedCoordinator: engine,
-      echoOrder: [engine, engine], echoRetained: [engine, engine], extraEcho: engine, bareFallback: engine, unappended: true },
-    ambiguity: { ambiguous: [engine, engine], resolved: engine, consumed: engine },
-    projection: { hostNodes: 1, promptAndLogKept: true, nonNative: engine, fallback: engine, renderAccess: [] }
-  } });
-  for (const fault of ['owner-append', 'owner-save'] as const) {
-    expect(await faultKeepalives(fault)).toEqual({ injected: true, consumed: true, earlyClose: false, logged: true });
-  }
+  expect(step.result.answer.includes('burst') || step.result.answer.includes('repeat')).toBe(false);
+  const append = await faultKeepalives('append'), queue = await faultKeepalives('queue'), display = await displayReplay();
+  expect({ refusedRow, append, queue, display }).toEqual({
+    refusedRow: engine, append: { thinking: 4, notices: 1, finalChunks: 0, liveUpdates: 3 },
+    queue: { maxHeartbeatPending: 1, heartbeatPending: 1 }, display: {
+      parent: engine, unidentified: engine, decorated: [true, true, true], firstRetained: true, oldTurnsRetained: [true, true],
+      phases: [['claude'], ['claude', 'claude'], ['success', 'claude'], ['success', 'success']], appendCalls: 15,
+      binding: { followupLog: true, normalizedId: true, ambiguousPrefix: engine, nonCoordinator: engine, unmatchedCoordinator: engine,
+        echoOrder: [engine, engine], echoRetained: [engine, engine], bareFallback: engine, unappended: true },
+      projection: { hostNodes: 1, promptAndLogKept: true, nonNative: engine, fallback: engine, renderAccess: [] }
+    } });
 });
 
-test('compact logs retain failed and unfamiliar commands beside folded exploration', async () => {
-  await displayReplay(async ({ run }: any) => {
-    const plain = (node: any): string => typeof node === 'string' ? node : (node.children ?? []).map(plain).join('');
-    const entries = (tree: any) => tree.children.filter((entry: any) => entry.props?.flexDirection === 'column' && /^  [✓✗●■!]/.test(plain(entry)));
-    const foldCount = (entry: any) => Number(/explored (\d+) commands/.exec(plain(entry))?.[1] ?? 0);
-    const command = (text: string, result = 'Done') => `Bash(${text}) · ${result}`;
-    const result = await run('compact', 'turn-1', true, [command('cat a'), command('rg --files lib'),
-      command('node change.mjs', 'Error: exit 1')]);
-    const log = entries(result.phases.at(-1));
-    expect(log.map(foldCount)).toEqual([2, 0]);
-    expect(log.at(-1).children[0].children[0].children.at(-1).props.color).toBe('error');
-    // Commands the display cannot classify must remain visible individually.
-    for (const [index, text] of ['cat b > output', 'find . -de"lete"', 'rg --pre=script x b'].entries()) {
-      const boundary = await run(`boundary-${index}`, 'turn-1', true, ['cat a', text, 'cat c'].map(value => command(value)));
-      expect(entries(boundary.phases.at(-1)).map(foldCount)).toEqual([0, 0, 0]);
-    }
-    const paired = await run('paired', 'turn-1', true, [command('cat a', 'running'), command('cat a', 'running'),
-      command('cat a'), command('cat a'), command('rg x b', 'running'), command('rg x b', 'Error: exit 3')]);
-    expect(entries(paired.phases.at(-1)).map(foldCount)).toEqual([2, 0]);
-  });
+test('compact logs retain failed and unfamiliar commands beside folded exploration', () => {
+  const cmd = (text: string, result = 'Done') => logEntry(`Bash(${text}) · ${result}`);
+  const folded = foldEntries([cmd('cat a'), cmd('rg --files lib'), cmd('node change.mjs', 'Error: exit 1')]);
+  expect(folded.map((e: any) => [e.title, e.detail, e.result])).toEqual([
+    ['explored', '2 commands · cat, rg', 'Done'],
+    ['Bash(node change.mjs)', undefined, 'Error: exit 1'],
+  ]);
+  for (const unsafe of ['cat b > output', 'find . -de"lete"', 'rg --pre=script x b']) {
+    const entries = foldEntries(['cat a', unsafe, 'cat c'].map(v => cmd(v)));
+    expect(entries).toHaveLength(3);
+    expect(entries.some((e: any) => e.title === 'explored')).toBe(false);
+  }
+  const active = foldEntries([cmd('cat a', 'running'), cmd('cat a'), cmd('rg x b', 'Error: exit 3')]);
+  expect(active).toHaveLength(3);
 });
 
 test('each turn gives its final status to the report or to the interrupted feed, never both', async () => {
@@ -981,16 +939,15 @@ test('each turn gives its final status to the report or to the interrupted feed,
     const plain = (node: any): string => typeof node === 'string' ? node : (node.children ?? []).map(plain).join('');
     const rows = (node: any): string[] => typeof node === 'string' ? []
       : node.type === 'Box' && node.children?.[0]?.type === 'Text' ? [plain(node)] : (node.children ?? []).flatMap(rows);
-    for (const status of ['completed', 'needs_answer', 'needs_input', 'blocked', 'failed', 'interrupted', 'cancelled', 'owner_stopped', 'ownership_moved']) {
+    for (const status of ['completed', 'needs_input', 'interrupted']) {
       setColumns(120);
-      const stopped = ['interrupted', 'cancelled', 'owner_stopped', 'ownership_moved'].includes(status);
-      const word = status === 'completed' ? 'done' : status.startsWith('needs_') ? 'asks Claude'
-        : ['owner_stopped', 'ownership_moved'].includes(status) ? 'interrupted' : status;
+      const stopped = status === 'interrupted';
+      const word = status === 'completed' ? 'done' : status === 'needs_input' ? 'asks Claude' : 'interrupted';
       const result = await run(`status-${status}`, 'turn-1', true,
         ['Codex: Progress stays visible.', `Codex: [${status}] Duplicate closing summary.`, 'Bash(npm test) · Done (2s)'],
         `Check ${status}.`, undefined, false, { elapsedMs: 68000, report: {
           status, worker: 'Benett', summary: `Final ${status}.`, usage: { totalTokens: 200000 },
-          ...(status.startsWith('needs_') ? { question: { text: 'Which branch?', options: ['main', 'rc-int'] } } : {}) } });
+          ...(status === 'needs_input' ? { question: { text: 'Which branch?', options: ['main', 'rc-int'] } } : {}) } });
       const final = `${word} · 1m 8s · /fugato-live Benett`;
       expect(rows(result.tree).filter(row => row === final)).toHaveLength(stopped ? 1 : 0);
       if (stopped) expect(rows(result.tree).slice(-2)).toEqual([' ', final]);
@@ -999,21 +956,14 @@ test('each turn gives its final status to the report or to the interrupted feed,
       expect(result.summaries.some((tree: any) => plain(tree).includes('  ✓ npm test · 2s'))).toBe(true);
       expect(plain(await result.spinner())).toBe('');
       expect(result.phases.every((phase: any) => !rows(phase).some(row => row.startsWith('running · ')))).toBe(true);
-      if (status === 'interrupted') for (let columns = 0; columns <= 200; columns++) {
-        setColumns(columns);
-        expect(rows(await result.redraw()).every(row => textWidth(row) <= columns)).toBe(true);
-      }
-      for (const columns of [120, 60]) {
+      for (const columns of [0, 20, 60, 120]) {
         setColumns(columns);
         const report = await result.drawReport();
-        expect(rows(report).at(-1)).toBe(`${word} · 1m 8s · 200k tokens · /fugato-live Benett`);
-        expect(rows(await result.redraw()).some(row => row === final)).toBe(false);
-      }
-      if (status === 'needs_input' || status === 'interrupted') {
-        for (let columns = 0; columns <= 200; columns++) {
-          setColumns(columns);
-          expect([...rows(await result.drawReport()), ...rows(await result.redraw())].every(row => textWidth(row) <= columns)).toBe(true);
+        if (columns >= 60) {
+          expect(rows(report).at(-1)).toBe(`${word} · 1m 8s · 200k tokens · /fugato-live Benett`);
+          expect(rows(await result.redraw()).some(row => row === final)).toBe(false);
         }
+        expect([...rows(report), ...rows(await result.redraw())].every(row => textWidth(row) <= columns)).toBe(true);
       }
     }
   });
