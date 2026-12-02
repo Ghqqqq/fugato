@@ -72,10 +72,18 @@ test("submission records distinguish a dead wrapper's pending start from a never
       const f = fixture("pending-turn-start"), stateFile = path.join(f.dir, "fake-codex-state.json"), remote = workspace(f);
       const keepers = [];
       if (scenario === "private runtime") {
-        const preload = path.join(f.dir, "private-runtime.mjs");
+        // CommonJS: Node 18.18 cannot run the extensionless fixture executable
+        // after --import, and every child inherits NODE_OPTIONS.
+        const preload = path.join(f.dir, "private-runtime.cjs");
         fs.writeFileSync(preload, 'if (process.argv[1]?.endsWith("/app-server-broker.mjs")) process.exit(1);');
-        f.env.NODE_OPTIONS = `--import=${preload}`;
-      } else keepers.push(await readyBroker(f.repo, f.env));
+        f.env.NODE_OPTIONS = `--require=${preload}`;
+      } else {
+        // Once the wrapper dies, its pending turn/start is an abandoned RPC and
+        // an idle keeper no longer holds the broker. Keep the broker's idle
+        // window longer than the slowest checks before release.
+        f.env.CODEX_COMPANION_BROKER_IDLE_SEC = "60";
+        keepers.push(await readyBroker(f.repo, f.env));
+      }
       if (scenario === "changed explicit owner") {
         keepers.push(await readyBroker(remote, f.env));
         f.env.CODEX_COMPANION_APP_SERVER_ENDPOINT = keepers.at(-1).endpoint;

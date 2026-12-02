@@ -4,6 +4,7 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
 import { tryAcquireConcurrency } from "../plugins/codex/scripts/lib/concurrency.mjs";
 import { newJobBudget } from "../plugins/codex/scripts/lib/job-budget.mjs";
@@ -88,10 +89,12 @@ test("RUNTIME-7 confirmed turn freezes budget before slow cleanup while genuinel
   // 1. Production integration: fake turn completes quickly, then client.close()
   // sleeps longer than the wall budget (0.015 min = 900 ms). Must end completed.
   const f = fixture("task-ok");
-  const preload = path.join(f.dir, "slow-close-preload.mjs");
+  // Patch through an entry module that then imports the companion: a preload
+  // loaded with --import gets its own app-server.mjs instance on Node 18.18.
+  const entry = path.join(f.dir, "slow-close-entry.mjs");
   const closeMarker = path.join(f.dir, "slow-close-ran");
   const appServerModule = new URL("../plugins/codex/scripts/lib/app-server.mjs", import.meta.url).href;
-  fs.writeFileSync(preload, `
+  fs.writeFileSync(entry, `
     import fs from "node:fs";
     import { CodexAppServerClient } from ${JSON.stringify(appServerModule)};
     const originalConnect = CodexAppServerClient.connect;
@@ -105,10 +108,12 @@ test("RUNTIME-7 confirmed turn freezes budget before slow cleanup while genuinel
       };
       return client;
     };
+    process.argv[1] = ${JSON.stringify(script)};
+    await import(${JSON.stringify(pathToFileURL(script).href)});
   `);
   const fastResult = run(
     process.execPath,
-    ["--import", preload, script, "task", "--report", "--json", "--max-minutes", "0.015", "complete quickly"],
+    [entry, "task", "--report", "--json", "--max-minutes", "0.015", "complete quickly"],
     { cwd: f.repo, env: f.env }
   );
   assert.equal(fs.existsSync(closeMarker), true, "slow cleanup hook must have executed");

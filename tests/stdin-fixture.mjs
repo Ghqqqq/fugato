@@ -1,9 +1,13 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawnOwned } from "../plugins/codex/scripts/lib/process.mjs";
 
 // Wait for a sync EAGAIN or the start of an async read before producing bytes.
-// This avoids guessing how long the consumer takes to start up.
+// This avoids guessing how long the consumer takes to start up. CommonJS:
+// Node 18.18 cannot run the extensionless launcher after --import.
 const preload = `
-  import fs from "node:fs";
+  const fs = require("node:fs");
   void process.stdin;
   let notified = false;
   const notify = () => {
@@ -25,10 +29,19 @@ const preload = `
   }
 `;
 
+let preloadFile = null;
+function preloadPath() {
+  if (!preloadFile) {
+    preloadFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "stdin-preload-")), "notify-waiting.cjs");
+    fs.writeFileSync(preloadFile, preload);
+  }
+  return preloadFile;
+}
+
 export function runWithDelayedStdin(script, args, input, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawnOwned("/bin/sh", ["-c", '/bin/cat | "$@"', "stdin-pipe",
-      process.execPath, "--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, ...args], {
+      process.execPath, "--require", preloadPath(), script, ...args], {
       ...options, detached: true, stdio: ["pipe", "pipe", "pipe", "pipe"]
     });
     let stdout = "", stderr = "", waited = false;

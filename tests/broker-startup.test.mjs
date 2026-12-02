@@ -614,13 +614,17 @@ test("updated runtime completes privately while a stale broker is busy, then pre
 test("broker prewarm is non-blocking and idle exit reaps the server group", async t => {
   if (!await requireLocalSockets(t)) return;
   const f = fixture("review-ok"), gate = path.join(f.dir, "prewarm-release");
-  const preload = path.join(f.dir, "hold-prewarm.mjs");
-  fs.writeFileSync(preload, `import fs from 'node:fs';
+  // A CommonJS preload that blocks synchronously: every child inherits
+  // NODE_OPTIONS, and Node 18.18 cannot run the extensionless fixture
+  // executable after --import.
+  const preload = path.join(f.dir, "hold-prewarm.cjs");
+  fs.writeFileSync(preload, `const fs = require('node:fs');
     if (process.argv[2] === 'prewarm') {
       fs.writeFileSync(${JSON.stringify(gate + ".waiting")}, 'ready');
-      while (!fs.existsSync(${JSON.stringify(gate)})) await new Promise(resolve => setTimeout(resolve, 25));
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      while (!fs.existsSync(${JSON.stringify(gate)})) Atomics.wait(pause, 0, 0, 25);
     }`);
-  f.env.NODE_OPTIONS = `--import ${preload}`;
+  f.env.NODE_OPTIONS = `--require=${preload}`;
   const warmed = run(process.execPath, [hook, "SessionStart"], { cwd: f.repo, env: f.env,
     input: JSON.stringify({ session_id: "fixture-session", cwd: f.repo }) });
   assert.equal(warmed.status, 0, warmed.stderr);

@@ -695,11 +695,13 @@ test("fork explicit --source imports another session despite the current session
 test("fork rejects an implicit session transcript swapped to a parent symlink between resolution and snapshot", () => {
   const f = forkFixture(), parent = path.join(path.dirname(f.source), "parent-session.jsonl");
   fs.writeFileSync(parent, JSON.stringify({ type: "user", message: { content: "Only the parent conversation." } }) + "\n");
-  const preload = path.join(f.directory, "swap-transcript.mjs");
+  // A CommonJS preload: Node 18.18 cannot run the extensionless launcher
+  // after --import.
+  const preload = path.join(f.directory, "swap-transcript.cjs");
   fs.writeFileSync(preload, `
-    import fs from "node:fs";
-    import childProcess from "node:child_process";
-    import { syncBuiltinESMExports } from "node:module";
+    const fs = require("node:fs");
+    const childProcess = require("node:child_process");
+    const { syncBuiltinESMExports } = require("node:module");
     const spawnSync = childProcess.spawnSync;
     let swapped = false;
     Error.stackTraceLimit = 20;
@@ -715,7 +717,7 @@ test("fork rejects an implicit session transcript swapped to a parent symlink be
     };
     syncBuiltinESMExports();
   `);
-  const result = run(process.execPath, ["--import", preload, path.join(PLUGIN_ROOT, "bin", "duet"), "task", "--fork"],
+  const result = run(process.execPath, ["--require", preload, path.join(PLUGIN_ROOT, "bin", "duet"), "task", "--fork"],
     { cwd: f.repo, env: f.env, input: "Synthetic fork brief." });
   assert.ok(fs.lstatSync(f.source).isSymbolicLink(), "the resolution-to-snapshot swap occurred");
   assert.equal(result.status, 1, "an implicit fork must reject the swapped parent transcript");

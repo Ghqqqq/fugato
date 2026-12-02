@@ -13,7 +13,10 @@ const {
 
 test("owned and later waits keep a lost turn running until its exact outcome is available", () => {
   const f = fixture("lost-turn:inProgress");
-  const launched = f.call("task", "--direct", "--quiet", "--timeout-sec", "1", "Hold the recorded turn open.");
+  // The report returns at the budget while the lost turn keeps running. The
+  // wrapper records the loss in well under a second locally; 5 s leaves a slow
+  // runner room to reach it before the first report.
+  const launched = f.call("task", "--direct", "--quiet", "--timeout-sec", "5", "Hold the recorded turn open.");
   assert.equal(launched.status, 0, launched.stderr + launched.stdout);
   const running = directJson(launched), original = storedFixtureJob(f, running.jobId);
   assert.equal(running.status, "running");

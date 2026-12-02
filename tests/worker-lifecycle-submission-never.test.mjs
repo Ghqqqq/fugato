@@ -105,8 +105,10 @@ test("submission records distinguish a dead wrapper's pending start from a never
   }
 
   await t.test("submission write failure sends no turn", () => {
-    const f = fixture("task-ok"), preload = path.join(f.dir, "fail-submission.mjs");
-    fs.writeFileSync(preload, `import fs from 'node:fs';
+    // A CommonJS preload: the fixture executable inherits NODE_OPTIONS, and
+    // Node 18.18 cannot run an extensionless executable after --import.
+    const f = fixture("task-ok"), preload = path.join(f.dir, "fail-submission.cjs");
+    fs.writeFileSync(preload, `const fs = require('node:fs');
       const rename = fs.renameSync;
       fs.renameSync = function(source, target) {
         if (String(target).includes('/jobs/') && String(target).endsWith('.json')) {
@@ -115,7 +117,7 @@ test("submission records distinguish a dead wrapper's pending start from a never
         }
         return rename.call(this, source, target);
       };`);
-    f.env.NODE_OPTIONS = `--import=${preload}`;
+    f.env.NODE_OPTIONS = `--require=${preload}`;
     const report = direct(f.call("task", "--fresh", "--direct", "--quiet", "fixture"), 1);
     assert.equal(report.status, "failed");
     assert.equal(storedJob(f, report.jobId).status, "failed");

@@ -1262,7 +1262,13 @@ async function executeTaskRun(request) {
   } catch (error) {
     if (!runtime.reason) throw error;
     const saved = readStoredJob(workspaceRoot, request.jobId);
-    result = { status: 1, threadId: saved.threadId, turnId: saved.turnId, finalMessage: "Task interrupted.", touchedFiles: [], turnEnded: false };
+    // The submission record is written before turn/start is sent. A stop that
+    // ends the job without one (before or during thread start) sent no turn:
+    // nothing is left running, so the interruption is confirmed rather than
+    // awaiting a turn outcome.
+    const notStarted = backend !== "antigravity" && !saved.turnId && !saved.turnSubmission;
+    result = { status: 1, threadId: saved.threadId, turnId: saved.turnId, finalMessage: "Task interrupted.", touchedFiles: [],
+      turnEnded: notStarted, ...(notStarted ? { turnResolution: "notStarted" } : {}) };
   } finally {
     try {
       const saved = readStoredJob(workspaceRoot, request.jobId);
@@ -1335,6 +1341,8 @@ function buildTaskExecution(result, request, taskMetadata = { title: "Codex Task
     startupTimings: result.startupTimings ?? {}, startupWarning: result.startupWarning ?? null,
     turnEnded: Boolean(result.turnEnded),
     ...(result.inferredCompletion === true ? { inferredCompletion: true, turnStatus: result.turnStatus ?? null } : {}),
+    // Recovery and rescue treat a stop before submission as a known outcome.
+    ...(result.turnResolution === "notStarted" ? { turnStatus: "notStarted" } : {}),
     interruptionReason: result.interruptionReason ?? null, interruptionConfirmed: result.interruptionConfirmed ?? null
   };
   const trackedJob = readStoredJob(workspaceRoot, request.jobId);
@@ -3340,6 +3348,13 @@ function directProgressQueue(writeLine, onError) {
       else lines.push(line);
       draining ??= drain();
     },
+    // Events evicted from the retained window before they were read join the
+    // current omission episode, so displayed plus omitted lines still add up.
+    skip(count) {
+      if (stopped || !(count > 0)) return;
+      omitted += count;
+      draining ??= drain();
+    },
     async flush() { await draining; if (failure) throw failure; },
     stop() { stopped = true; lines.length = 0; omitted = 0; }
   };
@@ -3552,7 +3567,13 @@ async function waitForJob(workspaceRoot, job, { owner, timeoutSec, minIntervalSe
         if (unresolvedTask(current) && current.status === "failed") recovery = current.recovery ?? resolution?.recovery;
       }
       const next = (current.activity ?? []).filter(event => event.seq > cursor);
-      if (next[0]?.seq > cursor + 1) activityEvicted += next[0].seq - cursor - 1;
+      if (next[0]?.seq > cursor + 1) {
+        const evicted = next[0].seq - cursor - 1;
+        activityEvicted += evicted;
+        // Count only gaps after this reader has seen activity, not history
+        // that was already evicted before its first read.
+        if (cursor > 0) progress?.skip(evicted);
+      }
       for (const event of next) {
         if (direct && !quiet) {
           const text = redactActivity(formatActivity(event, { root: current.request?.cwd ?? workspaceRoot })).replace(/\s+/g, " ").trim();
