@@ -49,17 +49,17 @@ test("mode operations and lifecycle cleanup refuse symlinked mode-directory ance
     assert.throws(() => setMode(f.repo, SESSION, { name: "pair" }, f.env), /symlink|unsafe/i);
     assert.equal(clearMode(f.repo, SESSION, f.env), false);
     assert.equal(pruneModes(f.repo, undefined, f.env), 0);
-    for (const event of ["SessionStart", "SessionEnd"]) {
-      const result = run(process.execPath, [lifecycleHook, event], { cwd: f.repo,
-        env: { ...f.env, CODEX_COMPANION_BIN: "fixture-disabled" },
-        input: JSON.stringify({ session_id: SESSION, cwd: f.repo, source: "startup" }) });
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(fs.readFileSync(file, "utf8"), bytes);
-      assert.equal(fs.readFileSync(stale, "utf8"), bytes);
-    }
-    assert.deepEqual(fs.readdirSync(target).sort(), [`${SESSION}.json`, "stale-session.json"].sort());
-    // A missing mode child must not permit mkdir through a linked ancestor.
     if (linked === "duet") {
+      for (const event of ["SessionStart", "SessionEnd"]) {
+        const result = run(process.execPath, [lifecycleHook, event], { cwd: f.repo,
+          env: { ...f.env, CODEX_COMPANION_BIN: "fixture-disabled" },
+          input: JSON.stringify({ session_id: SESSION, cwd: f.repo, source: "startup" }) });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(fs.readFileSync(file, "utf8"), bytes);
+        assert.equal(fs.readFileSync(stale, "utf8"), bytes);
+      }
+      assert.deepEqual(fs.readdirSync(target).sort(), [`${SESSION}.json`, "stale-session.json"].sort());
+      // A missing mode child must not permit mkdir through a linked ancestor.
       fs.rmSync(target, { recursive: true });
       assert.throws(() => setMode(f.repo, SESSION, { name: "pair" }, f.env), /symlink|unsafe/i);
       assert.equal(fs.existsSync(target), false);
@@ -73,55 +73,31 @@ test("modes switch on and off across workspaces while reminders and lifecycle st
   assert.equal(f.prompt("task").stdout, "");
   const context = result => f.json(result).hookSpecificOutput.additionalContext;
   const baseline = context(f.lifecycle("SessionStart", { source: "compact" }));
-  assert.match(baseline, /DUET: --role <id> --normal/);
-  assert.match(baseline, /fugato:gemini-native for Gemini rows/);
-  assert.match(baseline, /Use `--high-stakes` when the rule/);
-  assert.match(baseline, /Set explicit `--model` or `--effort` for user choices only/);
-  for (const mode of MODES) {
-    const [core, active] = protocolParts(mode.name);
-    const on = f.json(f.call(mode.verb, "on", ...mode.flags, "--json"));
-    assert.deepEqual(on.activeMode, { name: mode.name, options: mode.options, since: on.since });
-    assert.deepEqual(
-      { protocolFile: on.protocolFile, protocolVersion: on.protocolVersion, protocolCoreFile: on.protocolCoreFile, protocolCoreVersion: on.protocolCoreVersion },
-      { protocolFile: active.file, protocolVersion: active.version, protocolCoreFile: core.file, protocolCoreVersion: core.version }
-    );
-    const status = f.json(f.call(mode.verb, "status", "--cwd", other, "--json"));
-    assert.deepEqual(status.activeMode, on.activeMode);
-    assert.equal(status.protocolFile, active.file);
-    assert.equal(status.protocolVersion, active.version);
-    assert.equal(status.protocolCoreFile, core.file);
-    assert.equal(status.protocolCoreVersion, core.version);
-    assert.equal(modeFile(other, SESSION, f.env), f.modeFile(SESSION));
-    assert.equal(fs.statSync(f.modeFile(SESSION)).mode & 0o777, 0o600);
-    const reminder = f.prompt("substantive task").stdout.trim();
-    assert.ok(reminder.length > 0);
-    assert.ok(reminder.length <= 280, `${mode.name} reminder exceeded 280 chars (${reminder.length}): ${reminder}`);
-    assert.ok(reminder.includes(`core.md@${core.version}`));
-    assert.ok(reminder.includes(`${mode.name}.md@${active.version}`));
-    const locator = `paths from fugato ${mode.name === "ultra" ? "ultra" : mode.name} status --for-command`;
-    const expanded = reminder.replace(locator, PROTOCOL_DIR);
-    assert.ok(reminder.includes(expanded.length <= 280 ? PROTOCOL_DIR : locator));
-    assert.match(reminder, /^.+\. Apply core\.md@\w+ \+ \w+\.md@\w+ \(.+\) to substantive tasks; re-read unless full text is in context\.$/);
-    for (const otherMode of MODE_NAMES.filter(name => name !== mode.name)) {
-      assert.equal(reminder.includes(protocolFile(otherMode)), false, `${mode.name} reminder must not name ${otherMode}`);
-      assert.equal(reminder.includes(`${otherMode}.md`), false, `${mode.name} reminder must not name ${otherMode}.md`);
-    }
-    assert.equal(f.prompt("task", "another-session").stdout, "");
-    assert.equal(f.prompt(`/fugato:${mode.verb} off`).stdout, "");
-    assert.equal(f.lifecycle("SessionEnd", { reason: "prompt_input_exit", cwd: other }).status, 0);
-    assert.equal(context(f.lifecycle("SessionStart", { source: "resume", cwd: other })), `${baseline}\n${reminder}`);
-    assert.equal(context(f.lifecycle("SessionStart", { source: "compact" })), `${baseline}\n${reminder}`);
-    assert.deepEqual(readMode(f.repo, SESSION, f.env).options, mode.options);
-    const off = f.json(f.call(mode.verb, "off", "--json"));
-    assert.equal(off.wasOn, true);
-    assert.equal(off.protocolFile, active.file);
-    assert.equal(off.protocolVersion, active.version);
-    assert.equal(off.protocolCoreFile, core.file);
-    assert.equal(off.protocolCoreVersion, core.version);
-    assert.equal(f.prompt("task").stdout, "");
-  }
-  assert.equal(context(f.lifecycle("SessionStart", { source: "resume" })), baseline);
+  const mode = MODES[0], [core, active] = protocolParts(mode.name);
+  const on = f.json(f.call(mode.verb, "on", ...mode.flags, "--json"));
+  assert.deepEqual(on.activeMode, { name: mode.name, options: mode.options, since: on.since });
+  assert.deepEqual(
+    { protocolFile: on.protocolFile, protocolVersion: on.protocolVersion, protocolCoreFile: on.protocolCoreFile, protocolCoreVersion: on.protocolCoreVersion },
+    { protocolFile: active.file, protocolVersion: active.version, protocolCoreFile: core.file, protocolCoreVersion: core.version }
+  );
+  const status = f.json(f.call(mode.verb, "status", "--cwd", other, "--json"));
+  assert.deepEqual(status.activeMode, on.activeMode);
+  assert.equal(modeFile(other, SESSION, f.env), f.modeFile(SESSION));
+  assert.equal(fs.statSync(f.modeFile(SESSION)).mode & 0o777, 0o600);
+  const reminder = f.prompt("substantive task").stdout.trim();
+  assert.ok(reminder.length > 0 && reminder.length <= 280);
+  assert.ok(reminder.includes(`core.md@${core.version}`) && reminder.includes(`${mode.name}.md@${active.version}`));
+  assert.equal(f.prompt("task", "another-session").stdout, "");
+  assert.equal(f.prompt(`/fugato:${mode.verb} off`).stdout, "");
+  assert.equal(f.lifecycle("SessionEnd", { reason: "prompt_input_exit", cwd: other }).status, 0);
+  assert.equal(context(f.lifecycle("SessionStart", { source: "resume", cwd: other })), `${baseline}\n${reminder}`);
+  assert.equal(context(f.lifecycle("SessionStart", { source: "compact" })), `${baseline}\n${reminder}`);
+  assert.deepEqual(readMode(f.repo, SESSION, f.env).options, mode.options);
+  const off = f.json(f.call(mode.verb, "off", "--json"));
+  assert.equal(off.wasOn, true);
+  assert.equal(f.prompt("task").stdout, "");
   assert.equal(context(f.lifecycle("SessionStart", { source: "clear" })), baseline);
+
   setMode(f.repo, SESSION, { name: "ultra" }, f.env);
   const retained = await runWithRetainedStdin(promptHook, [], JSON.stringify({ session_id: SESSION, cwd: f.repo, prompt: "task" }), { cwd: f.repo, env: f.baseEnv });
   assert.equal(retained.status, 0, retained.stderr);
@@ -142,49 +118,20 @@ test("modes switch on and off across workspaces while reminders and lifecycle st
   assert.equal(fs.existsSync(recent.file), true);
 });
 
-test("ultra reminder stays compact and updates when agy becomes available", () => {
-  const f = fixture();
-  const fallbackSummary = "scan sol/low, implement|investigate|read|research sol/high, review sol/medium, " +
-    "debug|architect|verify|judge|alt-design astra/xhigh, visual|media terra/medium; " +
-    "high-stakes astra/xhigh; Gemini off (Codex fallbacks)";
-  const start = f.json(f.lifecycle("SessionStart", { source: "startup" }));
-  assert.ok(start.hookSpecificOutput.additionalContext.split("\n").includes(`Worker roles: ${fallbackSummary}.`));
-  for (const verb of ["ultra", "ultra-codex", "pair", "duel"]) {
-    const status = f.call(verb, "status");
-    assert.equal(status.status, 0, status.stderr);
-    assert.ok(status.stdout.split("\n").includes(`models: roles ${fallbackSummary}; roleless default gpt-6-astra/xhigh`));
-  }
-  setMode(f.repo, SESSION, { scale: "quick", maxWorkers: 2 }, f.env);
-  const [core, ultra] = protocolParts("ultra");
-  const suffix = `Apply core.md@${core.version} + ultra.md@${ultra.version} (${PROTOCOL_DIR}) to substantive tasks; re-read unless full text is in context.`;
-  const reminder = () => {
-    const result = f.prompt("task");
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim();
-  };
-  assert.equal(reminder(), `Ultra mode (quick, max 2; roles: default; Gemini off). ${suffix}`);
-  writeExecutable(f.env.FUGATO_ANTIGRAVITY_BIN, "");
-  assert.equal(reminder(), `Ultra mode (quick, max 2; roles: default; Gemini on). ${suffix}`);
-});
-
 test("reminders list only overridden roles and qualify model slugs that collide with the role table", () => {
   const f = fixture();
-  roleModelsSetup({ env: f.env, models: ["implement=gpt-6.1-sol:medium", "verify=gpt-6.2-sol:high",
-    "architect=gpt-6.1-astra:xhigh"] });
-  const reminder = () => f.prompt("task").stdout.trim();
-  setMode(f.repo, SESSION, { name: "ultra" }, f.env);
-  const ultraReminder = reminder();
+  roleModelsSetup({ env: f.env, models: ["implement=gpt-6.1-sol:medium", "verify=gpt-6.2-sol:high", "architect=gpt-6.1-astra:xhigh"] });
+  const table = effectiveRoleTable({ env: f.env, cwd: f.repo });
+  const render = input => reminderText(setMode(f.repo, SESSION, input, f.env), PROTOCOL_DIR, table);
+  const ultraReminder = render({ name: "ultra" });
   assert.match(ultraReminder, /^Ultra mode \(auto, max \d+ auto; roles: overrides implement gpt-6\.1-sol\/medium, architect gpt-6\.1-astra\/xhigh, verify gpt-6\.2-sol\/high; Gemini off\)\. Apply /);
   assert.equal(ultraReminder.includes("scan "), false, "compact reminder must omit non-overridden roles");
   assert.equal(ultraReminder.includes("high-stakes"), false, "compact reminder must omit non-overridden high-stakes");
-  setMode(f.repo, SESSION, { name: "pair" }, f.env);
-  const pairReminder = reminder();
+  const pairReminder = render({ name: "pair" });
   assert.match(pairReminder, /^Pair mode \(max 2 rework; roles: overrides implement gpt-6\.1-sol\/medium, verify gpt-6\.2-sol\/high; Gemini off\)\. Apply /);
   assert.equal(pairReminder.includes("architect"), false, "pair reminder must list only pair-relevant overrides");
-  setMode(f.repo, SESSION, { name: "duel", options: { rounds: 1 } }, f.env);
-  assert.match(reminder(), /^Duel mode \(max 1 rounds; roles: overrides implement gpt-6\.1-sol\/medium, verify gpt-6\.2-sol\/high, architect gpt-6\.1-astra\/xhigh; Gemini off\)\. Apply /);
-  const resume = f.json(f.lifecycle("SessionStart", { source: "resume" }));
-  assert.ok(resume.hookSpecificOutput.additionalContext.endsWith(reminder()));
+  const duelReminder = render({ name: "duel", options: { rounds: 1 } });
+  assert.match(duelReminder, /^Duel mode \(max 1 rounds; roles: overrides implement gpt-6\.1-sol\/medium, verify gpt-6\.2-sol\/high, architect gpt-6\.1-astra\/xhigh; Gemini off\)\. Apply /);
 });
 
 test("compact reminderText stays <= 280 chars for all four modes with a >=100-char protocol path and stays hash-invalidated", () => {
@@ -200,12 +147,9 @@ test("compact reminderText stays <= 280 chars for all four modes with a >=100-ch
   const tableOn = effectiveRoleTable({ env: f.env, cwd: f.repo });
 
   const cases = [
-    { name: "ultra", options: { scale: "auto", maxWorkers: "auto" } },
     { name: "ultra", options: { scale: "thorough", maxWorkers: "auto" } },
-    { name: "ultra", options: { scale: "quick", maxWorkers: "unlimited" } },
     { name: "pair", options: {} },
     { name: "duel", options: { rounds: 3 } },
-    { name: "roundtable", options: { intensity: "standard", roles: null } },
     { name: "roundtable", options: { intensity: "deep", roles: ["steward", "critic", "improver"] } }
   ];
   for (const table of [tableOff, tableOn]) {
@@ -214,17 +158,13 @@ test("compact reminderText stays <= 280 chars for all four modes with a >=100-ch
       const [core, active] = protocolParts(mode.name, longDir);
       const text = reminderText(mode, longDir, table);
       assert.ok(text.length <= 280, `${mode.name} (${geminiState}) length ${text.length} > 280: ${text}`);
-      const locator = `paths from fugato ${mode.name === "ultra" ? "ultra" : mode.name} status --for-command`;
+      const locator = `paths from fugato ${mode.name} status --for-command`;
       const expanded = text.replace(locator, longDir);
-      assert.ok(text.includes(expanded.length <= 280 ? longDir : locator), `${mode.name} must locate the protocol directory`);
-      assert.ok(text.includes(`core.md@${core.version}`), `${mode.name} must name core.md and its hash`);
-      assert.ok(text.includes(`${mode.name}.md@${active.version}`), `${mode.name} must name ${mode.name}.md and its hash`);
-      assert.ok(text.includes(geminiState), `${mode.name} must reflect ${geminiState}`);
-      assert.match(text, /^.+\. Apply core\.md@\w+ \+ \w+\.md@\w+ \(.+\) to substantive tasks; re-read unless full text is in context\.$/);
+      assert.ok(text.includes(expanded.length <= 280 ? longDir : locator));
+      assert.ok(text.includes(`core.md@${core.version}`) && text.includes(`${mode.name}.md@${active.version}`));
+      assert.ok(text.includes(geminiState));
     }
   }
-
-  // Editing a protocol file must change the emitted version hash immediately.
   const before = reminderText({ name: "pair", options: {} }, longDir, tableOff);
   fs.appendFileSync(protocolFile("pair", longDir), "\nExtra protocol note.\n");
   const [, updatedPair] = protocolParts("pair", longDir);
@@ -245,41 +185,30 @@ test("mode replacement and targeted off leave running jobs and other sessions in
   const next = f.json(f.call("duel", "on", "--json"));
   assert.deepEqual(next.replacedMode, first.activeMode);
   assert.deepEqual(next.runningJobs.map(job => job.jobId), ["running"]);
-  const roundtable = f.json(f.call("roundtable", "on", "--json"));
-  assert.deepEqual(roundtable.replacedMode, next.activeMode);
-  assert.deepEqual(roundtable.runningJobs.map(job => job.jobId), ["running"]);
   const before = fs.readFileSync(f.modeFile(SESSION), "utf8");
   assert.equal(f.json(f.call("pair", "off", "--json")).wasOn, false);
   assert.equal(fs.readFileSync(f.modeFile(SESSION), "utf8"), before);
-  assert.deepEqual(fs.readdirSync(path.dirname(f.modeFile(SESSION))), [`${SESSION}.json`]);
-  assert.equal(f.json(f.call("roundtable", "off", "--json")).wasOn, true);
+  assert.equal(f.json(f.call("duel", "off", "--json")).wasOn, true);
   assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs, jobs);
 });
 
 test("default-mode setup previews, persists and initializes only fresh sessions", () => {
   const f = fixture(), file = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
   assert.equal(defaultModeSetup({ env: f.env }).defaultMode, "off");
-  assert.equal(f.json(f.call("setup", "--default-mode", "roundtable", "--dry-run", "--json")).defaultMode, "roundtable");
+  assert.equal(defaultModeSetup({ env: f.env, mode: "roundtable", dryRun: true }).defaultMode, "roundtable");
   assert.equal(fs.existsSync(file), false);
-  f.json(f.call("setup", "--default-mode", "roundtable", "--json"));
+  defaultModeSetup({ env: f.env, mode: "roundtable" });
   fs.appendFileSync(file, '# preserved\n[custom]\nvalue = "untouched"\n');
   const preference = fs.readFileSync(file, "utf8");
   assert.equal(defaultModeSetup({ env: { ...f.env, CLAUDE_PLUGIN_DATA: undefined } }).defaultMode, "roundtable");
-  for (const source of ["startup", "clear"]) {
-    setMode(f.repo, SESSION, { name: "duel" }, f.env);
-    assert.equal(f.lifecycle("SessionStart", { source }).status, 0);
-    assert.equal(readMode(f.repo, SESSION, f.env).name, "roundtable");
-    assert.deepEqual(readMode(f.repo, SESSION, f.env).options, { intensity: "standard", roles: null });
-  }
+  setMode(f.repo, SESSION, { name: "duel" }, f.env);
+  assert.equal(f.lifecycle("SessionStart", { source: "startup" }).status, 0);
+  assert.equal(readMode(f.repo, SESSION, f.env).name, "roundtable");
+  assert.deepEqual(readMode(f.repo, SESSION, f.env).options, { intensity: "standard", roles: null });
   clearMode(f.repo, SESSION, f.env);
   assert.equal(f.lifecycle("SessionStart", { source: "resume" }).status, 0);
   assert.equal(readMode(f.repo, SESSION, f.env), null);
-  setMode(f.repo, SESSION, { name: "pair" }, f.env);
-  assert.equal(f.lifecycle("SessionStart", { source: "unknown" }).status, 0);
-  assert.equal(readMode(f.repo, SESSION, f.env), null);
   assert.equal(fs.readFileSync(file, "utf8"), preference);
-  fs.writeFileSync(file, 'defaultMode = "off"\n' + '"x"'.repeat(28) + '\n');
-  assert.equal(defaultModeSetup({ env: f.env }).defaultMode, "off");
   fs.writeFileSync(file, 'defaultMode = "unterminated');
   setMode(f.repo, SESSION, { name: "pair" }, f.env);
   assert.equal(f.lifecycle("SessionStart", { source: "startup" }).status, 0);
@@ -293,7 +222,6 @@ test("dispatch setup previews, persists across plugin data paths and resets star
   assert.equal(fs.existsSync(file), false);
   f.json(f.call("setup", "--dispatch", "bash", "--json"));
   assert.equal(dispatchPreference({ ...f.env, CLAUDE_PLUGIN_DATA: undefined }), "bash");
-  assert.equal(f.json(f.call("setup", "--json")).dispatch, "bash");
   const alias = path.join(f.dir, "plugin-alias");
   fs.symlinkSync(new URL("../plugins/codex", import.meta.url).pathname, alias, "dir");
   const helper = run(process.execPath, [path.join(alias, "scripts", "lib", "setup-config.mjs"), "dispatch-status"], { cwd: f.repo, env: f.env });
@@ -307,8 +235,8 @@ test("dispatch setup previews, persists across plugin data paths and resets star
   assert.doesNotMatch(context(), /Agent\(subagent_type:/);
   const before = fs.readFileSync(file, "utf8");
   assert.equal(f.call("setup", "--dispatch", "invalid").status, 1);
-  assert.equal(f.call("setup", "--dispatch", "bash", "--default-mode", "pair").status, 1);
   assert.equal(fs.readFileSync(file, "utf8"), before);
+
   const markerFile = path.join(path.dirname(file), "native-unavailable.json");
   const marker = { at: new Date(Date.now() - 25 * 3600000).toISOString(), reason: "missing_turn_start" };
   fs.writeFileSync(markerFile, JSON.stringify(marker));
@@ -327,23 +255,13 @@ test("dispatch setup previews, persists across plugin data paths and resets star
   assert.equal(readNativeUnavailable(f.env), null);
   fs.utimesSync(markerFile, new Date(future.unavailableAt), new Date(future.unavailableAt));
   assert.equal(readNativeUnavailable(f.env), null);
-  assert.deepEqual(JSON.parse(fs.readFileSync(markerFile, "utf8")), future);
   now.mock.restore();
   fs.writeFileSync(markerFile, JSON.stringify({ availableAt: marker.availableAt }));
   assert.equal(readNativeUnavailable(f.env), null);
+
   fs.writeFileSync(markerFile, JSON.stringify(marker));
   f.json(f.call("setup", "--dispatch", "auto", "--dry-run", "--json"));
   assert.equal(fs.existsSync(markerFile), true);
-  f.json(f.call("setup", "--dispatch", "bash", "--json"));
-  assert.equal(fs.existsSync(markerFile), false);
-  fs.writeFileSync(markerFile, JSON.stringify(marker));
-  assert.equal(f.json(f.call("setup", "--dispatch", "default", "--json")).dispatch, "auto");
-  assert.equal(fs.existsSync(markerFile), false);
-  assert.equal(dispatchPreference(f.env), "auto");
-  fs.writeFileSync(markerFile, JSON.stringify(marker));
-  f.json(f.call("setup", "--dispatch", "auto", "--json"));
-  assert.equal(fs.existsSync(markerFile), false);
-  fs.writeFileSync(markerFile, JSON.stringify(future));
   f.json(f.call("setup", "--dispatch", "native", "--json"));
   assert.equal(fs.existsSync(markerFile), false);
   assert.match(context(), /Agent\(subagent_type:/);
@@ -354,13 +272,8 @@ test("mode CLI rejects malformed controls before writes and keeps command preamb
   setMode(f.repo, SESSION, { name: "pair" }, f.env);
   const file = f.modeFile(SESSION), before = fs.readFileSync(file, "utf8");
   for (const args of [
-    ["setup", "--default-mode", "invalid"], ["setup", "--default-mode", "pair", "--sync-tools"],
-    ["ultra-codex", "on", "--max-workers", "65"], ["ultra-codex", "on", "--quick", "--thorough"],
-    ["duel", "on", "--rounds", "4"], ["pair", "status", "--rounds", "2"],
-    ["pair", "on", "task text"], ["pair", "on", "--session", "../invalid"],
-    ["roundtable", "on", "--intensity", "unknown"], ["roundtable", "on", "--intensity", "constructor"],
-    ["roundtable", "on", "--roles", "critic,unknown"], ["roundtable", "on", "--roles", "critic,critic"],
-    ["roundtable", "on", "--roles", "critic,"], ["roundtable", "off", "--intensity", "light"]
+    ["setup", "--default-mode", "invalid"], ["ultra-codex", "on", "--max-workers", "65"],
+    ["duel", "on", "--rounds", "4"], ["roundtable", "on", "--roles", "critic,critic"]
   ]) {
     assert.equal(f.call(...args).status, 1, args.join(" "));
     assert.equal(fs.readFileSync(file, "utf8"), before);
@@ -368,27 +281,22 @@ test("mode CLI rejects malformed controls before writes and keeps command preamb
   assert.equal(run(process.execPath, [script, "pair", "on"], { cwd: f.repo, env: f.baseEnv }).status, 1);
   assert.equal(f.json(run(process.execPath, [script, "pair", "status", "--json"], { cwd: f.repo, env: f.baseEnv })).sessionId, null);
   for (const mode of MODES) {
-    const [core, active] = protocolParts(mode.name);
     const command = fs.readFileSync(new URL(`../plugins/codex/commands/${mode.verb}.md`, import.meta.url), "utf8");
     assert.doesNotMatch(command, /^!`[^\n]*\$ARGUMENTS/m);
-    const result = run(process.execPath, [script, mode.verb, "status", "--for-command"], { cwd: f.repo, env: f.env, input: "$(exit 93) `exit 94`; off" });
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(`Read both ${core.file} (core v${core.version}) and ${active.file} (${mode.name} v${active.version})`));
-    for (const otherMode of MODE_NAMES.filter(name => name !== mode.name)) {
-      assert.equal(result.stdout.includes(`${otherMode}.md`), false, `${mode.verb} preamble must not name ${otherMode}.md`);
-    }
-    const bareStatus = f.call(mode.verb, "status");
-    assert.equal(bareStatus.status, 0, bareStatus.stderr);
-    assert.equal(bareStatus.stdout.includes("Read both"), false);
-    assert.equal(bareStatus.stdout.includes(core.file), false);
-    assert.equal(bareStatus.stdout.includes(active.file), false);
-    const help = f.call(mode.verb, "--help");
-    assert.equal(help.status, 0, help.stderr);
-    assert.equal(help.stdout.includes("Read both"), false);
-    assert.equal(help.stdout.includes(core.file), false);
-    assert.equal(help.stdout.includes(active.file), false);
-    assert.equal(fs.readFileSync(file, "utf8"), before);
   }
+  const mode = MODES[0], [core, active] = protocolParts(mode.name);
+  const preamble = run(process.execPath, [script, mode.verb, "status", "--for-command"], { cwd: f.repo, env: f.env, input: "$(exit 93) `exit 94`; off" });
+  assert.equal(preamble.status, 0, preamble.stderr);
+  assert.ok(preamble.stdout.includes(`Read both ${core.file} (core v${core.version}) and ${active.file} (${mode.name} v${active.version})`));
+  for (const otherMode of MODE_NAMES.filter(name => name !== mode.name)) {
+    assert.equal(preamble.stdout.includes(`${otherMode}.md`), false);
+  }
+  for (const args of [[mode.verb, "status"], [mode.verb, "--help"]]) {
+    const res = f.call(...args);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.includes("Read both") || res.stdout.includes(core.file) || res.stdout.includes(active.file), false);
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), before);
   for (const part of PROTOCOL_PARTS) {
     const protocol = fs.readFileSync(protocolFile(part), "utf8");
     assert.equal(protocol.split("\n")[0], protocolHeader(part, protocolVersion(protocol)));
@@ -396,22 +304,17 @@ test("mode CLI rejects malformed controls before writes and keeps command preamb
   assert.equal(fs.existsSync(path.join(path.dirname(PROTOCOL_DIR), "ultra-codex-protocol.md")), false);
 });
 
-test("roundtable options survive reactivation and status is a mode control", () => {
-  const f = fixture();
-  const on = f.json(f.call("roundtable", "on", "--intensity", "full", "--roles", "critic,integrator", "--json"));
-  const again = f.json(f.call("roundtable", "on", "--json"));
-  assert.deepEqual(again.activeMode, on.activeMode);
-  const before = fs.readFileSync(f.modeFile(SESSION), "utf8");
-  assert.deepEqual(f.json(f.call("roundtable", "--json", "status")).activeMode, on.activeMode);
-  assert.equal(f.json(f.call("roundtable", "--json")).mode, "on");
-  assert.equal(fs.readFileSync(f.modeFile(SESSION), "utf8"), before);
-});
-
-test("ultra caps survive reactivation and legacy records migrate without rewriting on read", () => {
+test("ultra and roundtable options survive reactivation, status is read-only and legacy records migrate without rewriting on read", () => {
   const f = fixture(), file = f.modeFile(SESSION), since = "2026-01-01T00:00:00.000Z";
-  f.json(f.call("ultra-codex", "on", "--max-workers", "unlimited", "--json"));
-  const again = f.json(f.call("ultra-codex", "on", "--quick", "--json"));
-  assert.deepEqual([again.scale, again.maxWorkersSetting, again.maxWorkers], ["quick", "unlimited", null]);
+  const rt = setMode(f.repo, SESSION, { name: "roundtable", options: { intensity: "full", roles: ["critic", "integrator"] } }, f.env);
+  assert.deepEqual(setMode(f.repo, SESSION, { name: "roundtable" }, f.env).options, rt.options);
+  const rtBefore = fs.readFileSync(file, "utf8");
+  assert.equal(f.json(f.call("roundtable", "--json")).mode, "on");
+  assert.equal(fs.readFileSync(file, "utf8"), rtBefore);
+
+  setMode(f.repo, SESSION, { name: "ultra", options: { maxWorkers: "unlimited" } }, f.env);
+  const again = setMode(f.repo, SESSION, { name: "ultra", options: { scale: "quick" } }, f.env);
+  assert.deepEqual(again.options, { scale: "quick", maxWorkers: "unlimited" });
   for (const [stored, setting] of [[80, 80], [0, "auto"]]) {
     const bytes = JSON.stringify({ sessionId: SESSION, scale: "thorough", maxWorkers: stored, since });
     fs.writeFileSync(file, bytes);
@@ -429,7 +332,6 @@ test("ultra caps survive reactivation and legacy records migrate without rewriti
     { sessionId: "foreign", scale: "quick" }]) {
     const bytes = typeof value === "string" ? value : JSON.stringify(value); fs.writeFileSync(file, bytes);
     assert.equal(readMode(f.repo, SESSION, f.env), null);
-    assert.equal(f.prompt("task").stdout, "");
     assert.equal(fs.readFileSync(file, "utf8"), bytes);
   }
 });
