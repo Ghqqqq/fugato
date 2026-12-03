@@ -228,6 +228,17 @@ test("doctor detects and gives actionable fixes for missing agy, native-unavaila
   }
   assert.deepEqual(snapshotTree(f.isolated), beforeIsolated);
 
+  // Stale broker spawn lock alone (without broker.json) and explicit missing FUGATO_ANTIGRAVITY_BIN.
+  fs.rmSync(path.join(stateDir, "broker.json"));
+  const lockAndBinReport = await runDoctor({ cwd: f.repo, offline: true, env: { ...f.env, FUGATO_ANTIGRAVITY_BIN: path.join(f.root, "missing-agy") } });
+  const lockOnly = findCheck(lockAndBinReport, "runtime.broker");
+  assert.equal(lockOnly.status, "warn");
+  assert.equal(lockOnly.code, "broker_stale_lock");
+  assert.match(lockOnly.fix, /broker-spawn|grace/i);
+  const missingConfiguredAgy = findCheck(lockAndBinReport, "antigravity.binary");
+  assert.equal(missingConfiguredAgy.code, "antigravity_binary_missing");
+  assert.match(missingConfiguredAgy.summary, /Configured FUGATO_ANTIGRAVITY_BIN/);
+
   installFakeFugatoLive(f.claudeRoot, { invalidManifest: true });
   const brokenLive = findCheck(await runDoctor({ cwd: f.repo, offline: true, env: f.env }), "plugins.fugato_live");
   assert.equal(brokenLive.status, "warn");
@@ -328,6 +339,23 @@ process.exit(1);
   const report = await runDoctor({ cwd: f.repo, offline: false, env });
   const combined = `${JSON.stringify(report)}\n${renderDoctorReport(report)}`;
   for (const secret of secrets) assert.equal(combined.includes(secret), false, `Secret leaked: ${secret}`);
+
+  // FUGATO_LIVE_PLUGIN_ROOT override and display sanitizer redaction + 32-char truncation.
+  const liveRoot = path.join(f.root, "live-root");
+  const manifest = path.join(liveRoot, ".claude-plugin", "plugin.json");
+  fs.mkdirSync(path.dirname(manifest), { recursive: true });
+  for (const [version, marker, truncated] of [
+    ["https://user:URL_SECRET_315@example.com", "URL_SECRET_315", true],
+    ['{"access_token":"DUMMY_315"}', "DUMMY_315", false],
+    ["Authorization: Basic RFVNTVk6MzE1", "RFVNTVk6MzE1", false]
+  ]) {
+    fs.writeFileSync(manifest, JSON.stringify({ name: "fugato-live", version }));
+    const live = findCheck(await runDoctor({ cwd: f.repo, offline: true, env: { ...f.env, FUGATO_LIVE_PLUGIN_ROOT: liveRoot } }), "plugins.fugato_live");
+    assert.equal(live.code, "fugato_live_ok");
+    assert.equal(live.summary.includes(marker), false, `Secret leaked: ${marker}`);
+    assert.match(live.summary, /\[REDACTED\]/);
+    if (truncated) assert.match(live.summary, /…/);
+  }
 });
 
 test("doctor CLI rejects invalid flags without mutating state and supports --args-stdin", () => {
@@ -384,7 +412,7 @@ function mockBrokerFixture(t) {
       } else if (request.id) {
         const result = request.method === "initialize"
           ? { codexCompanionHome: fs.realpathSync(f.isolated), codexCompanionRuntime: reply.mode === "stale" ? "obsolete" : request.params.codexCompanionRuntime }
-          : { account: { type: "chatgpt" } };
+          : { account: { type: "chatgpt" }, requiresOpenaiAuth: true };
         queueMicrotask(() => socket.emit("data", JSON.stringify({ id: request.id, result }) + "\n"));
       }
     };
@@ -476,10 +504,15 @@ test("online continuation requires ACP version and loadSession while offline rep
   const f = createFixture({ withAgy: false });
   installCustomAgy(f);
   f.env.DOCTOR_BANNER = "agy 1.5.16";
-  for (const [version, loadSession, supported] of [["1.5.14", false, false], ["1.5.15", true, true]]) {
+  for (const [version, loadSession, supported, code] of [
+    ["1.5.14", false, false, "antigravity_version_too_old"],
+    ["1.5.16", false, false, "antigravity_load_session_unavailable"],
+    ["1.5.15", true, true, "antigravity_binary_ok"]
+  ]) {
     f.env.DOCTOR_RESPONSE = JSON.stringify({ result: { protocolVersion: 1, agentInfo: { version }, agentCapabilities: { loadSession } } });
     const binary = findCheck(await runDoctor({ cwd: f.repo, env: f.env, offline: false }), "antigravity.binary");
     assert.equal(binary.status, supported ? "pass" : "warn");
+    assert.equal(binary.code, code);
     assert.equal(binary.summary.includes("continuation supported"), supported);
   }
   const offline = findCheck(await runDoctor({ cwd: f.repo, env: f.env, offline: true }), "antigravity.binary");

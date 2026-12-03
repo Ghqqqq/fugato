@@ -159,16 +159,19 @@ test("journal validation is read-only and passed close preserves state until ver
   const f = fixture(), runId = f.start(), job = linked(f, runId);
   assert.equal(finishJournalJob(job, { status: "completed", summary: "Synthetic retained report" }, f.env), true);
   const before = snapshot(f.stateRoot);
-  const expected = validateRun(f.cwd, SESSION, runId, f.env);
+  const checked = f.journal(["validate"]);
+  assert.equal(checked.status, 2, checked.stderr);
+  const expected = JSON.parse(checked.stdout);
   assert.equal(expected.ok, false);
   assert.deepEqual(expected.issues.map(issue => issue.kind), ["no_verdict", "unchecked_criterion"]);
   assert.equal(expected.issues[0].jobId, job.id);
   assert.equal(expected.issues[1].criterion, "Recover after compaction");
-  assert.throws(() => closeRun(f.cwd, SESSION, { judgment: "passed", summary: "Premature" }, runId, f.env),
-    error => error.code === "RUN_HAS_OPEN_ISSUES" && JSON.stringify(error.validation) === JSON.stringify(expected));
+  const refused = f.journal(["close"], { judgment: "passed", summary: "Premature" });
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.deepEqual(JSON.parse(refused.stdout), expected);
   assert.deepEqual(snapshot(f.stateRoot), before, "validation and refused close preserve the journal and active pointer");
   addEntry(f.cwd, SESSION, "verdict", verdict(job.id), runId, f.env);
-  assert.deepEqual(validateRun(f.cwd, SESSION, runId, f.env), { runId, ok: true, issues: [] });
+  assert.deepEqual(json(f.journal(["validate"])), { runId, ok: true, issues: [] });
 
   const rework = linked(f, runId, "job-rework"), replacement = linked(f, runId, "job-replacement");
   for (const next of [rework, replacement]) assert.equal(finishJournalJob(next, { status: "completed" }, f.env), true);
@@ -407,7 +410,7 @@ test("session run selection spans workspaces and recovers across sessions withou
 
   const resumedSession = "resumed-session", resumedPointer = path.join(f.sessions, `${resumedSession}.json`);
   const beforeUse = snapshot(f.runs);
-  assert.deepEqual(useRun(other, resumedSession, recoveredRun, f.env), { runId: recoveredRun });
+  assert.deepEqual(json(call(["journal", "use", recoveredRun], undefined, resumedSession)), { runId: recoveredRun });
   assert.deepEqual(JSON.parse(fs.readFileSync(resumedPointer)), { runId: recoveredRun, stateDir: f.state });
   assert.equal(fs.statSync(resumedPointer).mode & 0o777, 0o600);
   assert.deepEqual(snapshot(f.runs), beforeUse, "adoption only changes the session pointer");
@@ -965,4 +968,32 @@ test("codex-companion task dispatch links under one journal lock so interleaved 
   assert.ok(rows.some(row => row.type === "job_started" && row.jobId === report.jobId));
   assert.ok(rows.some(row => row.type === "job_finished" && row.jobId === report.jobId));
   assert.equal(rows.some(row => row.type === "run_closed"), false);
+});
+
+test("a post-link persistence failure rolls back dispatch and records the rejected job as failed in its run journal", () => {
+  const f = fixture(); initGitRepo(f.cwd);
+  const runId = f.start("Fail persistence after linking", []), fault = path.join(f.root, "postlink-fault.cjs");
+  fs.writeFileSync(fault, `const fs = require('node:fs'), write = fs.writeFileSync;
+let armedJob, thrown = false;
+fs.writeFileSync = function(file, data, ...args) {
+  if (typeof file === 'number' && typeof data === 'string') {
+    try { const row = JSON.parse(data); if (row.type === 'job_started') armedJob = row.jobId; } catch {}
+  }
+  if (armedJob && !thrown && typeof file === 'string' && require('node:path').basename(file).startsWith('.state.json.')) {
+    thrown = true;
+    const error = new Error('Injected post-link index failure'); error.code = 'EIO'; throw error;
+  }
+  return write.call(this, file, data, ...args);
+};
+require('node:module').syncBuiltinESMExports();\n`);
+  const rejected = f.call(["task", "--fresh", "--run", runId, "--direct", "--sandbox", "read-only"], "Must not launch after persistence fails.", {
+    NODE_OPTIONS: [f.env.NODE_OPTIONS, `--require=${fault}`].filter(Boolean).join(" ")
+  });
+  assert.equal(rejected.status, 1, rejected.stderr + rejected.stdout);
+  const errReport = JSON.parse(rejected.stdout.trimEnd().split("\n").filter(line => line.startsWith("{")).at(-1));
+  assert.match(errReport.summary, new RegExp(`Journal ${runId} recorded the rejected dispatch as failed\\.`));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.state, "state.json"), "utf8")).jobs, []);
+  const finish = f.rows(runId).find(row => row.type === "job_finished");
+  assert.equal(finish?.status, "failed");
+  assert.match(JSON.parse(fs.readFileSync(path.join(f.runs, runId, finish.report), "utf8")).summary, /Dispatch rejected before worker launch/);
 });

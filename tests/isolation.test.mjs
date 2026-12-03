@@ -59,6 +59,10 @@ test('exact resume blocks only an active turn on its own thread', () => {
   seedActive(threadId);
   const blocked = run(process.execPath, [script, 'task', '--thread', threadId, 'follow up'], {cwd: f.repo, env: f.env});
   assert.notEqual(blocked.status, 0);
+  const unrecorded = run(process.execPath, [script, 'task', '--thread', 'unrecorded-thread', 'follow up'], {cwd: f.repo, env: f.env});
+  assert.equal(unrecorded.status, 2);
+  const blockedReport = JSON.parse(unrecorded.stdout);
+  assert.deepEqual([blockedReport.status, blockedReport.blockers[0].code], ['blocked', 'thread_settings_unknown']);
 });
 
 for (const disableBroker of [true, false]) {

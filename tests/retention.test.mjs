@@ -11,6 +11,7 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { listJobs, resolveStateDir, resolveStateRoot, updateState } from "../plugins/codex/scripts/lib/state.mjs";
 import { resolveCodexRuntimeIdentity } from "../plugins/codex/scripts/lib/codex-home.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { readAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { resolveSessionMarkersRoot, writeSessionMarker } from "../plugins/codex/scripts/lib/session-markers.mjs";
 import { resolveRetentionDays, planRetention, applyRetention, applyRetentionWithBroker, runAutomaticRetention, reconcileAutomaticTask } from "../plugins/codex/scripts/lib/retention.mjs";
 import { inertIndexlessWorkspace } from "../plugins/codex/scripts/lib/indexless-state.mjs";
@@ -554,6 +555,26 @@ test("automatic cleanup persists its report, serializes overlapping runs and wai
   const beforeBounded = fs.readFileSync(boundedJob.file, "utf8");
   assert.equal(await withEnv(g.env, () => reconcileAutomaticTask(boundedJob.file, g.now, Date.now() - 1)), false);
   assert.equal(fs.readFileSync(boundedJob.file, "utf8"), beforeBounded);
+
+  // Reaching an explicit deadline aborts and closes even an uninitialized client.
+  let fireTimeout, closed = 0, aborted = false;
+  const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
+  const timeoutMock = t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (!fireTimeout) { fireTimeout = fn; return { fake: true }; }
+    return realSetTimeout(fn, ms, ...args);
+  });
+  const clearMock = t.mock.method(globalThis, "clearTimeout", handle => { if (!handle?.fake) realClearTimeout(handle); });
+  const connectMock = t.mock.method(CodexAppServerClient, "connect", (_cwd, opts) => new Promise((_resolve, reject) => {
+    const candidate = { close: async () => { closed++; reject(new Error("closed at deadline")); } };
+    opts.onClient?.(candidate);
+    opts.signal?.addEventListener("abort", () => { aborted = true; });
+    fireTimeout();
+  }));
+  try {
+    await assert.rejects(() => readAppServerTurn(g.cwd, { threadId: "thr_hung", turnId: "turn_hung" }, { env: g.env, deadline: Date.now() + 60000 }), /closed at deadline/);
+    assert.equal(aborted, true);
+    assert.ok(closed >= 1);
+  } finally { timeoutMock.mock.restore(); clearMock.mock.restore(); connectMock.mock.restore(); }
 });
 
 test("retention removes deleted-job markers and bounded maintenance removes only safe orphan markers", async () => {

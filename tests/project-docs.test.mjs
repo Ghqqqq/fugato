@@ -33,10 +33,13 @@ test("project documentation preferences preserve custom settings and apply befor
   assert.match(fs.readFileSync(config, "utf8"), /^"project_doc_fallback_filenames" = \["CLAUDE.md"\]/);
   assert.deepEqual(ensureProjectDocs({ env: f.env }).changedFiles, []);
   assert.equal(fs.readdirSync(path.dirname(config)).filter(name => name.startsWith("config.toml.backup-")).length, 1);
-  projectDocsSetup({ mode: "agents-only", env: f.env });
+  assert.equal(f.call("setup", "--project-docs", "agents-only", "--json").projectDocs.projectDocs, "agents-only");
   assert.deepEqual(ensureProjectDocs({ env: f.env }).fallbackFilenames, []);
   assert.doesNotMatch(fs.readFileSync(config, "utf8"), /project_doc_fallback_filenames/);
-  projectDocsSetup({ mode: "claude-md", env: f.env });
+  const mixed = run(process.execPath, [script, "setup", "--project-docs", "claude-md", "--sync-tools"], { cwd: f.repo, env: f.env });
+  assert.equal(mixed.status, 1);
+  assert.match(mixed.stderr, /Run --project-docs separately/);
+  assert.equal(f.call("setup", "--project-docs", "claude-md", "--json").projectDocs.projectDocs, "claude-md");
   fs.writeFileSync(config, 'model = "gpt-6-astra"\n');
   put(path.join(f.repo, "CLAUDE.md"), "PROJECT_RULE");
   f.call("task", "--json", "investigate");

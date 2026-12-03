@@ -26,7 +26,7 @@ test("persona mappings preview, save, report field sources and reset independent
   defaultModeSetup({ env: f.env, mode: "roundtable" });
   fs.appendFileSync(file, '# keep\n[custom]\nvalue = "untouched"\n');
   const before = fs.readFileSync(file, "utf8");
-  const saved = personaModelsSetup({ env: f.env, models });
+  const saved = json(f.call("setup", "--persona-model", models[0], "--persona-model", models[1], "--json"));
   assert.equal(fs.readFileSync(saved.backups[0], "utf8"), before);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(fs.statSync(saved.backups[0]).mode & 0o777, 0o600);
@@ -59,6 +59,10 @@ test("persona mapping batches reject invalid ids, models, efforts and duplicates
     assert.throws(() => personaModelsSetup({ env: f.env, models }), models.join(" "));
     assert.deepEqual(snapshot(f.dir), before);
   }
+  const mixed = f.call("setup", "--persona-model", "critic=model", "--default-mode", "roundtable");
+  assert.equal(mixed.status, 1);
+  assert.match(mixed.stderr, /Run --persona-model separately/);
+  assert.deepEqual(snapshot(f.dir), before);
 });
 
 test("persona summaries report the source of the seat's model independently of role effort", () => {

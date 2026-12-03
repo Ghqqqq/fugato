@@ -192,6 +192,7 @@ test("task --continue resumes the job's thread with its recorded authorization a
 
   // Older runtimes reject config then dynamicTools; unrelated serde errors fail immediately without retry.
   const fallback = fixture("task-ok", { mutable: true }), binary = path.join(fallback.dir, "codex");
+  fs.writeFileSync(path.join(fallback.repo, "CLAUDE.md"), "PROJECT_RULE\n");
   fs.writeFileSync(binary, fs.readFileSync(binary, "utf8").replace('case "thread/start": {', `case "thread/start": {
     state.startRegistrations = [...(state.startRegistrations || []), [Boolean(message.params.config), Boolean(message.params.dynamicTools)]];
     saveState(state);
@@ -202,6 +203,9 @@ test("task --continue resumes the job's thread with its recorded authorization a
   const compatible = fallback.call("task", "--follow", "--report", "--json", "--effort", "high", "compatibility fallback");
   assert.deepEqual({ exit: compatible.status, registrations: fallback.state().startRegistrations },
     { exit: 0, registrations: [[true, false], [false, true], [false, false]] });
+  const review = fallback.call("review", "--scope", "working-tree", "--json");
+  assert.deepEqual({ exit: review.status, registrations: fallback.state().startRegistrations.slice(3) },
+    { exit: 0, registrations: [[true, false], [false, false]] });
 
   const originalError = "unknown field `serviceName`, expected one of `cwd`, `model`, `config`, `dynamicTools`";
   const unrelated = fixture("task-ok", { mutable: true }), unrelatedBinary = path.join(unrelated.dir, "codex");

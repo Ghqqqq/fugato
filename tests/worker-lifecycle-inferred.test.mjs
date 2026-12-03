@@ -168,6 +168,17 @@ test("inferred final answers confirm the exact turn or remain recoverable by nam
   assert.equal(subFirst.status, "completed");
   assert.equal(storedJob(subagent, subFirst.jobId).result.inferredCompletion, true);
   assert.equal(subagent.requests().filter(r => r.method === "thread/read").length, 1);
+
+  // Unreadable history during confirmation keeps the inferred answer eligible for exact-turn recovery.
+  const unreadable = fixture("inferred-final:unreadable");
+  unreadable.env.CODEX_COMPANION_INFERRED_RECHECK_MS = "3600000";
+  const unconfirmed = direct(unreadable.call("task", "--fresh", "--direct", "--quiet", "fixture"));
+  const unreadableJob = storedJob(unreadable, unconfirmed.jobId);
+  assert.equal(unconfirmed.status, "completed");
+  assert.equal(unreadableJob.result.inferredCompletion, true);
+  assert.equal(unreadableJob.result.turnEnded, false);
+  assert.equal(unreadableJob.result.turnStatus, null);
+  assert.equal(unresolvedTask(unreadableJob), true);
 });
 
 test("direct mode validates incompatible options before creating state", () => {

@@ -104,6 +104,33 @@ test("mirror copies only the user's always-allowed apps, idempotently and withou
     assert.deepEqual(computerUseSetup({ env, approval: "ask" }).allowed, [{ app: "com.local.Explicit", source: "explicit" }]);
     assert.equal(readTomlField(fs.readFileSync(preference, "utf8"), ["computer_use_mirrored_pending_apps"]), undefined);
   }
+  // Task startup retries a transient mirror error; persistent failure warns and keeps prior grants.
+  for (const persistent of [false, true]) {
+    const interrupted = fixture(), env = interrupted.env;
+    const preference = path.join(env.CODEX_COMPANION_HOME, "duet", "config.toml");
+    const source = path.join(interrupted.userDir, "config.toml");
+    fs.writeFileSync(source, '[apps]\nallowed = []\n');
+    computerUseSetup({ env, allow: ["com.local.Explicit"] });
+    const previous = fs.readFileSync(interrupted.isolatedFile, "utf8");
+    fs.writeFileSync(source, USER_FILE);
+    const preload = path.join(interrupted.dir, "mirror-fault.cjs");
+    fs.writeFileSync(preload, `const fs = require('node:fs');
+const rename = fs.renameSync, files = ${JSON.stringify([preference, interrupted.isolatedFile])};
+let commits = 0;
+fs.renameSync = (from, to) => {
+  if (files.includes(to) && (${persistent ? "to === files[1]" : "++commits === 3"})) throw Object.assign(new Error('Injected mirror write failure'), { code: 'EIO' });
+  return rename(from, to);
+};\n`);
+    const result = run(process.execPath, [script, "task", "--json", "--report", "inspect"], {
+      cwd: interrupted.repo, env: { ...env, NODE_OPTIONS: [env.NODE_OPTIONS, `--require=${preload}`].filter(Boolean).join(" ") }
+    });
+    assert.equal(interrupted.json(result).status, "completed");
+    if (persistent) assert.match(result.stderr, /Computer Use approval preference not applied: Injected mirror write failure/);
+    const seen = readTomlField(interrupted.state().lastTurnStart.computerUse.global, ["apps", "allowed"]);
+    assert.deepEqual(seen, persistent ? ["com.local.Explicit"] : ["com.local.Explicit", "com.google.Chrome", "com.apple.finder"]);
+    if (persistent) assert.equal(fs.readFileSync(interrupted.isolatedFile, "utf8"), previous);
+    else assert.equal(readTomlField(fs.readFileSync(preference, "utf8"), ["computer_use_mirrored_pending_apps"]), undefined);
+  }
 });
 
 test("ask stops mirroring and removes mirrored apps; allow/revoke/list/dry-run behave through unit and CLI", () => {

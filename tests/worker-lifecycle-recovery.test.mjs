@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { lifecycleHarness } from './fake-codex-fixture.mjs';
 import { unresolvedTask, resolveJobFile } from '../plugins/codex/scripts/lib/state.mjs';
 import { buildSingleJobSnapshot, buildStatusSnapshot, isDeadReviewWrapper, reconcileDeadReviewWrapper } from '../plugins/codex/scripts/lib/job-control.mjs';
+import { reconcileLostTurn } from '../plugins/codex/scripts/codex-companion.mjs';
 const {
   fs, path, makeTempDir, resolveStateDir, run, resolveIsolatedCodexHome, writeJobFile, upsertJob, readJobFile, JobRuntime, renewLease, markOwnerAttachment, adoptJob, ownershipNotice, answerQuestion, spawnOwned, script, alive, fixture, json, directLines, direct, waitUntil
 } = await lifecycleHarness();
@@ -231,22 +232,40 @@ test("definitive spawn failure settles immediately while an ambiguous handshake 
   }
 });
 
-test("implicit cancel interrupts the exact turn when its wrapper dies before stop acceptance", () => {
-  const f = fixture("lost-turn:inProgress");
-  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
-  const now = Math.floor(Date.now() / 1000);
-  fs.writeFileSync(path.join(f.dir, "fake-codex-state.json"), JSON.stringify({ appServerStarts: 0, threads: [
-    { id: "thread", cwd: f.repo, createdAt: now, updatedAt: now, turns: [{ id: "turn", status: "inProgress", items: [], startedAt: now, completedAt: null }] }
-  ] }));
-  const job = { id: "dead-implicit", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
-    jobClass: "task", kind: "task", request: { cwd: f.repo }, createdAt: new Date().toISOString(), status: "running",
-    threadId: "thread", turnId: "turn", pid: 2147483647, logFile: path.join(f.dir, "worker.log") };
-  upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
-  const report = json(f.call("cancel", "--json"));
-  assert.equal(report.status, "cancelled");
-  assert.equal(report.confirmation, "confirmed");
-  assert.equal(report.turnInterrupted, true);
-  assert.ok(f.requests().some(r => r.method === "turn/interrupt" && r.params.threadId === "thread" && r.params.turnId === "turn"));
+test("implicit cancel interrupts the exact turn when its wrapper dies before or after stop acceptance", async t => {
+  for (const during of [false, true]) {
+    const f = fixture("lost-turn:inProgress");
+    f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+    const now = Math.floor(Date.now() / 1000);
+    fs.writeFileSync(path.join(f.dir, "fake-codex-state.json"), JSON.stringify({ appServerStarts: 0, threads: [
+      { id: "thread", cwd: f.repo, createdAt: now, updatedAt: now, turns: [{ id: "turn", status: "inProgress", items: [], startedAt: now, completedAt: null }] }
+    ] }));
+    const id = `dead-implicit-${during}`, file = resolveJobFile(f.repo, id);
+    let pid = 2147483647, exited;
+    if (during) {
+      const ready = path.join(f.dir, "wrapper-ready");
+      const wrapper = spawnOwned(process.execPath, ["-e",
+        'const fs=require("node:fs");fs.writeFileSync(process.argv[2],"1");setInterval(()=>{try{if(JSON.parse(fs.readFileSync(process.argv[1])).cancelRequested)process.exit();}catch{}},20);',
+        file, ready], { cwd: f.repo, env: f.env, stdio: "ignore" });
+      exited = new Promise(resolve => wrapper.once("exit", resolve));
+      t.after(() => { if (wrapper.exitCode === null && !wrapper.signalCode) wrapper.kill(); });
+      await waitUntil(() => fs.existsSync(ready));
+      pid = wrapper.pid;
+    }
+    const job = { id, workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+      jobClass: "task", kind: "task", request: { cwd: f.repo }, createdAt: new Date().toISOString(), status: "running",
+      threadId: "thread", turnId: "turn", pid, logFile: path.join(f.dir, "worker.log") };
+    upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
+    const cancel = spawnOwned(process.execPath, [script, "cancel", "--json"], { cwd: f.repo, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    cancel.stdout.on("data", chunk => { stdout += chunk; }); cancel.stderr.on("data", chunk => { stderr += chunk; });
+    const report = json(await new Promise(resolve => cancel.once("close", status => resolve({ status, stdout, stderr }))));
+    assert.equal(report.status, "cancelled");
+    assert.equal(report.confirmation, "confirmed");
+    assert.equal(report.turnInterrupted, true);
+    assert.ok(f.requests().some(r => r.method === "turn/interrupt" && r.params.threadId === "thread" && r.params.turnId === "turn"));
+    if (exited) await exited;
+  }
 });
 
 test("a cancelled unsubmitted job, report, artifact and cancel reply agree", () => {
@@ -327,4 +346,54 @@ test("dead review wrapper reconciles to terminal unknown outcome while preservin
   assert.equal(listedDead.turnResolution, "unknown");
   assert.equal(listedDead.blockers[0].code, "review_wrapper_exited");
   assert.equal(buildSingleJobSnapshot(cwd, liveWrapper.id).job.status, "running");
+
+  const compactResult = json(run(process.execPath, [script, "result", deadSingle.id], { cwd }), 1);
+  assert.equal(compactResult.status, "failed");
+  assert.equal(compactResult.blockers[0].code, "review_wrapper_exited");
+  assert.match(compactResult.blockers[0].message, /thr_review-dead-single/);
+  assert.equal(compactResult.next, null);
+  const detailsResult = json(run(process.execPath, [script, "result", deadSingle.id, "--details"], { cwd }), 1);
+  assert.equal(detailsResult.errorCode, "review_wrapper_exited");
+  assert.equal(detailsResult.turnEnded, false);
+  assert.equal(detailsResult.turnResolution, "unknown");
+  assert.equal(detailsResult.recovery.turnStatus, "unknown");
+  assert.equal(detailsResult.blockers[0].code, "review_wrapper_exited");
+  const partial = readJobFile(resolveJobFile(cwd, deadList.id));
+  writeJobFile(cwd, deadList.id, { ...partial, report: undefined, result: { ...partial.result, blockers: [] } });
+  const fallbackDetails = json(run(process.execPath, [script, "result", deadList.id, "--details"], { cwd }), 1);
+  assert.equal(fallbackDetails.blockers[0].code, "review_wrapper_exited");
+  assert.equal(fallbackDetails.turnResolution, "unknown");
+  assert.equal(fallbackDetails.turnEnded, false);
+  assert.equal(fallbackDetails.recovery.turnStatus, "unknown");
+});
+
+test("reconcileLostTurn attaches an unclaimed in-progress turn handle only when attribution is unique", async t => {
+  const prevHome = process.env.CODEX_COMPANION_HOME;
+  const dir = makeTempDir("reconcile-unclaimed-"), cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd);
+  process.env.CODEX_COMPANION_HOME = path.join(dir, "isolated");
+  t.after(() => { process.env.CODEX_COMPANION_HOME = prevHome; });
+  const nowSec = Math.floor(Date.now() / 1000), createdAt = new Date(nowSec * 1000).toISOString();
+  const seed = (id, threadId) => {
+    const record = { id, workspaceRoot: cwd, jobClass: "task", status: "failed", threadId, turnId: null,
+      createdAt, startedAt: createdAt, result: { status: 1, failureSource: "transport", turnEnded: false } };
+    upsertJob(cwd, record); writeJobFile(cwd, id, record);
+    return record;
+  };
+  const unique = seed("lost-handle-unique", "thr-unclaimed");
+  const attached = await reconcileLostTurn(cwd, unique, {
+    turnResult: { threadId: "thr-unclaimed", turnId: "turn_1", turnStatus: "inProgress", turnStartedAt: nowSec }
+  });
+  assert.equal(attached.outcome, "in_progress");
+  assert.equal(attached.recovery.source, "thread/read");
+  assert.equal(attached.recovery.turnId, "turn_1");
+  assert.equal(attached.recovery.turnStatus, "inProgress");
+  assert.equal(readJobFile(resolveJobFile(cwd, unique.id)).turnId, "turn_1");
+  const first = seed("lost-handle-a", "thr-ambiguous");
+  seed("lost-handle-b", "thr-ambiguous");
+  const ambiguous = await reconcileLostTurn(cwd, first, {
+    turnResult: { threadId: "thr-ambiguous", turnId: "turn_2", turnStatus: "inProgress", turnStartedAt: nowSec }
+  });
+  assert.equal(ambiguous.outcome, "unknown");
+  assert.equal(readJobFile(resolveJobFile(cwd, first.id)).turnId, null);
 });

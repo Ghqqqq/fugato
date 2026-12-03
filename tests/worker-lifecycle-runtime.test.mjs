@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lifecycleHarness } from './fake-codex-fixture.mjs';
 import { createJobProgressUpdater, createProgressReporter, runTrackedJob } from '../plugins/codex/scripts/lib/tracked-jobs.mjs';
+import { CodexAppServerClient } from '../plugins/codex/scripts/lib/app-server.mjs';
+import { runAppServerTurn } from '../plugins/codex/scripts/lib/codex.mjs';
 import { releaseSpawnReservation, reserveAgentName, validAgentName } from '../plugins/codex/scripts/lib/agent-names.mjs';
 import { listSessionJobs } from '../plugins/codex/scripts/lib/state.mjs';
 import { writeSessionMarker } from '../plugins/codex/scripts/lib/session-markers.mjs';
 const {
-  fs, path, makeTempDir, initGitRepo, resolveStateDir, run, writeJobFile, upsertJob, updateJob, readJobFile, resolveJobFile, JobRuntime, AGENT_NAMES, pickAgentName, spawnOwned, script, fixture, json, direct, waitUntil, patchJob, job
+  fs, path, makeTempDir, initGitRepo, installFakeCodex, resolveStateDir, run, writeJobFile, upsertJob, updateJob, readJobFile, resolveJobFile, JobRuntime, AGENT_NAMES, pickAgentName, spawnOwned, script, fixture, json, direct, waitUntil, patchJob, job
 } = await lifecycleHarness();
 
 const storedJob = (f, id) => readJobFile(path.join(resolveStateDir(f.repo, f.env), "jobs", `${id}.json`));
@@ -150,15 +152,21 @@ test("worker names survive exhaustion, reservations, 50-job pruning and CLI hand
   rollback();
   assert.equal(reserveAgentName([], claimOpts, pickFirst), "demo-1");
 
-  // CLI smoke check: reserve-name -> task --agent-name --dispatch-nonce -> --to.
+  // CLI smoke check: reserve-name -> --release-token -> task --agent-name --dispatch-nonce -> --to.
   const native = fixture("review-ok");
   assert.equal(run(process.execPath, [script, "reserve-name", "--session-cwd", native.repo],
     { cwd: native.repo, env: { ...native.env, CODEX_COMPANION_SESSION_ID: "" } }).status, 1);
   const cliReserved = json(native.call("reserve-name", "--session-cwd", native.repo, "--preferred", "demo-1"));
-  assert.equal(cliReserved.name, "demo-1");
+  assert.equal(cliReserved.name, "demo-1"); assert.ok(cliReserved.token);
+  assert.equal(json(run(process.execPath, [script, "reserve-name", "--session-cwd", native.repo, "--release-token", cliReserved.token],
+    { cwd: native.repo, env: { ...native.env, CODEX_COMPANION_SESSION_ID: "foreign-session" } })).released, false);
+  assert.equal(json(native.call("reserve-name", "--session-cwd", native.repo, "--release-token", cliReserved.token)).released, true);
+  const reReserved = json(native.call("reserve-name", "--session-cwd", native.repo, "--preferred", "demo-1"));
+  assert.equal(reReserved.name, "demo-1"); assert.notEqual(reReserved.token, cliReserved.token);
   assert.equal(fs.existsSync(path.join(native.dir, "fake-codex-state.json.requests.jsonl")), false);
   const claimed = direct(native.call("task", "--agent-name", "demo-1", "--dispatch-nonce", "native-retry", "--fresh", "--direct", "fixture"));
   assert.equal(claimed.worker, "demo-1"); assert.equal(job(native, claimed.jobId).agentName, "demo-1");
+  assert.equal(json(native.call("reserve-name", "--session-cwd", native.repo, "--release-token", reReserved.token)).released, false);
   assert.equal(direct(native.call("task", "--to", "demo-1", "--direct", "fixture")).worker, "demo-1");
 });
 
@@ -175,12 +183,40 @@ test("internal native agent types select the declared role and reject other type
 });
 
 test("runtime-2: heartbeat and notification diagnostics cannot crash a tracked turn", async t => {
-  const cwd = makeTempDir(), id = "progress-fault", logFile = path.join(cwd, "progress.log");
+  const cwd = makeTempDir(), binDir = makeTempDir(), id = "progress-fault", logFile = path.join(cwd, "progress.log");
+  installFakeCodex(binDir, "review-ok");
+  const prevBin = process.env.CODEX_COMPANION_BIN;
+  process.env.CODEX_COMPANION_BIN = path.join(binDir, "codex");
+  t.after(() => {
+    if (prevBin === undefined) delete process.env.CODEX_COMPANION_BIN;
+    else process.env.CODEX_COMPANION_BIN = prevBin;
+  });
   const jobRecord = { id, jobClass: "task", workspaceRoot: cwd, logFile };
   const failure = Object.assign(new Error("injected optional diagnostic failure"), { code: "EIO" });
   const append = fs.appendFileSync, write = fs.writeSync, rename = fs.renameSync;
   const jobFile = resolveJobFile(cwd, id);
-  let heartbeatFailures = 0, callbackFailures = 0, warnings = 0, failedHandle = false;
+  let heartbeatFailures = 0, callbackFailures = 0, warnings = 0, failedHandle = false, heartbeat = null;
+  const heartbeatMessages = [];
+  t.mock.method(globalThis, "setInterval", cb => { heartbeat = cb; return { unref() {} }; });
+  t.mock.method(globalThis, "clearInterval", () => {});
+  t.mock.method(CodexAppServerClient, "connect", async () => ({
+    serverRequestPolicy: {}, transport: "direct", stderr: "", exitPromise: new Promise(() => {}),
+    setNotificationHandler(fn) { this.notificationHandler = fn; },
+    setServerRequestContext(threadId, turnId) { this.serverRequestPolicy = { threadId, turnId }; },
+    async close() {},
+    async request(method) {
+      if (method === "thread/start") return { thread: { id: "thr-1" }, sandbox: { type: "readOnly" } };
+      if (method === "turn/start") {
+        setImmediate(() => {
+          this.notificationHandler?.({ method: "turn/plan/updated", params: { threadId: "thr-1", turnId: "turn-1", plan: [] } });
+          heartbeat();
+          this.notificationHandler?.({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-1", status: "completed", items: [], error: null } } });
+        });
+        return { turn: { id: "turn-1", status: "inProgress", items: [], error: null } };
+      }
+      throw new Error("Unexpected method " + method);
+    }
+  }));
   t.mock.method(fs, "appendFileSync", function(file, value, ...args) {
     if (file === logFile && String(value).includes("Progress: thread=")) { heartbeatFailures++; throw failure; }
     return append.call(this, file, value, ...args);
@@ -200,13 +236,18 @@ test("runtime-2: heartbeat and notification diagnostics cannot crash a tracked t
     if (event.activity?.length) { callbackFailures++; throw failure; }
   } });
   const execution = await runTrackedJob(jobRecord, async () => {
-    report({ threadId: "thr-1", turnId: "turn-1", phase: "running" });
-    report({ phase: "working", activity: [{ type: "plan", steps: [] }] });
+    const payload = await runAppServerTurn(cwd, { prompt: "fixture", onProgress: event => {
+      report(event);
+      if (typeof event === "string" && event.startsWith("Progress: thread=thr-1 turn=turn-1;")) {
+        heartbeatMessages.push(event);
+        throw failure;
+      }
+    } });
     assert.equal(readJobFile(jobFile).threadId, "thr-1", "failed handle persistence retries on next progress event");
-    report("Progress: thread=thr-1");
-    return { exitStatus: 0, jobStatus: "completed", threadId: "thr-1", turnId: "turn-1", payload: { status: 0, turnEnded: true }, summary: "done", rendered: "done" };
+    return { exitStatus: payload.status, jobStatus: "completed", threadId: payload.threadId, turnId: payload.turnId, payload, summary: "done", rendered: "done" };
   });
   assert.equal(execution.exitStatus, 0);
+  assert.equal(heartbeatMessages.length, 1);
   assert.equal(failedHandle, true); assert.equal(heartbeatFailures, 1); assert.equal(callbackFailures, 1);
   assert.equal(warnings, 1, "diagnostic failure warning is emitted once");
   assert.equal(readJobFile(jobFile).status, "completed");

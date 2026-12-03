@@ -47,7 +47,21 @@ function installBurstCodex(dir) {
 test("owner lease expiry interrupts a running worker", async () => {
   const f = fixture(), launch = json(f.call("task", "--detached", "--json", "--lease-sec", "180", "--owner", "fixture-owner", "fixture"));
   await waitUntil(() => storedJob(f, launch.jobId).turnId);
-  patchJob(f, launch.jobId, { leaseExpiresAt: Date.now() - 1 });
+  const initial = storedJob(f, launch.jobId).leaseRenewedAt ?? 0;
+  const waiter = spawnOwned(process.execPath, [script, "status", launch.jobId, "--owner", "fixture-owner", "--wait", "--timeout-ms", "30000", "--poll-interval-ms", "100", "--json"], { cwd: f.repo, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
+  let waitOut = "", waitErr = "";
+  waiter.stdout.on("data", chunk => { waitOut += chunk; }); waiter.stderr.on("data", chunk => { waitErr += chunk; });
+  const waitDone = new Promise(resolve => waiter.once("close", status => resolve({ status, stdout: waitOut, stderr: waitErr })));
+  try {
+    const first = await waitUntil(() => { const renewed = storedJob(f, launch.jobId).leaseRenewedAt; return renewed > initial && renewed; });
+    await waitUntil(() => storedJob(f, launch.jobId).leaseRenewedAt > first);
+    assert.equal(storedJob(f, launch.jobId).status, "running");
+    patchJob(f, launch.jobId, { leaseExpiresAt: Date.now() - 1 });
+    assert.equal(json(await waitDone).job.status, "interrupted");
+  } finally {
+    if (waiter.exitCode === null && !waiter.signalCode) waiter.kill("SIGTERM");
+    await waitDone;
+  }
   await waitUntil(() => storedJob(f, launch.jobId).status === "interrupted");
   const result = json(f.call("wait", launch.jobId, "--json", "--report"), 1);
   assert.equal(result.status, "interrupted"); assert.equal(result.interruptionReason, "lease_expired"); assert.equal(result.interruptionConfirmed, true);
@@ -67,6 +81,30 @@ test("task-worker SIGTERM resolves a pending question and confirms its turn inte
   assert.equal(done.interruptionReason, "signal_sigterm"); assert.equal(done.interruptionConfirmed, true);
   assert.equal(done.turnId, pending.turnId);
   await waitUntil(() => !alive(owned.pid));
+});
+
+test("cancelling a foreground review records interruption metadata and rendered output", async () => {
+  const f = fixture("w5-review");
+  const child = spawnOwned(process.execPath, [script, "review", "--scope", "working-tree"], { cwd: f.repo, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", chunk => { stdout += chunk; }); child.stderr.on("data", chunk => { stderr += chunk; });
+  const done = new Promise(resolve => child.once("close", status => resolve({ status, stdout, stderr })));
+  try {
+    const id = await waitUntil(() => /Job handle: ([^;]+);/.exec(stderr)?.[1]);
+    const initial = await waitUntil(() => { const current = storedJob(f, id); return current?.turnId && current; });
+    assert.equal(json(f.call("cancel", id, "--json")).confirmation, "confirmed");
+    const exit = await done;
+    assert.equal(exit.status, 1, exit.stderr);
+    assert.equal(exit.stdout, "Review interrupted.\n");
+    const stopped = storedJob(f, id);
+    assert.equal(stopped.status, "cancelled");
+    assert.equal(stopped.result.interruptionReason, "cancelled_by_user");
+    assert.equal(stopped.result.interruptionConfirmed, true);
+    assert.equal(f.state().lastInterrupt.turnId, initial.turnId);
+  } finally {
+    if (child.exitCode === null && !child.signalCode) child.kill("SIGTERM");
+    await done;
+  }
 });
 
 test("parent exit interrupts foreground work during startup and with closed stderr", async () => {

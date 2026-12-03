@@ -82,7 +82,10 @@ test("agent memory is opt-in, scoped by workspace/role, bounded and injected wit
   const f = fixture(t), options = { workspace: f.repo, role: "worker" };
   assert.deepEqual(prepareAgentMemory(options, f.env), { text: "", agentMemory: { enabled: false } });
   assert.equal(fs.existsSync(path.join(f.env.CODEX_COMPANION_HOME, "duet", "agent-memory")), false);
-  assert.equal(contextSetup({ agentMemory: "on", env: f.env }).agentMemory, "on");
+  assert.equal(f.call("setup", "--agent-memory", "on", "--json").agentMemory, "on");
+  const mixed = run(process.execPath, [script, "setup", "--agent-memory", "on", "--sync-tools"], { cwd: f.repo, env: f.env });
+  assert.equal(mixed.status, 1);
+  assert.match(mixed.stderr, /Run context\/concurrency setup separately/);
   assert.equal(prepareAgentMemory({ workspace: f.repo, role: "fugato:codex-native" }, f.env).agentMemory.path,
     agentMemoryFile(f.repo, "codex:codex-native", f.env), "native workers retain their 1.6.0 memory path");
   const file = agentMemoryFile(f.repo, "worker", f.env);
@@ -118,7 +121,7 @@ test("Fugato concurrency is off by default and atomically queues across processe
   assert.equal(contextSetup({ env: f.env }).maxConcurrent, "off");
   tryAcquireConcurrency({ limit: "off", env: f.env }).release();
   assert.equal(fs.existsSync(directory), false);
-  assert.equal(contextSetup({ maxConcurrent: 1, env: f.env }).maxConcurrent, 1);
+  assert.equal(f.call("setup", "--max-concurrent", "1", "--json").maxConcurrent, 1);
   const held = tryAcquireConcurrency({ limit: 1, env: f.env });
   const module = new URL("../plugins/codex/scripts/lib/concurrency.mjs", import.meta.url).href;
   const attempt = submitted => run(process.execPath, ["--input-type=module", "-e", `

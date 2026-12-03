@@ -106,6 +106,18 @@ test("a follow-up killed before session/prompt is recorded as notStarted and can
   assert.equal(f.requests("session/prompt").length, 2);
 });
 
+test("implicit --resume-last recovers a crashed ACP worker before resuming its thread", async () => {
+  const f = fixture(), first = f.launch("hold");
+  await waitForCondition(() => f.requests("session/prompt").length, "prompt", 30000);
+  const original = f.job(first.jobId);
+  await killWorker(f, first.jobId);
+  await waitForCondition(() => !alive(original.acpProcessPid), "ACP exit on EOF", 15000);
+  const next = f.complete("--backend", "antigravity", "--resume-last");
+  assert.equal(next.status, "completed");
+  assert.equal(f.job(next.jobId).threadId, original.threadId);
+  assert.equal(f.job(first.jobId).turnResolution, "unknown");
+});
+
 test("an unacknowledged cancel records process exit and reports a usable continuation", async () => {
   const f = fixture(), { jobId } = f.launch("hold");
   await waitForCondition(() => f.requests("session/prompt").length, "prompt", 30000);

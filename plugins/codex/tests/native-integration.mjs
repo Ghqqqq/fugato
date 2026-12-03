@@ -832,13 +832,26 @@ test('roundtable timer ticks spawn no companion without open rooms', async () =>
   await tick();
   assert.equal(f.capture.processes.length, before, 'No roundtables directory must start zero processes');
   fs.mkdirSync(`${f.root}/isolated/duet/roundtables`, { recursive: true });
+  let reads = 0;
   f.$.fs.list = async dir => fs.readdirSync(dir, { withFileTypes: true }).map(entry => ({ name: entry.name, kind: entry.isDirectory() ? 'dir' : 'file' }));
-  f.$.fs.read = async file => fs.readFileSync(file, 'utf8');
+  f.$.fs.read = async file => { reads++; return fs.readFileSync(file, 'utf8'); };
   await tick();
   assert.equal(f.capture.processes.length, before, 'Empty roundtables directory must start zero processes');
+  const staleChair = 'native:roundtable:v1:native-session:rt-vanished-1:chair';
+  await f.$.store.set(staleChair, { upto: 1 });
   const closed = nativeRoom(f); setStatus(closed.room.roomId, 'closed', closed.env);
   await tick();
-  assert.equal(f.capture.processes.length, before, 'Closed-only room with no store records must start zero processes');
+  assert.equal(f.readStore()[staleChair], undefined, 'Missing-room chair cursor is pruned');
+  const closedReads = reads;
+  await tick();
+  assert.deepEqual([reads, f.capture.processes.length], [closedReads, before], 'Cached closed room neither re-reads nor spawns');
+  let polls = 0;
+  stubRun(f, async argv => argv[0] === 'node' ? okRun(`${process.execPath}\n`) : (polls++, okRun([])));
+  nativeRoom(f);
+  await tick();
+  const openReads = reads;
+  await tick();
+  assert.deepEqual([reads, polls], [openReads, 2], 'Cached open room skips re-read and still polls pending updates');
 });
 
 test('roundtable main-loop tool hook delivers once to the bound id and continues its thread', async () => {
@@ -1189,6 +1202,36 @@ test('native steering delivery IDs survive same-clock sends and hook reloads wit
   assert.equal(new Set(ids).size, 3);
   assert.ok(ids.every(id => /^native-session:native-agent:1800000000000:[a-z0-9]+$/.test(id)));
   assert.deepEqual(f.readStore(), before);
+});
+
+test('native steering resolves early nonce handles and pins answers for roster-absent bindings', async () => {
+  const f = fixture('unused', 'early-steer', { hostOnly: true, memoryStore: true });
+  const key = 'native:v2:native-session:native-agent', nonce = 'native-session:native-agent:turn-1';
+  f.$.agent.list = async () => [{ id: 'native-agent', name: 'early-steer', type: AGENT_TYPE, status: 'running' }];
+  const initial = { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent', name: 'early-steer',
+    cwd: `${f.root}/repo`, intent: { kind: 'task', nonce } };
+  f.setStore({ [key]: initial });
+  const seen = [];
+  stubRun(f, async (argv, init) => {
+    seen.push({ cmd: argv[2], stdin: init.stdin });
+    if (argv[2] === 'status') {
+      assert.equal(argv[argv.indexOf('--dispatch-nonce') + 1], nonce);
+      return okRun({ running: [{ id: 'task-early', sessionId: 'native-session', dispatchSessionId: 'native-session',
+        ownerId: 'owner-early', dispatchNonce: nonce, status: 'running' }], latestFinished: null, recent: [] });
+    }
+    assert.deepEqual([argv[2], argv[3], argv[argv.indexOf('--owner') + 1]], ['steer', 'task-early', 'owner-early']);
+    return okRun({ jobId: 'task-early', deliveryId: argv[argv.indexOf('--delivery-id') + 1], status: 'applied', fallback: false });
+  });
+  assert.deepEqual(await f.invoke('session.send', { to: 'native-agent', text: 'Adjust early.', origin: { kind: 'model' } },
+    async () => assert.fail('Expected early nonce-resolved steering')), { isDelivered: true });
+  assert.deepEqual([seen.map(s => s.cmd), f.readStore()[key]], [['status', 'steer'], initial]);
+  f.$.agent.list = async () => [];
+  f.setStore({ [key]: { ...initial, jobId: 'task-early', ownerId: 'owner-early', status: 'needs_answer',
+    questionId: 'q-1', answer: { status: 'needs_answer' } } });
+  const queued = [];
+  assert.deepEqual(await f.invoke('session.send', { to: 'native-agent', text: 'Small', origin: { kind: 'model' } },
+    async e => { queued.push(e.text); return { isDelivered: true }; }), { isDelivered: true });
+  assert.deepEqual(queued, ['[Fugato queued answer task-early q-1]\nSmall']);
 });
 
 test('native steering defers permission-mapped jobs once and re-derives permissions on continuation', async () => {
@@ -1714,6 +1757,9 @@ test('queued Gemini answers keep their question ID across a reload and a second 
   const q1 = await f.turn('Review both changes.', 1, false, { agentType: geminiType });
   assert.equal(q1.status, 'needs_answer');
   assert.equal(q1.next, `SendMessage to ${q1.worker}: "Answer ${q1.question.id}\nAllow once" (or Deny, or Deny: <guidance>)`);
+  const card = await renderCard(f, q1);
+  assert.ok(card.includes('  question') && card.includes('report  file.txt') && card.includes(q1.next), card);
+  assert.ok(q1.question.options.every((opt, i) => card.includes(`${i + 1}. ${opt}`)), card);
   const allow = answerTo(q1.question.id, 'Allow once'), deny = answerTo(q1.question.id, 'Deny');
   for (const message of [allow, deny]) assert.deepEqual(await inbox.send(message), { isDelivered: true });
   assert.deepEqual(inbox.messages, [allow, deny]);
@@ -1746,6 +1792,38 @@ test('queued Gemini answers keep their question ID across a reload and a second 
   await inbox.send(answerTo(q2.question.id, 'Deny'));
   assert.equal((await inbox.receive(5)).blockers[0].code, 'approval_denied');
   assert.deepEqual(acp.state().serverResponses.map(r => r.result.outcome.optionId), ['allow', 'deny']);
+  assert.equal(f.jobs().length, 1);
+});
+
+test('a Gemini answer that loses the companion lock re-shows the new question', async () => {
+  const f = fixture('review-ok', 'gemini-answer-race');
+  const acp = installFakeAntigravity(`${f.root}/acp`, { serverRequests: [permissionRequest('one'), permissionRequest('two')] });
+  f.env.FUGATO_ANTIGRAVITY_BIN = acp.binary;
+  const first = await f.turn('Review both changes.', 1, false, { agentType: geminiType });
+  const inbox = geminiInbox(f), spawn = f.$.process.spawn;
+  await inbox.send(answerTo(first.question.id, 'Deny'));
+  let second;
+  f.$.process.spawn = request => {
+    if (request.argv[2] === 'answer') {
+      f.$.process.spawn = spawn;
+      const winner = spawnSync(process.execPath, [plugin + '/bin/fugato', 'answer', first.jobId, '--question', first.question.id,
+        '--cwd', `${f.root}/repo`, '--session', 'native-session'], { env: f.env, input: 'Allow once', encoding: 'utf8' });
+      assert.equal(winner.status, 0, winner.stderr || winner.stdout);
+      second = JSON.parse(winner.stdout.trim().split('\n').at(-1)).question.id;
+    }
+    return spawn(request);
+  };
+  const retry = await inbox.receive(2);
+  assert.deepEqual([retry.status, retry.question.id], ['needs_answer', second]);
+  assert.notEqual(second, first.question.id);
+  assert.ok(retry.notice.includes(retry.next));
+  assert.deepEqual(acp.state().serverResponses.map(r => r.result.outcome.optionId), ['allow']);
+  // A lost final save leaves the unanswered Gemini question reachable via recheck().
+  const store = f.readStore(), binding = store['native:v2:native-session:native-agent'];
+  delete binding.answeredTurn; delete binding.answer;
+  f.setStore(store); f.reload();
+  await inbox.send(answerTo(second, 'Deny'));
+  assert.equal((await inbox.receive(3)).blockers[0].code, 'approval_denied');
   assert.equal(f.jobs().length, 1);
 });
 
@@ -2002,6 +2080,9 @@ test('real companion: dispatch, completion and reload follow-up reuse the Codex 
   // Host-side reservation failures preserve the call without retrying; concurrent probes share one lookup.
   const original = { result: { status: 'completed', content: 'Fixture report' }, context: ['Fixture context'] };
   const fallback = fixture('unused', null, { hostOnly: true, memoryStore: true });
+  const nonNative = { tool: 'Agent', subagent_type: 'Explore', name: 'Fixture label', prompt: 'Fixture.' };
+  assert.equal(await fallback.invoke('tool.call', nonNative, async e => { assert.deepEqual(e, nonNative); return original; }), original);
+  assert.equal(fallback.capture.processes.length, 0);
   for (const failure of ['exit', 'timeout', 'malformed', 'truncated']) {
     let attempts = 0, forwarded;
     fallback.$.process.run = async argv => {
@@ -2242,6 +2323,31 @@ test('real companion: question/answer stays on the job; abort interrupts fake Co
     assert.deepEqual([res.status, saved.questionId], finalWrite ? ['needs_answer', 'q-2'] : ['blocked', 'q-1']);
   }
 
+  // Late answer to an expired/resolved Codex question waits on a running job or reports an ended job with a notice.
+  for (const running of [true, false]) {
+    const lf = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+    let status = running ? 'running' : 'completed';
+    const job = () => ({ id: 'task-late', sessionId: 'native-session', dispatchSessionId: 'native-session',
+      ownerId: 'o-late', threadId: 'thr-late', agentName: 'native-worker', status, turnEnded: status === 'completed',
+      request: { cwd: `${lf.root}/repo` } });
+    lf.setStore({ 'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: 'native-session',
+      agentId: 'native-agent', name: 'native-worker', cwd: `${lf.root}/repo`, turnId: 'turn-1', jobId: 'task-late',
+      ownerId: 'o-late', threadId: 'thr-late', status: 'needs_answer', questionId: 'q-1', answeredTurn: 'turn-1',
+      answer: { status: 'needs_answer', jobId: 'task-late', question: { id: 'q-1' } } } });
+    stubRun(lf, async argv => okRun(argv[0] === 'node' ? `${process.execPath}\n` : { job: job() }));
+    const spawned = [];
+    stubSpawn(lf, async req => {
+      spawned.push({ cmd: req.argv[2], input: req.input });
+      status = 'completed';
+      return { chunks: [{ stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: 'task-late', summary: 'Finished.' }) + '\n' }] };
+    });
+    const res = await lf.turn('Late Q1 answer', 2);
+    assert.deepEqual([res.status, res.jobId, spawned], ['completed', 'task-late', [{ cmd: running ? 'wait' : 'result', input: '' }]]);
+    assert.equal(res.notice, running
+      ? 'The earlier question had already expired or been answered; this message was not delivered to Codex. Waited for the running job instead.'
+      : 'The earlier question was already resolved or ended. Send a new brief to start new work.');
+  }
+
   const cancellation = fixture('interruptible-slow-task');
   cancellation.stopOnWait();
   const stopped = await cancellation.turn('Run until stopped.', 1, true);
@@ -2309,16 +2415,22 @@ test('real companion: question/answer stays on the job; abort interrupts fake Co
   dead.setStore({ 'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
     cwd: `${dead.root}/repo`, jobId: deadJob.id, ownerId: deadJob.ownerId, threadId: deadJob.threadId, status: 'running',
     intent: { kind: 'task', turnId: 'turn-1', nonce: deadJob.dispatchNonce, ownerId: deadJob.ownerId } } });
+  let failCancel = true;
   dead.$.process.run = async argv => {
     if (argv[0] === 'node') return { exitCode: 0, stdout: `${process.execPath}\n` };
     if (argv[2] === 'status' && argv.includes('--wait')) { deadOrder.push('wait'); return { exitCode: 0, stdout: JSON.stringify({ job: deadJob }) }; }
     if (argv[2] === 'cancel') {
       deadOrder.push('cancel');
+      if (failCancel) { failCancel = false; throw new Error('Cancel RPC unavailable'); }
       Object.assign(deadJob, { status: 'interrupted', interruptionConfirmed: true, interruptionReason: 'cancelled_by_user' });
       return { exitCode: 0, stdout: JSON.stringify({ jobId: deadJob.id, status: 'interrupted', confirmation: 'confirmed', turnInterrupted: true }) };
     }
     return { exitCode: 0, stdout: JSON.stringify({ job: deadJob }) };
   };
+  await dead.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
+  assert.deepEqual([dead.readStore()['native:v2:native-session:native-agent'].cancellation.status,
+    dead.readStore()['native:v2:native-session:native-agent'].cancellation.error], ['unconfirmed', 'Cancel RPC unavailable']);
+  deadOrder.length = 0;
   await dead.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
   assert.deepEqual(deadOrder, ['wait', 'cancel']);
   assert.equal(dead.readStore()['native:v2:native-session:native-agent'].cancellation.confirmation, 'confirmed');
@@ -2386,6 +2498,58 @@ test('native question and blocker displays neutralize controls without changing 
   const qLines = renderLeaves(logRows({ viewport: { columns: 120 } }, { kind: 'question', title: raw.replace(/\r?\n/g, ' ') })).join('');
   assert.ok(/MARK\s+TAIL/.test(qLines) && !/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(qLines));
   assert.equal(report.blockers[0].code, raw);
+  const outlined = reportMarkdown({ text: JSON.stringify({ ...report, summary: 'First paragraph.\n\nSecond paragraph.\n- Kept list marker.\n' + Array(80).fill('More summary.').join('\n') }) }, { viewport: { columns: 60 } });
+  const summaryRows = outlined.children.map(row => renderLeaves(row).join('')).filter(row => row.startsWith('▏'));
+  assert.deepEqual([summaryRows.slice(0, 4), summaryRows.length > 12, outlined.children.length <= 60, summaryRows.at(-1).endsWith('…')],
+    [['▏First paragraph.', '▏', '▏Second paragraph.', '▏- Kept list marker.'], true, true, true]);
+});
+
+test('native ToolUse renders live activity, questions, and fugato-live pane hints', async () => {
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  f.$.command = { list: async () => [{ name: 'fugato-live' }] };
+  const engine = { type: 'Engine' };
+  const renderTool = (props = { tool: 'Agent', tool_use_id: 'spawn-1', input: { subagent_type: AGENT_TYPE } }) =>
+    f.invoke('ui.render', { component: 'ToolUse', viewport: { columns: 120 }, props }, async () => engine);
+  assert.equal(await renderTool({ tool: 'Bash', tool_use_id: 'spawn-1', input: {} }), engine);
+  assert.equal(await renderTool({ tool: 'Agent', tool_use_id: 'unknown', input: { subagent_type: AGENT_TYPE } }), engine);
+  let nonce = '', release, ready, preStep;
+  const gate = new Promise(r => { release = r; }), atActivity = new Promise(r => { ready = r; });
+  const job = () => ({ id: 'task-ui', sessionId: 'native-session', dispatchSessionId: 'native-session', status: 'running',
+    dispatchNonce: nonce, ownerId: 'o-ui', threadId: 'thr-ui', agentName: 'native-worker',
+    pendingQuestion: { id: 'q-ui', kind: 'question', text: 'Need decision?' },
+    request: { cwd: `${f.root}/repo`, model: 'gpt-6-astra', effort: 'xhigh', sandbox: 'danger-full-access' } });
+  stubRun(f, async argv => okRun(argv[0] === 'node' ? `${process.execPath}\n`
+    : argv.includes('--all') ? { running: [job()], latestFinished: null, recent: [] } : { job: job() }));
+  f.$.process.spawn = req => {
+    nonce = req.argv[req.argv.indexOf('--dispatch-nonce') + 1];
+    return Object.assign((async function* () {
+      yield { stream: 'stdout', text: `[1] Bash(rg foo) · Done\n[2] Bash(ls src) · Done\n[3] Update(${f.root}/repo/src/app.mjs) · +3 −2\n` };
+      ready();
+      await gate;
+      yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: 'task-ui',
+        summary: 'Done.', usage: { inputTokens: 150, cachedInputTokens: 40, outputTokens: 30, reasoningOutputTokens: 10, totalTokens: 180 },
+        next: null, details: null }) + '\n' };
+    })(), { result: Promise.resolve({ code: 0, signal: null }) });
+  };
+  const prompt = 'Show ToolUse progress.';
+  const pending = f.turn(prompt, 1, false, {
+    afterSpawn: async () => {
+      await appendRenderPrompt(f, prompt).afterSpawn();
+      preStep = await renderTool();
+    },
+  });
+  let report;
+  try {
+    await atActivity;
+    assert.equal(preStep, engine);
+    const liveTool = renderLeaves(await renderTool()).join('');
+    assert.ok(liveTool.includes('edit src/app.mjs') && liveTool.includes('? asks Claude · Need decision?') && liveTool.includes('running'), liveTool);
+    const liveFeed = renderLeaves(await renderNativePrompt(f, prompt, 120)).join('');
+    assert.ok(liveFeed.includes('explored 2 commands · rg, ls') && liveFeed.includes('edit src/app.mjs'), liveFeed);
+  } finally { release(); report = await pending; }
+  assert.ok(renderLeaves(await renderTool()).join('').includes('edit src/app.mjs'));
+  assert.ok(f.capture.notices.some(n => n.message.content[0].text.includes('Open Codex activity: /fugato-live native-worker')));
+  assert.match(await renderCard(f, report), /done · .* · 180 tokens · \/fugato-live native-worker/);
 });
 
 test('native run logs settle unmatched starts after confirmed cancellation', async () => {
@@ -2503,6 +2667,18 @@ test('DUET first-line flags and fork carry captured instructions to the imported
   assert.ok(!runtime.lastTurnStart.prompt.includes('FORK_RULE_SENTINEL'));
   assert.ok(isC2Report(result));
   assert.equal(/^background:\s*true$/m.test(fs.readFileSync(plugin + '/agents/codex-native.md', 'utf8')), false);
+
+  const bin = f.env.CODEX_COMPANION_BIN, beforeJobs = f.jobs().length;
+  f.env.CODEX_COMPANION_BIN = `${f.root}/bin/unavailable-codex`;
+  const unavailable = await f.turn('Dispatch with unavailable Codex.', 2);
+  assert.deepEqual([unavailable.status, f.jobs().length], ['blocked', beforeJobs]);
+  const failedLaunch = f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').at(-1);
+  assert.ok(failedLaunch.exit.code !== 0);
+  assert.equal(JSON.parse(failedLaunch.chunks.filter(c => c.stream === 'stdout').map(c => c.text).join('').trim().split('\n').at(-1)).status, 'error');
+  f.env.CODEX_COMPANION_BIN = bin;
+  f.reload();
+  assert.equal((await f.turn('Retry after restoring Codex.', 3)).status, 'completed');
+  assert.equal(f.jobs().length, beforeJobs + 1);
 
   // Host-only adapter invariants: guard fence, permission-mode change on live question,
   // overlapping-turn fence, handle-cache failure, full-index --dispatch-nonce, and reconciliation errors.
@@ -2627,6 +2803,37 @@ test('DUET first-line flags and fork carry captured instructions to the imported
     assert.equal(retry.status, mode === 0 ? 'completed' : 'blocked', String(mode));
     assert.equal(rec.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').length, mode === 0 ? 2 : 1);
   }
+
+  for (const sandbox of ['workspace-write', 'danger-full-access']) {
+    const planRefused = hostStub();
+    const res = await planRefused.turn(`DUET: --sandbox ${sandbox}\nPlan cannot write.`, 1, false, { permissionMode: 'plan' });
+    assert.deepEqual([res.blockers[0].code, res.summary, planRefused.capture.processes.length],
+      ['native_plan_mode_read_only', 'Plan mode permits only the read-only Codex sandbox.', 0]);
+  }
+  for (const fault of ['node', 'intent']) {
+    const pre = hostStub(), run = pre.$.process.run, set = pre.$.store.set;
+    let injected = false;
+    if (fault === 'node') pre.$.process.run = async (argv, init) => !injected && argv[1] === '-p' ? (injected = true, Promise.reject(new Error('No node'))) : run(argv, init);
+    if (fault === 'intent') pre.$.store.set = async (k, v) => !injected && v.intent ? (injected = true, Promise.reject(new Error('Intent save failed'))) : set(k, v);
+    const failed = await pre.turn('Fail pre-launch.', 1);
+    assert.deepEqual([injected, failed.status], [true, 'blocked']);
+    if (fault === 'node') assert.match(failed.summary, /Node\.js is required/);
+    assert.equal((await pre.turn('Retry after pre-launch failure.', 2)).status, 'completed');
+  }
+  const outage = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  await outage.invoke('agent.spawn', { subagentType: 'Explore', tool_use_id: 'explore-outage' }, async () => ({ model: 'haiku', agentId: 'explore-agent' }));
+  outage.$.agent.list = async () => { throw new Error('Discovery unavailable'); };
+  outage.$.store.get = async () => { throw new Error('Store unavailable'); };
+  const blockedStep = await outage.invoke('turn.step', { agentId: 'native-agent', turnId: 'outage', index: 0 }, async function* () {
+    assert.fail('Unavailable native guard reached model');
+  });
+  assert.deepEqual([JSON.parse(blockedStep.answer).status, outage.capture.processes.length], ['blocked', 0]);
+  const passthroughStep = await outage.invoke('turn.step', { agentId: 'explore-agent', turnId: 'outage', index: 0 }, async function* () {
+    yield { kind: 'text', index: 0, text: 'explore-ok' };
+    yield { kind: 'stop', stopReason: 'end_turn', usage: null };
+    return { answer: 'explore-ok', usage: null };
+  });
+  assert.equal(passthroughStep.answer, 'explore-ok');
 });
 
 // Deterministic host interleavings: no wall-clock timing or model/runtime turns.
@@ -2929,7 +3136,7 @@ test('pruning bounds companion lookups, shares one inventory, and rejects malfor
       if (argv.includes('--all')) { inventories++; return { exitCode: 0, stdout: JSON.stringify({ running, recent: [], latestFinished: null }) }; }
       lookups++;
       if (mode === 'timeout') { now += init.timeoutMs; throw new Error('Fixture lookup timeout'); }
-      return { exitCode: 1, stdout: '', stderr: `No job found for "${argv[3]}".` };
+      return { exitCode: 1, stdout: '', stderr: `No job found for "${argv[3]}". Run /fugato:status to list known jobs.` };
     };
     const report = await f.turn('Keep unresolved bindings when pruning runs out of budget.', 1);
     evidence.push({ inventories, lookups, code: report.blockers[0].code });
@@ -2963,6 +3170,27 @@ test('pruning bounds companion lookups, shares one inventory, and rejects malfor
     attempts.push({ admitted: !!rot.readStore()[`native:v2:native-session:${id}`], calls });
   }
   assert.deepEqual(attempts, [{ admitted: false, calls: 8 }, { admitted: true, calls: 3 }]);
+
+  const dup = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  seedUnknown(dup, i => [`native:v2:duplicate:${i}`, { v: 2, type: AGENT_TYPE, session: 'duplicate', agentId: String(i),
+    cwd: `${dup.root}/repo`, jobId: `task-${i === 127 ? 0 : i}`, status: 'unknown' }]);
+  const dupAttempts = [];
+  dup.$.process.run = async argv => {
+    if (argv[0] === 'node') return { exitCode: 0, stdout: process.execPath };
+    calls++;
+    if (argv.includes('--all')) return { exitCode: 0, stdout: JSON.stringify({ running: [], recent: [], latestFinished: null }) };
+    const idx = Number(argv[3].slice(5)), job = { id: argv[3], sessionId: 'duplicate', status: idx === 4 ? 'completed' : 'unknown' };
+    return { exitCode: 0, stdout: JSON.stringify(argv[2] === 'status' ? { job }
+      : { jobId: job.id, status: idx === 4 ? 'completed' : 'blocked', ...(idx === 4 ? {} : { recovery: { status: 'unknown' } }) }) };
+  };
+  for (let i = 0; i < 2; i++) {
+    const id = `duplicate-${i}`; calls = 0;
+    await dup.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`, name: id, permissionMode: 'default', prompt: 'Probe.' }, async () => ({ agentId: id }));
+    await dup.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Probe.' }, async e => e);
+    dupAttempts.push({ admitted: !!dup.readStore()[`native:v2:native-session:${id}`], calls });
+  }
+  assert.deepEqual(dupAttempts, [{ admitted: false, calls: 8 }, { admitted: true, calls: 3 }]);
+  assert.equal(dup.readStore()['native:v2:duplicate:4'], undefined);
 
   const mal = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true }), oldKey = 'native:v2:native-session:old';
   let malNow = await mal.$.clock.now(); mal.$.clock.now = async () => malNow;

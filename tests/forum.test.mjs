@@ -457,7 +457,15 @@ test("roundtable and forum CLI resolve the roster, print exact headers, scope th
   assert.equal(json(f.call(["forum", "pending", "--json"])).length, 1);
   assert.deepEqual(json(f.call(["roundtable", "status", started.roomId, "--json"])).counts, { events: 1, threads: 1, openItems: 0 });
   assert.equal(f.call(["forum", "read", started.roomId, "--json"], undefined, { CODEX_COMPANION_SESSION_ID: "foreign" }).status, 1);
+  const badMember = f.call(["forum", "member", started.roomId, "--member", "critic", "--status", "active"]);
+  assert.equal(badMember.status, 1);
+  assert.match(badMember.stderr, /forum member requires --member and --status stopped\./);
+  assert.equal(json(f.call(["forum", "member", started.roomId, "--member", "critic", "--status", "stopped", "--json"])).status, "stopped");
+  assert.equal(readRoom(started.roomId, f.env).members.find(member => member.name === "critic").status, "stopped");
   assert.equal(json(f.call(["roundtable", "close", started.roomId, "--json"])).status, "closed");
+  const badEffort = f.call(["roundtable", "start", "--persona-model", "critic=gpt-6-astra:bogus", "--json"], "Goal");
+  assert.equal(badEffort.status, 1);
+  assert.match(badEffort.stderr, /Invalid persona effort\./);
 });
 
 test("resolveRoster and clampGeminiEffort enforce Codex/Gemini model precedence, intensity, highStakes, and effort rules", () => {

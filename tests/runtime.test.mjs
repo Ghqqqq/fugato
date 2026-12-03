@@ -146,7 +146,7 @@ test("setup readiness uses app-server auth and config, without requiring npm", a
 
 test("slash commands preserve stdin arguments and review native terminal results", () => {
   const repo = makeTempDir(), binDir = makeTempDir();
-  installFakeCodex(binDir, "review-ok", { mutable: true });
+  installFakeCodex(binDir, "with-reasoning", { mutable: true });
   const fake = path.join(binDir, "codex"), source = fs.readFileSync(fake, "utf8");
   const reply = 'send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });';
   assert.ok(source.includes(reply));
@@ -169,6 +169,10 @@ test("slash commands preserve stdin arguments and review native terminal results
   assert.equal(payload.turnEnded, true);
   assert.ok(payload.threadId);
   const reviewId = /Job handle: ([^;]+);/.exec(result.stderr)[1];
+  const reviewLog = fs.readFileSync(path.join(resolveStateDir(repo, env), "jobs", `${reviewId}.log`), "utf8");
+  assert.ok(payload.codex.reasoning.length);
+  assert.ok(reviewLog.includes(payload.codex.reasoning));
+  assert.ok(reviewLog.includes(payload.codex.stdout));
 
   // Unit checks for --cwd quoting, 8000-char compact summary truncation, and review detail projection.
   const spacedCwd = path.join(repo, "sub space");
@@ -641,6 +645,11 @@ test("status scopes jobs to the current session and --all recovers workspace ses
     const damaged = buildStatusSnapshot(repo, { all: true, env });
     assert.deepEqual([...damaged.running, damaged.latestFinished, ...damaged.recent].map(job => job.id), jobs.map(job => job.id));
     assert.deepEqual(damaged.usageTotals, expectedTotals);
+    const cliDamaged = run(process.execPath, [SCRIPT, "status", "--all", "--json"], { cwd: repo, env });
+    assert.equal(cliDamaged.status, 0, cliDamaged.stderr);
+    const cliPayload = JSON.parse(cliDamaged.stdout);
+    assert.deepEqual([...cliPayload.running, cliPayload.latestFinished, ...cliPayload.recent].map(job => job.id), jobs.map(job => job.id));
+    assert.deepEqual(cliPayload.usageTotals, expectedTotals);
 
     fs.writeFileSync(path.join(jobsDir, "task-finished.json"), JSON.stringify({ ...jobs[1], result: { usage } }));
     fs.writeFileSync(path.join(jobsDir, "task-active.json"), JSON.stringify({ ...jobs[0], result: { usage } }));

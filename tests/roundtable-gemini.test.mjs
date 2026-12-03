@@ -69,6 +69,11 @@ test("roundtable start CLI outputs mixed Gemini/Codex seats and refuses missing 
   assert.match(noAgy.stderr, /critic/);
   assert.equal(fs.existsSync(roomsDir), false);
 
+  const badEffort = f.invoke(["roundtable", "start", "--roles", "critic", "--persona-model", "critic=gemini-4-neon:max", "--json"], "Goal");
+  assert.equal(badEffort.status, 1);
+  assert.match(badEffort.stderr, /Invalid Gemini effort for critic: max\. Use /);
+  assert.equal(fs.existsSync(roomsDir), false);
+
   const started = f.invoke(["roundtable", "start", "--roles", "improver,critic", "--persona-model", "critic=gemini-4-neon:HIGH", "--json"], "Mixed goal");
   assert.equal(started.status, 0, started.stderr);
   const jsonRoom = JSON.parse(started.stdout);
@@ -103,7 +108,9 @@ test("Gemini seat tasks honor settings precedence, reject seat/sandbox mismatche
 
   for (const [args, pattern] of [
     [["task", "--roundtable", room.roomId, "--persona", "critic", "--cwd", criticWs, "--direct"], /fugato:gemini-native/],
-    [["task", "--backend", "antigravity", "--roundtable", room.roomId, "--persona", "improver", "--cwd", improverWs, "--direct"], /fugato:codex-native/]
+    [["task", "--backend", "antigravity", "--roundtable", room.roomId, "--persona", "improver", "--cwd", improverWs, "--direct"], /fugato:codex-native/],
+    [["task", "--model", "gemini-4-neon", "--direct"], /Model gemini-4-neon runs on antigravity.*fugato:gemini-native/],
+    [["task", "--backend", "antigravity", "--model", "gpt-6.2-sol", "--direct"], /Antigravity supports only Gemini models.*gpt-6\.2-sol.*fugato:codex-native/]
   ]) {
     const refused = f.invoke(args, "Seat work.");
     assert.equal(refused.status, 1, args.join(" "));
