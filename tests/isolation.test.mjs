@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { CodexAppServerClient } from '../plugins/codex/scripts/lib/app-server.mjs';
 import { resolveIsolatedCodexHome } from '../plugins/codex/scripts/lib/codex-home.mjs';
+import { defaultSandboxSetup } from '../plugins/codex/scripts/lib/setup-config.mjs';
 import { upsertJob } from '../plugins/codex/scripts/lib/state.mjs';
 import { buildEnv, installFakeCodex } from './fake-codex-fixture.mjs';
 import { makeTempDir, initGitRepo, run, requireLocalSockets, readyBroker } from './helpers.mjs';
@@ -147,4 +148,20 @@ test('changing private runtime pointer cannot reuse a broker from the previous e
   fs.writeFileSync(runtime,JSON.stringify({codexBinary:path.join(secondDir,'codex')}));
   const updatedClient=await CodexAppServerClient.connect(f.repo,{env:f.env,brokerEndpoint:broker.endpoint});
   try { assert.equal(updatedClient.transport, "direct"); } finally { await updatedClient.close(); }
+});
+
+test('first-use homes reject nested case and normalization aliases before setup writes', t => {
+  const dir = fs.realpathSync(makeTempDir('isolated-norm-')), home = path.join(dir, 'isolated');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const baseEnv = { ...buildEnv(dir), CODEX_COMPANION_HOME: home };
+  const normal = path.join(baseEnv.HOME, 'Caf\u00e9');
+  for (const [isolated, override] of [
+    [path.join(baseEnv.HOME, '.CoDeX', 'nested'), {}],
+    [path.join(baseEnv.HOME, 'CaFe\u0301'), { CODEX_COMPANION_NORMAL_SQLITE_HOME: path.join(normal, 'sqlite') }]
+  ]) {
+    const env = { ...baseEnv, ...override, CODEX_COMPANION_HOME: isolated };
+    assert.throws(() => defaultSandboxSetup({ env, mode: 'read-only' }), /overlap/);
+    assert.equal(fs.existsSync(isolated), false);
+  }
+  assert.equal(resolveIsolatedCodexHome(baseEnv), home);
 });

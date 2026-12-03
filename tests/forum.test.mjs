@@ -7,15 +7,15 @@ import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
-import { createRoom, postEvent, readRoom, readIndex, readThread, readResource, openItems, pending, ack, setStatus, updateMember, releaseMemberClaim, roundtableStatus, renderRoundtableStatus, renderForum } from "../plugins/codex/scripts/lib/forum.mjs";
+import { createRoom, listRooms, postEvent, readRoom, readIndex, readThread, readResource, openItems, pending, ack, setStatus, unreadFooter, updateMember, releaseMemberClaim, roundtableStatus, renderRoundtableStatus, renderForum } from "../plugins/codex/scripts/lib/forum.mjs";
 import { resolveStateDirForRoot } from "../plugins/codex/scripts/lib/state.mjs";
 import { resolveRoster, clampGeminiEffort, personaInstructions, CHAIR_CARD } from "../plugins/codex/scripts/lib/roundtable-personas.mjs";
-import { effectiveRoleTable, personaModelsSetup, readPersonaModels } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { effectiveRoleTable, personaModelsSetup, readPersonaModels, roleModelsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 import { formatRoundtableStartMembers, validateRoundtableSeats } from "../plugins/codex/scripts/codex-companion.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { parentBridgeConfig } from "../plugins/codex/scripts/lib/codex.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { createMemberWorkspaces } from "../plugins/codex/scripts/lib/roundtable-workspaces.mjs";
+import { candidateWorkspaceDiff, createMemberWorkspaces } from "../plugins/codex/scripts/lib/roundtable-workspaces.mjs";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
 
 const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
@@ -527,6 +527,13 @@ test("room creation snapshots configured role models and Gemini roles' Codex fal
   validateRoundtableSeats(geminiMembers, { cwd: f.dir, env });
   const formatted = formatRoundtableStartMembers("rt-gemini-room", geminiMembers.map(m => ({ ...m, workspace: { path: f.dir, base: null, shared: true } }))).find(m => m.persona === "critic");
   assert.deepEqual([formatted.model, formatted.backend, formatted.agentType], ["gemini-room", "antigravity", "fugato:gemini-native"]);
+
+  // Seats whose backing role is configured for Claude keep the built-in Codex model rather than inherit.
+  roleModelsSetup({ env, cwd: f.dir, models: ["verify=claude"] });
+  const claudeRoleMembers = resolveRoster({ roles: ["critic"], mapping: readPersonaModels(env), roleModels: roleModels() });
+  const claudeSeat = formatRoundtableStartMembers("rt-claude-role", claudeRoleMembers.map(m => ({ ...m, workspace: { path: f.dir, base: null, shared: true } }))).find(m => m.persona === "critic");
+  assert.deepEqual([claudeSeat.backend, claudeSeat.model], ["codex", "gpt-6.2-astra"]);
+  assert.doesNotMatch(claudeSeat.header, /inherit/);
 });
 
 test("selected persona inline tables and duplicate keys retain their TOML diagnostics", () => {
@@ -705,6 +712,15 @@ test("roundtable close removes only clean base worktrees and reports preserved c
   assert.equal(fs.readFileSync(path.join(dirty.workspace.path, "new.txt"), "utf8"), "Untracked evidence\n");
   assert.equal(fs.readFileSync(path.join(ignored.workspace.path, "ignored.log"), "utf8"), "Keep ignored evidence\n");
   assert.equal(run("git", ["rev-parse", "HEAD"], { cwd: committed.workspace.path }).stdout.trim(), head);
+
+  // Clean member worktrees are also removed on close after the chair checkout disappears.
+  const chair = path.join(makeTempDir("forum-chair-"), "temporary-chair");
+  assert.equal(run("git", ["worktree", "add", "--detach", chair, "HEAD"], { cwd: f.dir }).status, 0);
+  const goneChair = createRoom({ sessionId: f.env.CODEX_COMPANION_SESSION_ID, workspaceRoot: chair, goal: "Gone chair", members: resolveRoster({ roles: ["critic", "improver"] }) }, f.env);
+  assert.equal(run("git", ["worktree", "remove", chair], { cwd: f.dir }).status, 0);
+  const closedGone = json(f.call(["roundtable", "close", goneChair.roomId, "--json"]));
+  assert.equal(closedGone.workspaceCleanup.removed.length, 2);
+  assert.equal(closedGone.workspaceCleanup.kept.length, 0);
 });
 
 test("a member is seated by one fresh dispatch, posts only from its bound thread, and journals to the room's run", () => {
@@ -812,3 +828,198 @@ test("releaseMemberClaim clears claimedAt only when claimedAt matches, jobIds is
   updateMember(id, "improver", { threadId: "thread-1" }, f.env);
   assert.deepEqual(releaseMemberClaim(id, "improver", { claimedAt: threaded.claimedAt }, f.env), { released: false });
 });
+
+{
+  const g6Session = "g6-session";
+  const forumModule = new URL("../plugins/codex/scripts/lib/forum.mjs", import.meta.url).href;
+  const git = (cwd, ...args) => { const r = run("git", args, { cwd }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  function roomFixture({ repo = false, commit = false } = {}) {
+    const root = makeTempDir("forum-g6-"), cwd = path.join(root, "workspace");
+    fs.mkdirSync(cwd);
+    if (repo || commit) initGitRepo(cwd);
+    if (commit) git(cwd, "commit", "--allow-empty", "-m", "Base");
+    const env = { ...process.env, CODEX_COMPANION_HOME: path.join(root, "isolated"), CODEX_COMPANION_SESSION_ID: g6Session };
+    const input = { goal: "Verify the room", sessionId: g6Session, workspaceRoot: cwd, members: resolveRoster({ roles: ["critic", "improver"] }) };
+    const create = (changes = {}) => createRoom({ ...input, ...changes }, env);
+    const cli = (args, stdin = "") => run(process.execPath, [script, ...args], { cwd, env, input: stdin });
+    const rooms = path.join(env.CODEX_COMPANION_HOME, "duet", "roundtables");
+    const post = (roomId, who, kind, body, extra) => postEvent(roomId, who, { kind, body, ...extra }, env);
+    return { root, cwd, env, input, create, cli, rooms, post };
+  }
+
+  test("discovery survives unpublished rooms and recovers a dead creator's Git registration", () => {
+    const f = roomFixture({ commit: true }), healthy = f.create();
+    const before = git(f.cwd, "worktree", "list", "--porcelain");
+    const child = run(process.execPath, ["--input-type=module", "-e", `
+      import fs from "node:fs"; import { createRoom } from ${JSON.stringify(forumModule)};
+      const rename = fs.renameSync;
+      fs.renameSync = (src, dst) => { if (dst.endsWith("/room.json")) process.exit(75); rename(src, dst); };
+      createRoom(${JSON.stringify({ ...f.input, sessionId: "other-session" })});
+    `], { env: f.env });
+    assert.equal(child.status, 75, child.stderr);
+    assert.notEqual(git(f.cwd, "worktree", "list", "--porcelain"), before);
+    const legacy = path.join(f.rooms, "rt-unpublished-legacy"); fs.mkdirSync(legacy);
+    assert.deepEqual(listRooms(g6Session, f.env).map(room => room.roomId), [healthy.roomId]);
+    assert.equal(git(f.cwd, "worktree", "list", "--porcelain"), before);
+    assert.deepEqual(fs.readdirSync(f.rooms).sort(), [healthy.roomId, path.basename(legacy)].sort());
+  });
+
+  test("adoption hides foreign job details and close cleans up using the selection in the log", () => {
+    const f = roomFixture({ commit: true }), room = f.create(), [member] = room.members;
+    const dir = path.join(resolveStateDirForRoot(member.workspace.path, f.env), "jobs");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "moved.json"), JSON.stringify({ id: "moved", sessionId: "other", status: "running", summary: "foreign summary" }));
+    updateMember(room.roomId, member.name, { jobIds: ["moved"] }, f.env);
+    const candidate = f.post(room.roomId, "critic", "candidate", "Changes");
+    f.post(room.roomId, "chair", "decision", "Selected", { selects: candidate.seq, unreviewed: "Chair verified" });
+    const status = json(f.cli(["roundtable", "status", room.roomId, "--json"]));
+    assert.equal(status.members[0].jobs[0].status, "unavailable");
+    assert.doesNotMatch(JSON.stringify(status), /foreign summary/);
+    const closed = json(f.cli(["roundtable", "close", room.roomId, "--json"]));
+    assert.equal(closed.selectedCandidate.seq, candidate.seq); assert.equal(closed.workspaceCleanup.removed.length, 2);
+  });
+
+  test("pending filters chair history before serialization and pages large recipient batches", () => {
+    const f = roomFixture(), room = f.create(), id = room.roomId;
+    const first = f.post(id, "critic", "finding", "Evidence", { mentions: ["chair"], title: "界".repeat(160) });
+    const rows = Array.from({ length: 1200 }, (_, i) => ({ ...first, seq: i + 1, thread: i + 1, initial: !i }));
+    fs.writeFileSync(path.join(f.rooms, id, "events.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    const page = (chairs, next) => {
+      const result = f.cli(["forum", "pending", "--delivery", "--json"], JSON.stringify({ chairs, next }));
+      const data = json(result);
+      assert.ok(Buffer.byteLength(result.stdout) < 128 * 1024);
+      return { entries: data, next: data.at(-1)?.nextPage };
+    };
+    assert.deepEqual(page({ [id]: 1199 }).entries[0].events.map(row => row.seq), [1200]);
+    assert.equal(page({}).entries[0].events.length, 20);
+    for (let i = 0; i < 4; i++) {
+      const other = f.create().roomId;
+      fs.copyFileSync(path.join(f.rooms, id, "events.jsonl"), path.join(f.rooms, other, "events.jsonl"));
+    }
+    const firstPage = page({}); assert.ok(firstPage.next);
+    const secondPage = page({}, firstPage.next);
+    assert.equal(new Set([...firstPage.entries, ...secondPage.entries].map(row => row.roomId)).size, 5);
+  });
+
+  test("sealed decision acknowledgement leaves the earlier peer request pending after unsealing", () => {
+    const f = roomFixture(), id = f.create().roomId;
+    f.post(id, "critic", "request", "Peer request", { mentions: ["improver"] });
+    f.post(id, "chair", "decision", "Chair decision");
+    const updates = () => pending(id, { windowMs: 0 }, f.env).find(row => row.name === "improver")?.events.map(e => e.seq) ?? [];
+    assert.deepEqual(updates(), [2]); ack(id, "improver", 2, f.env);
+    f.post(id, "improver", "finding", "Initial");
+    assert.deepEqual(updates(), [1]);
+    ack(id, "improver", 2, f.env, { sealed: true }); assert.deepEqual(updates(), [1]);
+    ack(id, "improver", 1, f.env); assert.deepEqual(updates(), []);
+  });
+
+  test("a dead pre-binding launcher is reclaimable only without an unresolved reservation", () => {
+    const f = roomFixture(), id = f.create().roomId;
+    const claim = () => updateMember(id, "critic", { claim: true }, f.env);
+    const child = run(process.execPath, ["--input-type=module", "-e", `
+      import { updateMember } from ${JSON.stringify(forumModule)};
+      updateMember(${JSON.stringify(id)}, "critic", { claim: true }); console.log(process.pid);
+    `], { env: f.env });
+    assert.equal(child.status, 0, child.stderr);
+    const status = () => roundtableStatus({ sessionId: g6Session, roomId: id }, f.env);
+    assert.match(status().attention[0].summary, /retry the fresh dispatch/);
+    const stateDir = resolveStateDirForRoot(f.cwd, f.env); fs.mkdirSync(stateDir, { recursive: true });
+    const index = path.join(stateDir, "state.json");
+    fs.writeFileSync(index, JSON.stringify({ jobs: [{ launcherPid: Number(child.stdout), sessionId: g6Session, status: "queued" }] }));
+    assert.throws(claim, /already dispatched/);
+    fs.writeFileSync(index, JSON.stringify({ jobs: [] }));
+    assert.equal(claim().claimPid, process.pid); assert.throws(claim, /already dispatched/);
+  });
+
+  test("committed posts and closing decisions survive metadata faults and retries", t => {
+    const f = roomFixture(), id = f.create().roomId, rename = fs.renameSync;
+    const failure = t.mock.method(fs, "renameSync", (src, dst) => {
+      if (dst.endsWith("room.json")) throw Object.assign(new Error("Room write failed"), { code: "EIO" });
+      return rename(src, dst);
+    });
+    const send = () => f.post(id, "critic", "finding", "One post", { operationId: "dispatch-1" });
+    assert.equal(send().seq, 1); assert.equal(send().seq, 1);
+    assert.throws(() => f.post(id, "critic", "finding", "Changed", { operationId: "dispatch-1" }), /different content/);
+    const member = { kind: "member", name: "critic", jobId: "active-job" };
+    assert.equal(f.post(id, member, "idea", "A native retry").seq, 2);
+    assert.equal(f.post(id, member, "idea", "A native retry").seq, 2);
+    const close = () => f.post(id, "chair", "decision", "Done", { closesRoom: true });
+    assert.equal(close().seq, 3); assert.equal(readRoom(id, f.env).status, "closed");
+    assert.equal(setStatus(id, "closed", f.env).status, "closed");
+    failure.mock.restore();
+    const retry = json(f.cli(["roundtable", "close", id, "--json"], "Done"));
+    assert.equal(retry.closingDecision.seq, 3);
+    assert.equal(readRoom(id, f.env).nextSeq, 4);
+  });
+
+  test("failure to read an existing HEAD commit aborts seat creation", () => {
+    const f = roomFixture({ commit: true });
+    const oid = git(f.cwd, "rev-parse", "HEAD").trim();
+    fs.unlinkSync(path.join(f.cwd, ".git", "objects", oid.slice(0, 2), oid.slice(2)));
+    assert.throws(() => f.create(), /starting commit|Git repository/);
+    fs.writeFileSync(path.join(f.cwd, ".git", "refs", "heads", "main"), "broken ref\n");
+    assert.throws(() => f.create(), /starting commit/);
+    assert.deepEqual(fs.readdirSync(f.rooms), []);
+  });
+
+  test("future index offsets and legacy out-of-range cursors cannot hide unread posts", () => {
+    const f = roomFixture(), id = f.create().roomId;
+    f.post(id, "critic", "idea", "Start");
+    const read = opts => readIndex(id, "critic", opts, f.env);
+    assert.equal(read({ after: 5000 }).cursor, 1); f.post(id, "chair", "decision", "Next");
+    assert.ok(unreadFooter(id, "critic", f.env)); assert.equal(read({}).events.at(-1).seq, 2);
+    const file = path.join(f.rooms, id, "room.json"), room = JSON.parse(fs.readFileSync(file));
+    room.members[0].indexCursor = 9000; fs.writeFileSync(file, JSON.stringify(room));
+    assert.equal(read({}).events.at(-1).seq, 2);
+  });
+
+  test("committed candidate patches are independent of a failing dirty-file scan", t => {
+    const f = roomFixture({ commit: true }), room = f.create(), [member] = room.members, cwd = member.workspace.path;
+    fs.writeFileSync(path.join(cwd, "answer"), "candidate value\n"); git(cwd, "add", "answer"); git(cwd, "commit", "-m", "Candidate");
+    const spawnSyncOrig = childProcess.spawnSync;
+    const mock = t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+      if (command === "git" && args[0] === "status") return { error: Object.assign(new Error("Too much output"), { code: "ENOBUFS" }) };
+      return spawnSyncOrig(command, args, options);
+    });
+    syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+    assert.match(candidateWorkspaceDiff(room, member, f.env).patch, /\+candidate value/);
+  });
+
+  test("seat authorization, explicit budgets and speed including ultrafast survive the start CLI", () => {
+    const f = roomFixture(), cli = flags => f.cli(["roundtable", "start", "--roles", "critic,improver", ...flags, "--json"], "Goal");
+    const room = json(cli(["--seat", "critic:sandbox=read-only", "--seat", "critic:max-tokens=1200", "--seat", "critic:max-minutes=.25",
+      "--seat", "improver:speed=fast"]));
+    assert.match(room.members[0].header, /--sandbox read-only --max-tokens 1200 --max-minutes .25 /);
+    assert.match(room.members[1].header, /--fast /); assert.doesNotMatch(room.members[1].header, /--normal/);
+    const ufRoom = json(cli(["--seat", "improver:speed=ultrafast"]));
+    assert.match(ufRoom.members[0].header, /--normal /);
+    assert.match(ufRoom.members[1].header, /--ultrafast /); assert.doesNotMatch(ufRoom.members[1].header, /--normal/);
+    const seat = { ...room.members[0], backend: "antigravity", model: "gemini-4-neon", dispatch: { sandbox: "danger-full-access", "max-minutes": "2" } };
+    assert.match(formatRoundtableStartMembers(room.roomId, [seat])[0].header, /--sandbox danger-full-access --max-minutes 2/);
+    for (const dispatch of [{ sandbox: "read-only" }, { speed: "fast" }, { "max-tokens": "1" }]) {
+      assert.throws(() => formatRoundtableStartMembers(room.roomId, [{ ...seat, dispatch }]), /Invalid roundtable/);
+    }
+    assert.throws(
+      () => formatRoundtableStartMembers(ufRoom.roomId, [{ ...seat, dispatch: { speed: "ultrafast" } }]),
+      /Invalid roundtable antigravity seat setting: speed=ultrafast\./
+    );
+    assert.equal(cli(["--seat", "critic:max-tokens=-1"]).status, 1);
+    assert.equal(cli(["--seat", "steward:sandbox=read-only"]).status, 1);
+  });
+
+  test("start and status identify shared seats in an unborn repository", () => {
+    const f = roomFixture({ repo: true }), room = json(f.cli(["roundtable", "start", "--roles", "critic,improver", "--json"], "Goal"));
+    assert.ok(room.members.every(member => member.workspace.shared && member.workspace.path === f.cwd));
+    assert.match(room.workspaceNotice, /share.*coordinate writes/i);
+    assert.match(f.cli(["roundtable", "status", room.roomId]).stdout, /shared; coordinate writes/);
+  });
+
+  test("control characters in a recorded directory are rejected before room publication", () => {
+    const f = roomFixture();
+    for (const control of ["\t", "\n"]) {
+      const cwd = path.join(f.root, `a${control}b`); fs.mkdirSync(cwd);
+      assert.throws(() => f.create({ workspaceRoot: cwd }), /control characters/);
+    }
+    assert.deepEqual(fs.readdirSync(f.rooms), []);
+  });
+}

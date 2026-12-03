@@ -2,8 +2,11 @@ import "./test-environment.mjs";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
+import { makeTempDir } from "./helpers.mjs";
+import { tryAcquireConcurrency } from "../plugins/codex/scripts/lib/concurrency.mjs";
 import {
   acpProcessGone,
   parseProcStatStartTime,
@@ -127,5 +130,104 @@ test("processIdentity compares recorded acpProcessStart independently of wall-cl
   currentTick = null;
   assert.equal(acpProcessGone(ownedJob), false);
   await stopOrphanedAcpGroup(ownedJob);
+  assert.deepEqual(signals, []);
+});
+
+test("an unconfirmed tree keeps its submitted slot after wrapper and leader exit", t => {
+  const root = makeTempDir("acp-unconfirmed-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, CODEX_COMPANION_HOME: path.join(root, "isolated") };
+  const ledger = path.join(env.CODEX_COMPANION_HOME, "duet", "concurrency", "slots.json");
+  const jobFile = path.join(root, "acp.json");
+  const deadPid = 2147483647;
+  const job = { backend: "antigravity", acpProcessPid: deadPid, acpProcessGroup: true, turnId: "turn",
+    acpTreeCleanupUnconfirmed: true, result: { turnEnded: true } };
+  fs.writeFileSync(jobFile, JSON.stringify(job));
+  const acquire = () => tryAcquireConcurrency({ limit: 1, jobFile, env });
+  acquire().submitted();
+  const [slot] = JSON.parse(fs.readFileSync(ledger));
+  fs.writeFileSync(ledger, JSON.stringify([{ ...slot, pid: deadPid }]));
+  assert.equal(acpProcessGone(job), false);
+  assert.equal(acquire(), null);
+  fs.writeFileSync(jobFile, JSON.stringify({ ...job, acpProcessExited: true }));
+  acquire().release();
+});
+
+test("a Linux exec launcher retains its verified identity and a coarse argv mismatch stays unresolved", async t => {
+  mockPlatform(t, "linux");
+  const pid = 42000;
+  const job = { acpExecutable: "/fixture/launcher", acpProcessGroup: true, acpProcessPid: pid, acpProcessStart: "linux:boot:200" };
+  let present = true;
+  const signals = [];
+  t.mock.method(process, "kill", (target, signal) => {
+    if (signal === 0) {
+      if (!present) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    } else {
+      assert.equal(target, -pid);
+      signals.push(signal);
+      if (signal === "SIGKILL") present = false;
+    }
+    return true;
+  });
+  t.mock.method(childProcess, "spawnSync", () => ({ status: 0, stdout: pid + " S Wed Jan  1 00:00:02 2025 /real/worker acp" }));
+  t.mock.method(fs, "readFileSync", file => {
+    if (file === "/proc/sys/kernel/random/boot_id") return "boot";
+    assert.equal(file, "/proc/42000/stat");
+    return pid + " (worker) S 1 42000 42000 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 200 0 0";
+  });
+  syncBuiltinESMExports();
+  assert.equal(acpProcessGone(job), false);
+  await stopOrphanedAcpGroup(job);
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  present = true;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  job.acpProcessStart = "ps:Wed Jan  1 00:00:02 2025";
+  assert.equal(acpProcessGone(job), false);
+  await stopOrphanedAcpGroup(job);
+  assert.equal(signals.length, 2);
+});
+
+test("cleans a surviving old group after leader exit and handles reused leaders safely", async t => {
+  mockPlatform(t, "linux");
+  const pid = 444, signals = [], state = { groupAlive: true, leaderAlive: false, pgid: 999 };
+  t.mock.method(process, "kill", (target, signal) => {
+    if (signal === 0) {
+      if (target === pid) {
+        if (!state.leaderAlive) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        return true;
+      }
+      if (target === -pid && state.groupAlive) return true;
+      throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    }
+    assert.equal(target, -pid);
+    signals.push(signal);
+    if (signal === "SIGKILL") state.groupAlive = false;
+    return true;
+  });
+  syncBuiltinESMExports();
+  const oldGroup = { acpProcessPid: pid, acpProcessGroup: true, acpProcessExited: true };
+  assert.equal(acpProcessGone(oldGroup), false);
+  await stopOrphanedAcpGroup(oldGroup);
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  assert.equal(acpProcessGone(oldGroup), true);
+
+  state.groupAlive = true; state.leaderAlive = true; state.pgid = 999; signals.length = 0;
+  t.mock.method(childProcess, "spawnSync", () => ({ status: 0,
+    stdout: `${state.pgid} S Wed Jan  1 00:00:02 2025 /unrelated acp` }));
+  t.mock.method(fs, "readFileSync", file => {
+    if (file === "/proc/sys/kernel/random/boot_id") return "current-boot\n";
+    if (file === `/proc/${pid}/stat`) return `${pid} (unrelated) S 1 ${pid} ${pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 200 0 0\n`;
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  });
+  syncBuiltinESMExports();
+  const reused = { acpProcessPid: pid, acpProcessGroup: true, acpProcessStart: "linux:old-boot:100" };
+  assert.equal(acpProcessGone(reused), false);
+  await stopOrphanedAcpGroup(reused);
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+
+  state.groupAlive = true; signals.length = 0;
+  state.pgid = pid;
+  assert.equal(acpProcessGone(reused), true);
+  await stopOrphanedAcpGroup(reused);
   assert.deepEqual(signals, []);
 });

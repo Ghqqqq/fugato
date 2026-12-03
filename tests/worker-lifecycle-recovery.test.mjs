@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lifecycleHarness } from './fake-codex-fixture.mjs';
-import { unresolvedTask } from '../plugins/codex/scripts/lib/state.mjs';
+import { unresolvedTask, resolveJobFile } from '../plugins/codex/scripts/lib/state.mjs';
+import { buildSingleJobSnapshot, buildStatusSnapshot, isDeadReviewWrapper, reconcileDeadReviewWrapper } from '../plugins/codex/scripts/lib/job-control.mjs';
 const {
   fs, path, makeTempDir, resolveStateDir, run, resolveIsolatedCodexHome, writeJobFile, upsertJob, readJobFile, JobRuntime, renewLease, markOwnerAttachment, adoptJob, ownershipNotice, answerQuestion, spawnOwned, script, alive, fixture, json, directLines, direct, waitUntil
 } = await lifecycleHarness();
@@ -165,4 +166,165 @@ test("a direct wait whose parent exits stops its worker; unconfirmed interruptio
   changeServer(indexOnly, { ignoreInterrupt: false });
   assert.equal(json(run("/bin/sh", ["-c", pending.blockers[0].cancelCommand], { cwd: indexOnly.repo, env: indexOnly.env })).confirmation, "confirmed");
   assert.equal(direct(indexOnly.call("task", "--thread", indexJob.threadId, "--direct", "fixture")).status, "completed");
+});
+
+const interceptTaskWorkerSpawn = body => `const spawnSync = cp.spawnSync;
+  cp.spawnSync = function(command, args, ...rest) {
+    if (command === process.execPath && args[0] === '--input-type=module' &&
+        JSON.parse(args.at(-1)).args.includes('task-worker')) { ${body} }
+    return spawnSync.call(this, command, args, ...rest);
+  };`;
+
+function runWithPreload(f, source, args) {
+  const preload = path.join(f.dir, "inject.mjs");
+  fs.writeFileSync(preload, `import cp from "node:child_process"; import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+    ${source}
+    syncBuiltinESMExports();`);
+  return run(process.execPath, ["--import", preload, script, ...args], { cwd: f.repo, env: f.env });
+}
+
+test("private PID receipts recover dead workers, fence late claims, and confirm cancelled abandoned reservations", () => {
+  const f = fixture("review-ok");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const launch = json(runWithPreload(f, interceptTaskWorkerSpawn("return {status: 0, stdout: '2147483647'};"),
+    ["task", "--background", "--json", "Dispatch"]));
+  assert.equal(storedJob(f, launch.jobId).pid, 2147483647);
+  const seed = (id, patch) => {
+    const job = { id, jobClass: "task", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID,
+      launcherPid: 2147483647, pid: null, createdAt: "2000-01-01T00:00:00.000Z", status: "queued",
+      turnSubmission: null, startedAt: null, ...patch };
+    upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
+    return job;
+  };
+  const dead = seed("task-dead-reservation", {});
+  assert.equal(json(f.call("status", dead.id, "--json")).job.status, "failed");
+  assert.equal(storedJob(f, dead.id).result.turnStatus, "notStarted");
+  assert.equal(f.call("task-worker", "--job-id", dead.id).status, 0);
+  assert.equal(storedJob(f, dead.id).executionClaim, undefined);
+  assert.equal(json(f.call("status", launch.jobId, "--json")).job.status, "failed");
+  // An abandoned reservation with accepted cancellation records a confirmed stop before turn start.
+  const cancelled = seed("task-abandoned-cancel", { cancelRequested: { reason: "cancelled_by_user" } });
+  json(f.call("status", cancelled.id, "--json"));
+  const saved = storedJob(f, cancelled.id);
+  assert.deepEqual([saved.status, saved.result.turnStatus, saved.result.interruptionReason, saved.result.interruptionConfirmed],
+    ["cancelled", "notStarted", "cancelled_by_user", true]);
+});
+
+test("definitive spawn failure settles immediately while an ambiguous handshake allows a claim", () => {
+  for (const definitive of [true, false]) {
+    const f = fixture("review-ok");
+    f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+    const failure = runWithPreload(f, interceptTaskWorkerSpawn("return {status: null, stdout: '', error: new Error('lost handshake')};") +
+      `cp.spawn = () => { throw Object.assign(new Error('fallback failed'), {firstSpawnFailed: ${definitive}}); };`,
+    ["task", "--background", "--json", "Dispatch"]);
+    assert.equal(failure.status, 1);
+    const [job] = JSON.parse(fs.readFileSync(path.join(resolveStateDir(f.repo, f.env), "state.json"), "utf8")).jobs;
+    assert.equal(job.status, definitive ? "failed" : "queued");
+    if (definitive) assert.equal(storedJob(f, job.id).result.turnStatus, "notStarted");
+    else {
+      assert.ok(storedJob(f, job.id).launchUncertainAt);
+      assert.equal(json(f.call("status", job.id, "--json")).job.status, "queued");
+      const claimed = f.call("task-worker", "--job-id", job.id);
+      assert.equal(claimed.status, 0, claimed.stderr);
+      assert.equal(storedJob(f, job.id).status, "completed");
+    }
+  }
+});
+
+test("implicit cancel interrupts the exact turn when its wrapper dies before stop acceptance", () => {
+  const f = fixture("lost-turn:inProgress");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const now = Math.floor(Date.now() / 1000);
+  fs.writeFileSync(path.join(f.dir, "fake-codex-state.json"), JSON.stringify({ appServerStarts: 0, threads: [
+    { id: "thread", cwd: f.repo, createdAt: now, updatedAt: now, turns: [{ id: "turn", status: "inProgress", items: [], startedAt: now, completedAt: null }] }
+  ] }));
+  const job = { id: "dead-implicit", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+    jobClass: "task", kind: "task", request: { cwd: f.repo }, createdAt: new Date().toISOString(), status: "running",
+    threadId: "thread", turnId: "turn", pid: 2147483647, logFile: path.join(f.dir, "worker.log") };
+  upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
+  const report = json(f.call("cancel", "--json"));
+  assert.equal(report.status, "cancelled");
+  assert.equal(report.confirmation, "confirmed");
+  assert.equal(report.turnInterrupted, true);
+  assert.ok(f.requests().some(r => r.method === "turn/interrupt" && r.params.threadId === "thread" && r.params.turnId === "turn"));
+});
+
+test("a cancelled unsubmitted job, report, artifact and cancel reply agree", () => {
+  const f = fixture("review-ok");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const job = { id: "unsubmitted-cancel", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+    jobClass: "task", kind: "task", request: { cwd: f.repo }, createdAt: new Date().toISOString(), status: "failed",
+    turnSubmission: null, threadId: null, logFile: path.join(f.dir, "worker.log") };
+  upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
+  const reply = json(f.call("cancel", job.id, "--json"));
+  const saved = storedJob(f, job.id);
+  assert.deepEqual([reply.status, saved.status, saved.report.status, saved.result.workerStatus], Array(4).fill("cancelled"));
+  assert.equal(saved.turnResolution, "notStarted");
+  assert.equal(saved.result.turnEnded, true);
+  assert.equal(readJobFile(saved.resultFile).interruptionReason, "cancelled_by_user");
+  for (const output of [reply, json(f.call("cancel", job.id, "--json"))]) {
+    assert.deepEqual([output.confirmation, output.turnInterruptAttempted, output.turnInterrupted], ["confirmed", false, false]);
+  }
+});
+
+test("wait leaves a live index-only launch intact and recovers an abandoned one", () => {
+  const f = fixture("review-ok");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const id = "launch-index-only";
+  upsertJob(f.repo, { id, workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+    jobClass: "task", direct: true, launcherPid: process.pid, status: "queued", createdAt: new Date().toISOString() });
+  const args = ["wait", id, "--owner", "owner", "--timeout-sec", "1", "--direct"];
+  assert.equal(direct(f.call(...args)).status, "queued");
+  assert.equal(fs.existsSync(resolveJobFile(f.repo, id)), false);
+  upsertJob(f.repo, { id, launcherPid: 2147483647 });
+  assert.equal(direct(f.call(...args), 1).status, "failed");
+  assert.equal(storedJob(f, id).turnResolution, "notStarted");
+});
+
+test("dead review wrapper reconciles to terminal unknown outcome while preserving live reviews", () => {
+  const cwd = makeTempDir("dead-review-");
+  const deadPid = 2147483647, jobsDir = path.join(resolveStateDir(cwd), "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const seed = (id, patch) => {
+    const record = { id, jobClass: "review", workspaceRoot: cwd, status: "running", phase: "reviewing",
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      rawOutputFile: path.join(jobsDir, `${id}.output.txt`), resultFile: path.join(jobsDir, `${id}.result.json`),
+      turnSubmission: { at: new Date().toISOString(), transport: "broker", threadId: `thr_${id}` },
+      threadId: `thr_${id}`, turnId: `turn_${id}`, ...patch };
+    upsertJob(cwd, record); writeJobFile(cwd, id, record);
+    return record;
+  };
+  const deadSingle = seed("review-dead-single", { pid: deadPid });
+  const deadList = seed("review-dead-list", { pid: deadPid });
+  const liveWrapper = seed("review-live-wrapper", { pid: process.pid });
+  const liveLauncher = seed("review-live-launcher", { pid: deadPid, launcherPid: process.pid });
+  const liveOwner = seed("review-live-owner", { pid: deadPid, ownerAttached: true, ownerWaitPid: process.pid });
+  const noPid = seed("review-no-pid", {});
+
+  assert.equal(isDeadReviewWrapper(deadSingle), true);
+  for (const live of [liveWrapper, liveLauncher, liveOwner, noPid]) assert.equal(isDeadReviewWrapper(live), false, live.id);
+
+  const single = buildSingleJobSnapshot(cwd, deadSingle.id);
+  assert.equal(single.job.status, "failed");
+  assert.equal(single.job.pid, null);
+  assert.equal(single.job.turnEnded, false);
+  assert.equal(single.job.turnResolution, "unknown");
+  assert.equal(single.job.recovered, true);
+  assert.equal(single.job.blockers[0].code, "review_wrapper_exited");
+  assert.equal(single.job.blockers[0].threadId, deadSingle.threadId);
+  assert.equal(single.job.blockers[0].turnId, deadSingle.turnId);
+  assert.equal(fs.existsSync(deadSingle.resultFile), true);
+  assert.equal(fs.existsSync(deadSingle.rawOutputFile), true);
+  assert.equal(reconcileDeadReviewWrapper(cwd, deadSingle), null, "already-reconciled dead review is idempotent");
+
+  const all = buildStatusSnapshot(cwd);
+  const runningIds = new Set(all.running.map(j => j.id));
+  assert.equal(runningIds.has(deadSingle.id), false);
+  assert.equal(runningIds.has(deadList.id), false);
+  for (const live of [liveWrapper, liveLauncher, liveOwner, noPid]) assert.equal(runningIds.has(live.id), true, live.id);
+  const listedDead = [all.latestFinished, ...all.recent].filter(Boolean).find(j => j.id === deadList.id);
+  assert.equal(listedDead?.status, "failed");
+  assert.equal(listedDead.turnResolution, "unknown");
+  assert.equal(listedDead.blockers[0].code, "review_wrapper_exited");
+  assert.equal(buildSingleJobSnapshot(cwd, liveWrapper.id).job.status, "running");
 });

@@ -52,6 +52,17 @@ test("stageApprovalArtifact writes 0700/0600 exclusive files, reuses identical c
   // Identical content reuses the existing file.
   assert.deepEqual(stageApprovalArtifact(repo, jobId, text, env), staged);
 
+  // Verification and restaging both require descriptor mode 0600 on POSIX.
+  if (process.platform !== "win32") {
+    for (const mode of [0o644, 0o400]) {
+      fs.chmodSync(staged.path, mode);
+      assert.equal(verifyApprovalArtifact(staged), false);
+      assert.throws(() => stageApprovalArtifact(repo, jobId, text, env));
+    }
+    fs.chmodSync(staged.path, 0o600);
+    assert.deepEqual(stageApprovalArtifact(repo, jobId, text, env), staged);
+  }
+
   // Different content at the same hash path is rejected without overwriting.
   const otherText = "different payload";
   const otherSha = createHash("sha256").update(otherText, "utf8").digest("hex");

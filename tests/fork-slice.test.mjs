@@ -137,6 +137,24 @@ test("fork byte caps keep newest context and complete tool exchanges, never orph
   for (const [input, options] of [[['{"type":'], {}], [["null"], {}], [[], { budgetBytes: 0 }], [lines([boundary(), summary()]), { budgetBytes: 100 }]]) {
     assert.throws(() => sliceClaudeTranscript(input, options));
   }
+
+  // Falls back to an older complete exchange or note after repaired-size eviction.
+  const pairEntries = [
+    { type: "assistant", uuid: "12345678-1234-1234-1234-123456789001", parentUuid: null, message: { content: [{ type: "tool_use", id: "sample" }] } },
+    { type: "user", uuid: "12345678-1234-1234-1234-123456789002", parentUuid: "12345678-1234-1234-1234-123456789001",
+      message: { content: [{ type: "tool_result", tool_use_id: "sample", content: "Done" }] } }
+  ];
+  const newestLarge = { type: "assistant", uuid: "12345678-1234-1234-1234-123456789003", parentUuid: null, message: { content: "A".repeat(600) } };
+  const exactBudget = Buffer.byteLength(JSON.stringify(newestLarge));
+  const fallbackLines = lines([...pairEntries, newestLarge]);
+  const fallbackSliced = sliceClaudeTranscript(fallbackLines, { budgetBytes: exactBudget });
+  assert.deepEqual(fallbackSliced.lines.map(JSON.parse), pairEntries);
+  assert.equal(fallbackSliced.meta.droppedEntries, 1);
+  assert.equal(fallbackSliced.meta.slicedBytes, bytes(fallbackSliced.lines));
+  assert.deepEqual(sliceClaudeTranscript(fallbackLines, { budgetBytes: exactBudget + 1 }).lines.map(JSON.parse), [newestLarge]);
+  const note = { type: "system" }, pairedLines = lines(pairEntries);
+  const pairBudget = bytes(pairedLines) - 1;
+  assert.deepEqual(sliceClaudeTranscript([JSON.stringify(note), ...pairedLines], { budgetBytes: pairBudget }).lines.map(JSON.parse), [note]);
 });
 
 test("fork snapshots preserve source identity and private staging, ignore later appends and clean up failed reads", t => {
@@ -270,4 +288,20 @@ test("session snapshots refuse a leaf replaced after validation before reading a
     }
   }
   assert.equal(fs.readFileSync(outside, "utf8"), "OUTSIDE_CONTENT");
+});
+
+test("fork filters thinking from structured auxiliary tool results before sizing", () => {
+  for (const data of ["opaque", "X".repeat(20000)]) {
+    const blocks = [{ type: "thinking", thinking: "private" }, { type: "redacted_thinking", data }, { type: "text", text: "keep" }];
+    const call = { type: "assistant", uuid: "call", message: { content: [{ type: "tool_use", id: "id", name: "test", input: {} }] } };
+    const primary = { type: "tool_result", tool_use_id: "id", content: blocks };
+    for (const [aux, filtered] of [[blocks, blocks.slice(-1)], [{ result: { content: blocks } }, { result: { content: blocks.slice(-1) } }]]) {
+      const result = { type: "user", parentUuid: "call", message: { content: [primary] }, toolUseResult: aux };
+      const slice = sliceClaudeTranscript([call, result].map(x => JSON.stringify(x)));
+      const retained = JSON.parse(slice.lines[1]);
+      assert.deepEqual(retained.toolUseResult, filtered);
+      assert.deepEqual(retained.message.content[0].content, blocks.slice(-1));
+      assert.equal(slice.meta.trimmedToolResults, 0);
+    }
+  }
 });

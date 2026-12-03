@@ -7,6 +7,7 @@ import { makeTempDir, initGitRepo, run, waitForCondition } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { readJobFile, resolveStateDir, updateJob, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { defaultSandboxSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { requestGrantsInSession } from "../plugins/codex/scripts/lib/worker-resolve.mjs";
 
 const duet = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
 function withEnv(env, fn) {
@@ -164,4 +165,86 @@ test("background task persists and reports the deliberately requested sandbox", 
   assert.deepEqual(f.state().lastTurnStart.sandboxPolicy, { type: "dangerFullAccess" });
   assert.deepEqual([f.state().lastTurnStart.serviceTier, f.state().lastTurnStart.effort], ["priority", "max"]);
   for (const launch of f.state().launches) assert.equal(fs.realpathSync(launch.home), fs.realpathSync(f.env.CODEX_COMPANION_HOME));
+});
+
+test("creating a nested repository mid-turn keeps artifacts under the admitted workspace", () => {
+  const f = fixture(), cwd = path.join(f.repo, "pkg");
+  fs.mkdirSync(cwd);
+  const preload = path.join(f.dir, "nested-repo.cjs");
+  fs.writeFileSync(preload, `const cp = require("node:child_process"), fs = require("node:fs");
+    const write = fs.writeFileSync;
+    fs.writeFileSync = function(file, data, ...rest) {
+      if (typeof file === "string" && typeof data === "string" && data.includes('"turnInterruptAttempted"') &&
+          !fs.existsSync(${JSON.stringify(path.join(cwd, ".git"))})) {
+        cp.execFileSync("git", ["init", "-q", ${JSON.stringify(cwd)}]);
+      }
+      return write.call(this, file, data, ...rest);
+    };`);
+  const result = f.json(run(process.execPath, ["-r", preload, f.script, "task", "--cwd", cwd, "--json", "Run"], { cwd: f.repo, env: f.env }));
+  assert.ok(fs.existsSync(path.join(cwd, ".git")));
+  const job = f.stored(result.jobId);
+  assert.equal(result.ownerId, job.ownerId);
+  assert.equal(result.resultFile, job.resultFile);
+  assert.equal(JSON.parse(fs.readFileSync(result.resultFile, "utf8")).jobId, job.id);
+});
+
+test("inheriting request grants requires a nonempty matching original session", () => {
+  const job = { request: {}, sessionId: null, dispatchSessionId: null };
+  assert.equal(requestGrantsInSession(job, null), false);
+  assert.equal(requestGrantsInSession({ ...job, sessionId: "B", dispatchSessionId: "A" }, "B"), false);
+  assert.equal(requestGrantsInSession({ ...job, sessionId: "A", dispatchSessionId: "A" }, "A"), true);
+});
+
+test("task --ultrafast sends serviceTier ultrafast on turn/start; follow-ups inherit it and --normal resets it", () => {
+  const f = fixture();
+  f.env.CODEX_COMPANION_SESSION_ID = "ultrafast-session";
+  fs.mkdirSync(f.env.CODEX_COMPANION_HOME, { recursive: true });
+  fs.writeFileSync(path.join(f.env.CODEX_COMPANION_HOME, "models_cache.json"), JSON.stringify({
+    fetched_at: "2026-12-01T00:00:00Z",
+    models: [{
+      slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol",
+      supported_reasoning_levels: [{ effort: "high" }], default_reasoning_level: "high",
+      service_tiers: [{ id: "priority", name: "Priority" }, { id: "ultrafast", name: "Ultrafast" }]
+    }]
+  }));
+  const invoke = (args, input = "Run the fixture.") => run(process.execPath, [duet, ...args], { cwd: f.repo, env: f.env, input });
+
+  const first = f.json(invoke(["task", "--fresh", "--model", "gpt-6.2-sol", "--effort", "high", "--ultrafast"]));
+  assert.equal(first.status, "completed");
+  assert.equal(f.state().lastTurnStart.serviceTier, "ultrafast");
+  assert.equal(f.json(f.call("result", first.jobId, "--details")).serviceTier, "ultrafast");
+
+  const viaTo = f.json(invoke(["task", "--to", first.worker], "Follow up via --to."));
+  assert.equal(viaTo.status, "completed");
+  assert.equal(f.state().lastTurnStart.serviceTier, "ultrafast");
+
+  const badContinue = invoke(["task", "--continue", viaTo.jobId, "--ultrafast"], "Should fail.");
+  assert.equal(badContinue.status, 1);
+  assert.match(badContinue.stderr, /--continue inherits the original job's ultrafast setting/);
+  const viaContinue = f.json(invoke(["task", "--continue", viaTo.jobId], "Follow up via --continue."));
+  assert.equal(viaContinue.status, "completed");
+  assert.equal(f.state().lastTurnStart.serviceTier, "ultrafast");
+
+  const reset = f.json(invoke(["task", "--to", first.worker, "--normal"], "Reset speed to normal."));
+  assert.equal(reset.status, "completed");
+  assert.equal(f.state().lastTurnStart.serviceTier, null);
+  assert.equal(f.json(f.call("result", reset.jobId, "--details")).serviceTier, null);
+
+  const toFast = f.json(invoke(["task", "--to", first.worker, "--fast"], "Switch to fast."));
+  assert.equal(toFast.status, "completed");
+  assert.equal(f.state().lastTurnStart.serviceTier, "priority");
+});
+
+test("conflicting speed flags are rejected before launch and help documents --ultrafast", () => {
+  const f = fixture();
+  const invoke = (args, input = "Must not start.") => run(process.execPath, [duet, ...args], { cwd: f.repo, env: f.env, input });
+  for (const flags of [["--fast", "--ultrafast"], ["--normal", "--ultrafast"]]) {
+    const failed = invoke(["task", ...flags]);
+    assert.equal(failed.status, 1, flags.join(" "));
+    assert.match(failed.stderr, /Choose one of --fast, --normal or --ultrafast\./, flags.join(" "));
+  }
+  assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
+  const help = invoke(["task", "--help"], "");
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /--ultrafast/);
 });

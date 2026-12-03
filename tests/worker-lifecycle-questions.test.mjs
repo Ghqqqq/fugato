@@ -1,7 +1,13 @@
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
 import { lifecycleHarness } from './fake-codex-fixture.mjs';
+import { waitForCondition } from './helpers.mjs';
+import { answerableQuestion } from '../plugins/codex/scripts/lib/job-runtime.mjs';
+import { resolveWorkerTarget } from '../plugins/codex/scripts/lib/worker-resolve.mjs';
 const {
   fs, path, makeTempDir, resolveStateDir, run, writeJobFile, upsertJob, updateJob, readJobFile, resolveJobFile, answerQuestion, askParentQuestion, progressSnapshot, PARENT_BRIDGE_ENV, splitRawArgumentString, bridgeScript, spawnOwned, script, alive, fixture, json, direct, directError, waitUntil, job
 } = await lifecycleHarness();
@@ -398,4 +404,74 @@ test("a SIGKILLed owner wait is replaced by answer --direct without interrupting
     for (const wait of waits) wait.child.kill("SIGTERM");
     await Promise.all(waits.map(wait => wait.result));
   }
+});
+
+test("a by-name answer cannot acquire the owner that just adopted the indexed job", () => {
+  const cwd = makeTempDir("adopted-answer-");
+  const original = { id: "task-adopted", jobClass: "task", workspaceRoot: cwd, sessionId: "session-a",
+    agentName: "Ada", ownerId: "old", status: "running", pendingQuestion: { id: "q" }, createdAt: new Date().toISOString() };
+  upsertJob(cwd, original); writeJobFile(cwd, original.id, original);
+  for (const patch of [{ sessionId: "B" }, { agentName: "Other" }, {}]) {
+    writeJobFile(cwd, original.id, { ...original, ownerId: "replacement", ...patch });
+    assert.throws(() => resolveWorkerTarget(cwd, "Ada", { command: "answer", pending: true, sessionId: original.sessionId }), /ownership changed/);
+  }
+});
+
+test("MCP notifications/cancelled targets one queued or admitted request and suppresses late answers", async t => {
+  const cwd = makeTempDir("bridge-cancel-"), id = "cancel-call";
+  const file = writeJobFile(cwd, id, { id, workspaceRoot: cwd, status: "running", threadId: "t1", turnId: "t2",
+    ownerId: "owner", sessionId: "chair", turnSubmission: { at: new Date().toISOString() }, request: { backend: "antigravity" } });
+  const child = spawn(process.execPath, [bridgeScript], { cwd, stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, CODEX_COMPANION_BRIDGE_BACKEND: "antigravity", [PARENT_BRIDGE_ENV.cwd]: cwd, [PARENT_BRIDGE_ENV.jobId]: id } });
+  const closed = once(child, "close");
+  t.after(async () => { child.kill(); await closed; });
+  const replies = [];
+  createInterface({ input: child.stdout }).on("line", line => replies.push(JSON.parse(line)));
+  const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  const ask = (reqId, question) => send({ id: reqId, method: "tools/call", params: { name: "ask_parent", arguments: { question } } });
+  const pending = () => readJobFile(file).pendingQuestion;
+  ask(7, "First question?");
+  const first = await waitForCondition(pending, "first question", 4000);
+  ask(8, "Queued question?");
+  await waitForCondition(() => readJobFile(file).questionQueue?.length === 2, "second ticket", 4000);
+  send({ method: "notifications/cancelled", params: { requestId: 8 } });
+  await waitForCondition(() => readJobFile(file).questionQueue?.length === 1, "queued cancellation", 3000);
+  assert.equal(pending().id, first.id);
+  send({ method: "notifications/cancelled", params: { requestId: 7 } });
+  await waitForCondition(() => !pending() && !readJobFile(file).questionQueue?.length, "slot cancellation", 3000);
+  assert.equal(readJobFile(file).lastQuestion.resolution, "cancelled");
+  assert.throws(() => answerQuestion(cwd, id, first.id, "Too late", "owner"), /no longer pending/);
+  ask(9, "Still listening?");
+  const next = await waitForCondition(pending, "next question", 4000);
+  answerQuestion(cwd, id, next.id, "Yes", "owner");
+  await waitForCondition(() => replies.some(reply => reply.id === 9), "surviving response", 4000);
+  assert.deepEqual(replies.map(reply => [reply.id, reply.result.content[0].text]), [[9, "Yes"]]);
+});
+
+test("queue admission and the answer slot share the original deadline and progressSnapshot matches answerableQuestion", async t => {
+  const start = Date.now();
+  let clock = start;
+  t.mock.method(Date, "now", () => clock);
+  const base = { id: "task-1", status: "running", startedAt: new Date(start - 1000).toISOString(), request: {} };
+  const sample = { id: "q1", text: "Which?", options: [], expiresAt: start + 60_000 };
+  for (const record of [{ ...base, pendingQuestion: sample }, { ...base, pendingQuestion: { ...sample, expiresAt: start - 1 } },
+    { ...base, pendingQuestion: { ...sample, answer: "A" } }]) {
+    assert.equal(progressSnapshot(record).status === "needs_answer", Boolean(answerableQuestion(record, clock)));
+  }
+
+  const cwd = makeTempDir("question-budget-"), id = "question-budget";
+  const file = writeJobFile(cwd, id, { id, workspaceRoot: cwd, status: "running", turnId: "t2", ownerId: "owner", questionTimeoutSec: 900,
+    request: { backend: "antigravity" }, pendingQuestion: { id: "prior", text: "Busy?", options: [], expiresAt: start + 900_000 } });
+  const controller = new AbortController();
+  const waiting = askParentQuestion(cwd, id, { question: "Next question?" }, { signal: controller.signal });
+  try {
+    const deadline = readJobFile(file).questionQueue[0].expiresAt;
+    clock += 850_000;
+    updateJob(cwd, id, () => ({ pendingQuestion: null }));
+    for (let i = 0; !readJobFile(file).pendingQuestion && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(readJobFile(file).pendingQuestion?.expiresAt, deadline);
+    clock = deadline;
+    assert.throws(() => answerQuestion(cwd, id, readJobFile(file).pendingQuestion.id, "Late", "owner"), /no longer pending/);
+    assert.equal((await waiting).resolution, "timeout");
+  } finally { controller.abort(); await waiting; }
 });

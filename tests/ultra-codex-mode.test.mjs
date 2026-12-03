@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { makeTempDir, initGitRepo, run, writeExecutable } from "./helpers.mjs";
 import { buildEnv } from "./fake-codex-fixture.mjs";
-import { clearMode, effectiveMaxWorkers, MODE_NAMES, pruneModes, readMode, reminderText, setMode, modeFile, PROTOCOL_DIR, PROTOCOL_PARTS, protocolFile, protocolHeader, protocolParts, protocolVersion } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
+import { clearMode, effectiveMaxWorkers, isModeCommandPrompt, MODE_NAMES, pruneModes, readMode, reminderText, setMode, modeFile, PROTOCOL_DIR, PROTOCOL_PARTS, protocolFile, protocolHeader, protocolParts, protocolVersion } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 import { defaultModeSetup, dispatchPreference, effectiveRoleTable, readNativeUnavailable, roleModelsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 import { runWithRetainedStdin } from "./stdin-fixture.mjs";
@@ -173,23 +173,39 @@ test("compact reminderText stays <= 280 chars for all four modes with a >=100-ch
   assert.ok(after.includes(`pair.md@${updatedPair.version}`));
 });
 
-test("mode replacement and targeted off leave running jobs and other sessions intact", () => {
+test("mode replacement and targeted off leave running jobs and other sessions intact", t => {
   const f = fixture(), stateDir = resolveStateDir(f.repo, f.env);
   fs.mkdirSync(stateDir, { recursive: true });
   const jobs = [
     { id: "running", sessionId: SESSION, workspaceRoot: f.repo, status: "running" },
+    { id: "gemini-job", sessionId: SESSION, workspaceRoot: f.repo, backend: "antigravity", status: "running" },
     { id: "foreign", sessionId: "other-session", workspaceRoot: f.repo, status: "running" }
   ];
   const stateFile = path.join(stateDir, "state.json"); fs.writeFileSync(stateFile, JSON.stringify({ jobs, config: {} }));
   const first = f.json(f.call("pair", "on", "--json"));
   const next = f.json(f.call("duel", "on", "--json"));
   assert.deepEqual(next.replacedMode, first.activeMode);
-  assert.deepEqual(next.runningJobs.map(job => job.jobId), ["running"]);
+  assert.deepEqual(next.runningJobs.map(job => job.jobId), ["running", "gemini-job"]);
   const before = fs.readFileSync(f.modeFile(SESSION), "utf8");
   assert.equal(f.json(f.call("pair", "off", "--json")).wasOn, false);
   assert.equal(fs.readFileSync(f.modeFile(SESSION), "utf8"), before);
   assert.equal(f.json(f.call("duel", "off", "--json")).wasOn, true);
   assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs, jobs);
+
+  // Human mode replacement and off output list active cross-backend jobs, and clearMode propagates unlink EACCES.
+  f.json(f.call("pair", "on", "--json"));
+  for (const action of [["duel", "on"], ["duel", "off"]]) {
+    const out = f.call(...action);
+    assert.equal(out.status, 0, out.stderr);
+    assert.match(out.stdout, /^Jobs from this session still running: .*gemini-job \(running\)/m);
+  }
+  const duel = setMode(f.repo, SESSION, { name: "duel" }, f.env);
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, "unlinkSync", file => {
+    if (file === duel.file) throw Object.assign(new Error("Removal denied"), { code: "EACCES" });
+    return unlink(file);
+  });
+  assert.throws(() => clearMode(f.repo, SESSION, f.env, { name: "duel" }), { code: "EACCES" });
 });
 
 test("default-mode setup previews, persists and initializes only fresh sessions", () => {
@@ -302,6 +318,10 @@ test("mode CLI rejects malformed controls before writes and keeps command preamb
     assert.equal(protocol.split("\n")[0], protocolHeader(part, protocolVersion(protocol)));
   }
   assert.equal(fs.existsSync(path.join(path.dirname(PROTOCOL_DIR), "ultra-codex-protocol.md")), false);
+  assert.equal(isModeCommandPrompt("/fugato:ultra task"), true);
+  assert.equal(isModeCommandPrompt("/fugato:ultra-codex task"), true);
+  assert.equal(isModeCommandPrompt(" /ultra status"), true);
+  assert.equal(isModeCommandPrompt("/fugato:ultrasonic task"), false);
 });
 
 test("ultra and roundtable options survive reactivation, status is read-only and legacy records migrate without rewriting on read", () => {
@@ -311,6 +331,14 @@ test("ultra and roundtable options survive reactivation, status is read-only and
   const rtBefore = fs.readFileSync(file, "utf8");
   assert.equal(f.json(f.call("roundtable", "--json")).mode, "on");
   assert.equal(fs.readFileSync(file, "utf8"), rtBefore);
+
+  // ultra CLI and legacy ultra-codex alias share mode state and output semantics.
+  const primary = f.json(f.call("ultra", "on", "--quick", "--max-workers", "3", "--json"));
+  const alias = f.json(f.call("ultra-codex", "status", "--json"));
+  assert.deepEqual(alias.activeMode, primary.activeMode);
+  assert.equal(alias.modeName, "ultra");
+  assert.equal(f.json(f.call("ultra-codex", "off", "--json")).wasOn, true);
+  assert.equal(f.json(f.call("ultra", "status", "--json")).mode, "off");
 
   setMode(f.repo, SESSION, { name: "ultra", options: { maxWorkers: "unlimited" } }, f.env);
   const again = setMode(f.repo, SESSION, { name: "ultra", options: { scale: "quick" } }, f.env);
@@ -334,4 +362,31 @@ test("ultra and roundtable options survive reactivation, status is read-only and
     assert.equal(readMode(f.repo, SESSION, f.env), null);
     assert.equal(fs.readFileSync(file, "utf8"), bytes);
   }
+});
+
+test("pruning rechecks an expired mode file under the replacement lock", t => {
+  const f = fixture(), { file } = setMode(f.repo, SESSION, { name: "pair" }, f.env);
+  const dir = path.dirname(file);
+  fs.utimesSync(file, 0, 0);
+  const origReaddir = fs.readdirSync, origLstat = fs.lstatSync;
+  let replaced = false, lockedAtLstat = false;
+  t.mock.method(fs, "readdirSync", function (target, ...args) {
+    const entries = origReaddir.call(this, target, ...args);
+    if (target === dir && !replaced) {
+      replaced = true;
+      setMode(f.repo, SESSION, { name: "duel" }, f.env);
+    }
+    return entries;
+  });
+  t.mock.method(fs, "lstatSync", function (target, ...args) {
+    if (target === file && replaced) {
+      lockedAtLstat = fs.existsSync(path.join(dir, ".state-lock"));
+      assert.throws(() => setMode(f.repo, SESSION, { name: "pair" }, f.env), /Re-entrant/);
+    }
+    return origLstat.call(this, target, ...args);
+  });
+  assert.equal(pruneModes(f.repo, 1000, f.env), 0);
+  assert.equal(replaced, true);
+  assert.equal(lockedAtLstat, true);
+  assert.equal(readMode(f.repo, SESSION, f.env)?.name, "duel");
 });

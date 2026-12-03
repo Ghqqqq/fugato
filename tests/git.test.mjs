@@ -1,4 +1,6 @@
+import childProcess from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -169,4 +171,64 @@ test("workspace roots preserve trailing spaces and nested callers cannot select 
   assert.equal(snapshot.status, "complete");
   assert.equal(snapshot.root, fs.realpathSync(cwd));
   assert.deepEqual([...snapshot.files.keys()], ["own.txt"]);
+});
+
+test("collectReviewContext preserves porcelain columns, patch whitespace and single-line filename listings", () => {
+  const cwd = repo(), working = { mode: "working-tree" };
+  fs.writeFileSync(path.join(cwd, "app.js"), "base\n\t\n");
+  const inline = collectReviewContext(cwd, working).content;
+  assert.ok(inline.includes('## Git Status\n\n M "app.js"\n'));
+  assert.ok(inline.includes("+\t\n"));
+  const filename = "first\nsecond";
+  fs.writeFileSync(path.join(cwd, filename), "new\n");
+  const changed = context => context.content.split("## Changed Files\n\n")[1].split("\n\n")[0].split("\n");
+  assert.deepEqual(changed(collectReviewContext(cwd, working, { includeDiff: false })).filter(Boolean).sort(),
+    [JSON.stringify(filename), '"app.js"'].sort());
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-qm", "changes");
+  assert.deepEqual(changed(collectReviewContext(cwd, resolveReviewTarget(cwd, { base: "HEAD~1" }), { includeDiff: false })).filter(Boolean).sort(),
+    [JSON.stringify(filename), '"app.js"'].sort());
+});
+
+test("explicit review targets work even when the staged index listing overflows", t => {
+  const cwd = repo(), original = childProcess.spawnSync;
+  t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+    if (command === "git" && args.includes("--stage")) {
+      return { status: null, error: Object.assign(new Error("index exceeds buffer"), { code: "ENOBUFS" }) };
+    }
+    return original(command, args, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(resolveReviewTarget(cwd, { base: "HEAD" }).baseRef, "HEAD");
+    assert.equal(resolveReviewTarget(cwd, { scope: "working-tree" }).mode, "working-tree");
+    assert.equal(resolveReviewTarget(cwd, { scope: "branch" }).mode, "branch");
+    assert.throws(() => resolveReviewTarget(cwd), /ls-files|index exceeds buffer/);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("default-branch comparisons use the verified ref when a tag shares its name", () => {
+  const cwd = repo(), base = git(cwd, "rev-parse", "HEAD").trim();
+  git(cwd, "checkout", "-qb", "feature");
+  fs.writeFileSync(path.join(cwd, "app.js"), "feature\n");
+  git(cwd, "commit", "-qam", "feature");
+  git(cwd, "tag", "main");
+  for (const originHead of [false, true]) {
+    if (originHead) {
+      git(cwd, "update-ref", "refs/remotes/origin/main", base);
+      git(cwd, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    }
+    for (const scope of ["auto", "branch"]) {
+      const target = resolveReviewTarget(cwd, { scope });
+      const context = collectReviewContext(cwd, target, { includeDiff: false });
+      assert.equal(context.comparison.mergeBase, base);
+      assert.ok(context.collectionGuidance.includes(`${base}..HEAD`));
+      assert.equal(target.baseRef, "main");
+      assert.equal(target.qualifiedBaseRef, "refs/heads/main");
+      assert.deepEqual(context.changedFiles, ["app.js"]);
+    }
+  }
 });

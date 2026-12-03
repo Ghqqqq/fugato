@@ -161,3 +161,100 @@ test("a multi-MiB frame in small chunks scans each character for newline once", 
   assert.ok(scans > 1, "the frame spanned multiple reads");
   assert.equal(scanned, frame.length);
 });
+
+test("simulated win32 leader-alive close confirms tree via taskkill /T /F", async t => {
+  const calls = [];
+  const runCommandImpl = (command, args) => {
+    calls.push({ command, args });
+    if (command === "taskkill") {
+      const targetPid = Number(args[args.indexOf("/PID") + 1]);
+      try { process.kill(targetPid, "SIGKILL"); } catch {}
+      return { command, args, status: 0, signal: null, stdout: "SUCCESS", stderr: "", error: null };
+    }
+    throw new Error(`Unexpected command during leader-alive cleanup: ${command}`);
+  };
+  const { client } = peer(t, `
+    setInterval(() => {}, 60000);
+    receive(({ id }) => send({ id, result: "ready" }));
+  `, { exitGraceMs: 40, platform: "win32", runCommandImpl });
+  t.after(() => { try { if (client.pid && client.child.exitCode == null) process.kill(client.pid, "SIGKILL"); } catch {} });
+
+  assert.equal(await client.request("ping", {}), "ready");
+  const leaderPid = client.pid;
+  assert.ok(Number.isSafeInteger(leaderPid) && leaderPid > 0);
+  const closed = await client.close();
+  assert.deepEqual(closed, { exited: true, treeConfirmed: true, error: null });
+  assert.deepEqual(calls, [{ command: "taskkill", args: ["/PID", String(leaderPid), "/T", "/F"] }]);
+});
+
+test("simulated win32 leader-exited enumerates and kills descendants, confirms via re-query, and flags survivors", async t => {
+  const calls = [];
+  let leaderPid = null, startedAt = null;
+  const surviving = new Set([9001, 9002]);
+  const makeProcessList = () => JSON.stringify([
+    { ProcessId: 7001, ParentProcessId: 1, CreationDate: new Date(startedAt + 300).toISOString() },
+    ...(surviving.has(9001) ? [{ ProcessId: 9001, ParentProcessId: leaderPid, CreationDate: new Date(startedAt + 50).toISOString() }] : []),
+    ...(surviving.has(9002) ? [{ ProcessId: 9002, ParentProcessId: 9001, CreationDate: new Date(startedAt + 100).toISOString() }] : [])
+  ]);
+  const runCommandImpl = (command, args) => {
+    calls.push({ command, args });
+    if (/powershell\.exe$/i.test(command)) {
+      assert.ok(args.some(arg => /Get-CimInstance\s+Win32_Process/i.test(arg)));
+      return { command, args, status: 0, signal: null, stdout: makeProcessList(), stderr: "", error: null };
+    }
+    if (command === "taskkill") {
+      assert.ok(args.includes("/T") && args.includes("/F"));
+      const targetPid = Number(args[args.indexOf("/PID") + 1]);
+      if (targetPid === 9001 && surviving.has(9001)) { surviving.delete(9001); surviving.delete(9002); }
+      else if (surviving.has(targetPid)) surviving.delete(targetPid);
+      else return { command, args, status: 128, signal: null, stdout: "", stderr: `ERROR: The process "${targetPid}" not found.`, error: null };
+      return { command, args, status: 0, signal: null, stdout: "SUCCESS", stderr: "", error: null };
+    }
+    throw new Error(`Unexpected command: ${command}`);
+  };
+  const { client } = peer(t, `
+    input.on("close", () => process.exit(0));
+    receive(({ id }) => send({ id, result: "ready" }));
+  `, { exitGraceMs: 500, platform: "win32", runCommandImpl });
+  leaderPid = client.pid;
+  startedAt = Date.now();
+  assert.equal(await client.request("ping", {}), "ready");
+  assert.deepEqual(await client.close(), { exited: true, treeConfirmed: true, error: null });
+  assert.equal(calls.filter(c => /powershell\.exe$/i.test(c.command)).length, 2);
+  const killCalls = calls.filter(c => c.command === "taskkill");
+  assert.ok(killCalls.some(c => c.args.includes("9001")));
+  assert.equal(killCalls.some(c => c.args.includes("7001")), false);
+
+  // Subcase: surviving descendant remains on re-query -> ACP_TREE_UNCONFIRMED.
+  const stubbornRunner = (command, args) => {
+    if (/powershell\.exe$/i.test(command)) {
+      return {
+        command, args, status: 0, signal: null, stderr: "", error: null,
+        stdout: JSON.stringify([{ ProcessId: 9100, ParentProcessId: stubborn.pid, CreationDate: new Date(Date.now() + 50).toISOString() }])
+      };
+    }
+    if (command === "taskkill") return { command, args, status: 0, signal: null, stdout: "SUCCESS", stderr: "", error: null };
+    throw new Error(`Unexpected command: ${command}`);
+  };
+  const { client: stubborn } = peer(t, `
+    input.on("close", () => process.exit(0));
+    receive(({ id }) => send({ id, result: "ready" }));
+  `, { exitGraceMs: 500, platform: "win32", runCommandImpl: stubbornRunner });
+  assert.equal(await stubborn.request("ping", {}), "ready");
+  const outcome = await stubborn.close();
+  assert.equal(outcome.exited, true);
+  assert.equal(outcome.treeConfirmed, false);
+  assert.equal(outcome.error?.code, "ACP_TREE_UNCONFIRMED");
+});
+
+test("a POSIX group-stop error keeps leader exit as cleanup evidence", { skip: process.platform === "win32" }, async t => {
+  const client = new AcpClient(process.execPath, process.cwd(), { platform: "linux", exitGraceMs: 2000 });
+  await client.waitForExit(5000);
+  assert.equal(client.hasExited, true);
+  t.mock.method(process, "kill", () => { throw Object.assign(new Error("injected group stop failure"), { code: "EINVAL" }); });
+  const result = await client.close();
+  t.mock.restoreAll();
+  assert.equal(result.exited, true);
+  assert.equal(result.treeConfirmed, true);
+  assert.match(String(result.error?.message), /injected group stop failure/);
+});

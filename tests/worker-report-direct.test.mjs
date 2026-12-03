@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { waitForCondition, readyBroker, requireLocalSockets } from "./helpers.mjs";
 import { workerReportHarness } from "./fake-codex-fixture.mjs";
 import { splitRawArgumentString } from "../plugins/codex/scripts/lib/args.mjs";
-import { directReport, envelopeBytes } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { directReport, envelopeBytes, fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 
 const {
@@ -226,4 +226,21 @@ test("directReport keeps next for 3.4 KiB action-approval questions while enforc
   assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 2000);
   assert.ok(regular.question.text.length < 2000);
   assert.equal(isC2Report(regular), true);
+
+  // Nested thread_busy blocker with a long CJK action-approval keeps exact predecessor handles inside 2000 B.
+  const predecessor = "owner-job";
+  const cjkQuestion = { id: "approval-17", kind: "action-approval", text: "Review this proposed edit\n" + "文".repeat(3000), options: ["Allow", "Deny"] };
+  const ownerReport = directReport({ jobId: predecessor, status: "needs_answer", question: cjkQuestion });
+  assert.equal(ownerReport.question.text, cjkQuestion.text);
+  const pinnedAnswerCommand = "fugato answer owner-job --cwd '/workspace/quoted path' --owner owner-7 --question 'approval-17' --json";
+  const refused = { jobId: "refused-job", status: "blocked", blockers: [{ code: "thread_busy", message: "Predecessor has a pending approval.",
+    predecessorJobId: predecessor, question: ownerReport.question, answerCommand: pinnedAnswerCommand, recoveryCommand: "fugato status owner-job --json" }] };
+  const nestedCompact = directReport(refused);
+  assert.ok(envelopeBytes(nestedCompact) <= 2000);
+  assert.ok(isC2Report(nestedCompact));
+  const [reference] = nestedCompact.blockers;
+  assert.deepEqual([reference.question.id, reference.answerCommand, nestedCompact.next], [cjkQuestion.id, pinnedAnswerCommand, pinnedAnswerCommand]);
+  assert.match(reference.details, /result.*owner-job.*--details/);
+  assert.match(nestedCompact.details, /result.*refused-job.*--details/);
+  assert.equal(fullReport(refused).blockers[0].question.text, cjkQuestion.text);
 });

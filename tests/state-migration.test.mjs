@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { makeTempDir, initGitRepo, run } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { spawnOwned } from "../plugins/codex/scripts/lib/process.mjs";
+import { resolveSessionMarkersRoot, writeSessionMarker } from "../plugins/codex/scripts/lib/session-markers.mjs";
 import {
   getConfig,
   importLegacyJob,
@@ -154,6 +155,19 @@ test("migration merges every legacy root once, keeps the newer record and is ide
   withEnv(f.env, () => listJobs(f.repo));
   assert.equal(JSON.stringify(f.readState(f.stateDir)), before, "second read is idempotent");
   assert.equal(new Set(f.readState(f.stateDir).jobs.map(j => j.id)).size, 3);
+
+  // Migration publishes only the 50 selected jobs into private storage.
+  const cap = unitFixture(t);
+  const capRec = (id, updatedAt) => ({
+    id, status: "completed", jobClass: "task", threadId: "shared", turnId: "turn",
+    updatedAt, completedAt: updatedAt, workspaceRoot: cap.repo, result: { turnEnded: true }
+  });
+  const older = capRec("task-old-a", "2000-01-01T00:00:00.000Z");
+  cap.seed(cap.legacyRoots.pluginData, [...Array.from({ length: 50 }, (_, i) => capRec(`task-new-${i}`, "2001-01-01T00:00:00.000Z")), older]);
+  const ids = withEnv(cap.env, () => listJobs(cap.repo).map(job => job.id));
+  assert.equal(ids.length, 50);
+  assert.equal(ids.includes(older.id), false);
+  assert.deepEqual(fs.readdirSync(path.join(cap.stateDir, "jobs")).sort(), ids.map(id => `${id}.json`).sort());
 });
 
 test("concurrent first starts migrate once and agree", async t => {
@@ -193,6 +207,10 @@ test("a legacy job whose worker is still alive is served in place, then merged w
   assert.equal(withEnv(f.env, () => resolveJobFile(f.repo, id)), path.join(legacyDir, "jobs", `${id}.json`));
   assert.deepEqual(f.marker().pending.map(p => [p.id, p.stateDir]), [[id, legacyDir]]);
   assert.equal(fs.existsSync(path.join(f.stateDir, "jobs", `${id}.json`)), false, "not copied while its worker owns it");
+  withEnv(f.env, () => writeSessionMarker(record));
+  const adoptedMarker = JSON.parse(fs.readFileSync(path.join(resolveSessionMarkersRoot(f.env), record.sessionId, `${id}.json`), "utf8"));
+  assert.equal(adoptedMarker.jobFile, path.join(legacyDir, "jobs", `${id}.json`));
+  assert.deepEqual(JSON.parse(fs.readFileSync(adoptedMarker.jobFile, "utf8")), record);
 
   const cancel = run(process.execPath, [script, "cancel", id, "--json"], { cwd: f.repo, env: { ...process.env, ...f.env } });
   assert.equal(cancel.status, 2, "unconfirmed cancel routes to legacy record");
@@ -305,4 +323,32 @@ test("legacy ingestion rejects malformed job IDs and mismatched private records 
   });
   assert.equal(fs.existsSync(path.join(f.stateDir, "escaped.json")), false);
   assert.equal(fs.existsSync(path.join(f.stateDir, "private-escape.json")), false);
+});
+
+test("migration retries an interrupted index publication using the surviving private record", t => {
+  const f = unitFixture(t);
+  const job = { id: "task-old-a", status: "completed", jobClass: "task", updatedAt: "2000-01-01T00:00:00.000Z", workspaceRoot: f.repo };
+  f.seed(f.legacyRoots.pluginData, [job]);
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, "renameSync", (src, dst) => {
+    if (dst === path.join(f.stateDir, "state.json")) throw new Error("fixture index unavailable");
+    return rename(src, dst);
+  });
+  assert.throws(() => withEnv(f.env, () => listJobs(f.repo)), /fixture index unavailable/);
+  fault.mock.restore();
+  assert.ok(fs.existsSync(path.join(f.stateDir, "jobs", `${job.id}.json`)));
+  assert.deepEqual(withEnv(f.env, () => listJobs(f.repo)).map(row => row.id), [job.id]);
+});
+
+test("a malformed migration entry is backed up and pending live work is rediscovered", t => {
+  const f = unitFixture(t);
+  const job = { id: "task-old-a", status: "running", pid: process.pid, jobClass: "task", updatedAt: "2000-01-01T00:00:00.000Z", workspaceRoot: f.repo };
+  const legacyDir = f.seed(f.legacyRoots.pluginData, [job]);
+  const corrupt = { version: 1, pending: [null], sources: { [legacyDir]: { imported: 0 } } };
+  fs.mkdirSync(f.stateDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(f.stateDir, ".legacy-migration.json"), JSON.stringify(corrupt), { mode: 0o600 });
+  assert.equal(withEnv(f.env, () => listJobs(f.repo))[0].id, job.id);
+  assert.equal(f.marker().pending[0].stateDir, legacyDir);
+  const backup = fs.readdirSync(f.stateDir).find(name => name.startsWith(".legacy-migration.json.unreadable-"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.stateDir, backup), "utf8")), corrupt);
 });

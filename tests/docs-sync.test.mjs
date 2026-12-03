@@ -4,9 +4,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_ROLES, ROLE_IDS, HIGH_STAKES, backendForModel } from "../plugins/codex/scripts/lib/roles.mjs";
-import { BUILTIN_WORKER_DEFAULTS, MODE_NAMES } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
+import { BUILTIN_WORKER_DEFAULTS, MODE_NAMES, PROTOCOL_PARTS } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "../plugins/codex/scripts/lib/antigravity.mjs";
 import { normalizeRequestedModel } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { run } from "./helpers.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = rel => fs.readFileSync(path.join(ROOT, rel), "utf8");
@@ -211,4 +212,12 @@ test("documented Gemini capabilities stay aligned in native-agent, agents and pa
   const pkg = JSON.parse(read("package.json"));
   assert.match(pkg.description, /Codex/i);
   assert.match(pkg.description, /Gemini/i);
+});
+
+test("Git forces LF for every protocol Markdown file", () => {
+  for (const part of PROTOCOL_PARTS) {
+    const res = run("git", ["check-attr", "eol", "--", `plugins/codex/prompts/protocol/${part}.md`], { cwd: ROOT });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /: eol: lf\n$/);
+  }
 });

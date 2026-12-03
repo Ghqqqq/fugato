@@ -5,9 +5,11 @@ import { ACTIVITY_RETAINED_MAX, ACTIVITY_PENDING_MAX } from '../plugins/codex/sc
 import { createJobProgressUpdater } from '../plugins/codex/scripts/lib/tracked-jobs.mjs';
 import { buildWorkerReport } from '../plugins/codex/scripts/lib/worker-report.mjs';
 import { buildSingleJobSnapshot } from '../plugins/codex/scripts/lib/job-control.mjs';
-import { fullReport, directReport } from '../plugins/codex/scripts/lib/job-runtime.mjs';
+import { fullReport, directReport, markOwnerAttachment, requestCancel } from '../plugins/codex/scripts/lib/job-runtime.mjs';
+import { mapPermissionPolicy } from '../plugins/codex/scripts/lib/permission-policy.mjs';
+import { resolveSessionMarkersRoot } from '../plugins/codex/scripts/lib/session-markers.mjs';
 const {
-  fs, path, makeTempDir, resolveStateDir, run, writeJobFile, upsertJob, updateJob, readJobFile, resolveJobFile, JobRuntime, pauseAdjustment, renewLease, leaseSnapshot, adoptJob, ownerLost, spawnOwned, script, alive, fixture, json, directLines, direct, waitUntil, patchJob, job
+  fs, path, makeTempDir, resolveStateDir, run, writeJobFile, upsertJob, updateJob, readJobFile, resolveJobFile, JobRuntime, pauseAdjustment, renewLease, leaseSnapshot, adoptJob, ownerLost, activityReader, spawnOwned, script, alive, fixture, json, directLines, direct, waitUntil, patchJob, job
 } = await lifecycleHarness();
 
 const storedJob = (f, id) => readJobFile(path.join(resolveStateDir(f.repo, f.env), "jobs", `${id}.json`));
@@ -178,8 +180,7 @@ test("an owner renewal refused just after wake succeeds after the worker's pause
 });
 
 test("watchdog rechecks stale ownership and lease observations before cancelling or aborting", t => {
-  const now = 100000;
-  let tick;
+  let now = 100000, tick;
   t.mock.method(Date, "now", () => now);
   t.mock.method(globalThis, "setInterval", callback => { tick = callback; return null; });
   for (const action of ["adopt", "lease-renewed"]) {
@@ -211,6 +212,25 @@ test("watchdog rechecks stale ownership and lease observations before cancelling
       assert.equal(runtime.reason, "lease_expired"); assert.equal(runtime.abort.signal.aborted, true); assert.equal(progressCalls, 1);
     } finally { reader.mock.restore(); runtime?.close(); }
   }
+
+  // Accepted user cancel wins the race to the lease-expiry lock.
+  const cwd = makeTempDir(), id = "watchdog-cancel-race";
+  const file = writeJobFile(cwd, id, { id, workspaceRoot: cwd, jobClass: "task", status: "running", leaseExpiresAt: now + 250 });
+  const runtime = new JobRuntime(cwd, id);
+  const read = fs.readFileSync;
+  let raced = false;
+  const reader = t.mock.method(fs, "readFileSync", function(target, ...args) {
+    const bytes = read.call(this, target, ...args);
+    if (target === file && !raced) { raced = true; requestCancel(cwd, id); }
+    return bytes;
+  });
+  try {
+    now += 250;
+    tick();
+    assert.ok(raced);
+    assert.equal(readJobFile(file).cancelRequested.reason, "cancelled_by_user");
+    assert.equal(runtime.abort.signal.reason, "cancelled_by_user");
+  } finally { reader.mock.restore(); runtime.close(); }
 });
 
 test("an owner wait that dies abruptly interrupts the worker after the grace period", async () => {
@@ -379,4 +399,177 @@ test("a direct owner renews under stdout backpressure and retains activity accou
   }
   createJobProgressUpdater(cwd, id)({ activity: [{ type: "commandExecution", command: "pending-149", lifecycle: "completed" }] });
   assert.equal(readJobFile(resolveJobFile(cwd, id)).activityTotals.toolUses, pending.activityTotals.toolUses);
+});
+
+function ownershipPreload(f, source, args, input) {
+  const file = path.join(f.dir, `preload-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`);
+  fs.writeFileSync(file, source);
+  return run(process.execPath, ["--import", file, script, ...args], { cwd: f.repo, env: f.env, input });
+}
+
+function adoptAtLockSource(caller, id) {
+  const runtime = new URL("../plugins/codex/scripts/lib/job-runtime.mjs", import.meta.url).href;
+  return `import fs from "node:fs"; import { adoptJob } from ${JSON.stringify(runtime)};
+    const rename = fs.renameSync;
+    fs.renameSync = function(from, to, ...rest) {
+      if (String(to).endsWith(".state-lock") && new Error().stack.includes(${JSON.stringify("at " + caller + " (")})) {
+        fs.renameSync = rename;
+        if (!adoptJob(process.cwd(), ${JSON.stringify(id)}, "replacement").adopted) throw new Error("Fixture adoption failed");
+      }
+      return rename.call(this, from, to, ...rest);
+    };`;
+}
+
+function seedLeased(f, patch = {}) {
+  const record = { id: "leased-job", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+    jobClass: "task", kind: "task", createdAt: new Date().toISOString(), status: "running", pid: process.pid, direct: true,
+    leaseExpiresAt: Date.now() + 120000, logFile: path.join(f.dir, "worker.log"),
+    request: { cwd: f.repo, permissionPolicy: mapPermissionPolicy({ mode: "default" }) },
+    pendingQuestion: { id: "question", text: "Which?", options: [], expiresAt: Date.now() + 120000 }, ...patch };
+  upsertJob(f.repo, record); writeJobFile(f.repo, record.id, record);
+  return record.id;
+}
+
+test("enqueue preserves an adoption and publishes the replacement's receipt and marker", () => {
+  const f = fixture("review-ok");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const runtimeUrl = new URL("../plugins/codex/scripts/lib/job-runtime.mjs", import.meta.url).href;
+  const stateUrl = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
+  const launch = json(ownershipPreload(f, `import cp from "node:child_process"; import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { adoptJob } from ${JSON.stringify(runtimeUrl)};
+    import { listJobs, updateJob } from ${JSON.stringify(stateUrl)};
+    let adopted = false;
+    const append = fs.appendFileSync;
+    fs.appendFileSync = function(file, data, ...args) {
+      if (!adopted && String(file).endsWith(".log")) {
+        adopted = true;
+        const job = listJobs(process.cwd())[0];
+        adoptJob(process.cwd(), job.id, "replacement");
+        updateJob(process.cwd(), job.id, () => ({ ownerAttached: true }));
+      }
+      return append.call(this, file, data, ...args);
+    };
+    const spawnSync = cp.spawnSync;
+    cp.spawnSync = function(command, args, ...rest) {
+      if (command === process.execPath && args[0] === "--input-type=module" && JSON.parse(args.at(-1)).args.includes("task-worker")) {
+        return { status: 0, stdout: String(process.pid) };
+      }
+      return spawnSync.call(this, command, args, ...rest);
+    };
+    syncBuiltinESMExports();`, ["task", "--background", "--json", "Dispatch"]));
+  const current = storedJob(f, launch.jobId);
+  assert.deepEqual([launch.sessionId, current.sessionId, launch.ownerId, current.ownerAttached, current.request.prompt],
+    ["replacement", "replacement", current.ownerId, true, "Dispatch"]);
+  assert.equal(readJobFile(path.join(resolveSessionMarkersRoot(f.env), "replacement", `${launch.jobId}.json`)).jobId, launch.jobId);
+});
+
+test("a nonce replay and status lookup use the original session after rotation", () => {
+  const f = fixture("review-ok");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const session = f.env.CODEX_COMPANION_SESSION_ID;
+  for (const destination of [session, "adopted-session"]) {
+    const nonce = "nonce-" + destination, id = "task-" + nonce;
+    const record = { id, jobClass: "task", workspaceRoot: f.repo, threadId: id, createdAt: new Date().toISOString(),
+      status: "completed", dispatchNonce: nonce, dispatchSessionId: session, sessionId: destination, ownerId: "replacement",
+      retiredOwnerIds: ["original"], result: { turnEnded: true }, ownerAttached: true };
+    upsertJob(f.repo, record); writeJobFile(f.repo, id, record);
+    assert.equal(json(f.call("status", "--all", "--json", "--dispatch-nonce", nonce)).latestFinished?.id, id);
+    const replay = direct(f.call("task", "--direct", "--quiet", "--dispatch-nonce", nonce, "Replay"), 2);
+    assert.deepEqual([replay.status, replay.jobId], ["ownership_moved", id]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(resolveStateDir(f.repo, f.env), "state.json"), "utf8")).jobs.filter(j => j.dispatchNonce === nonce).length, 1);
+  }
+});
+
+test("direct answer fences permission-triggered stop and attachment lock against adoption", () => {
+  const f = fixture("review-ok");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  json(f.call("setup", "--permission-mapping", "claude", "--json"));
+  const idA = seedLeased(f, { id: "perm-fence" });
+  const permReply = direct(ownershipPreload(f, adoptAtLockSource("requestCancel", idA),
+    ["answer", idA, "--owner", "owner", "--claude-permission-mode", "plan", "--direct", "--question", "question"], "fixture answer"), 2);
+  assert.equal(permReply.status, "ownership_moved");
+  assert.deepEqual([storedJob(f, idA).sessionId, storedJob(f, idA).cancelRequested, storedJob(f, idA).pendingQuestion.answer], ["replacement", undefined, undefined]);
+
+  const idB = seedLeased(f, { id: "attach-fence" });
+  const attachReply = direct(ownershipPreload(f, adoptAtLockSource("attachOwnerWait", idB),
+    ["answer", idB, "--question", "question", "--owner", "owner", "--direct"], "fixture answer"), 2);
+  assert.equal(attachReply.status, "ownership_moved");
+  assert.equal(storedJob(f, idB).pendingQuestion.answer, undefined);
+});
+
+test("owner-fenced and by-name cancel refuse a rotated owner or wrong session", () => {
+  const f = fixture("review-ok");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const session = f.env.CODEX_COMPANION_SESSION_ID;
+  const idA = seedLeased(f, { id: "cancel-fenced" });
+  const moved = json(ownershipPreload(f, adoptAtLockSource("requestCancel", idA),
+    ["cancel", idA, "--owner", "owner", "--session", session, "--json"]), 2);
+  assert.equal(moved.status, "ownership_moved");
+  const current = storedJob(f, idA);
+  assert.equal(current.sessionId, "replacement");
+  for (const [owner, sess] of [["owner", current.sessionId], [current.ownerId, session]]) {
+    assert.equal(json(f.call("cancel", idA, "--owner", owner, "--session", sess, "--json"), 2).status, "ownership_moved");
+  }
+  assert.equal(storedJob(f, idA).cancelRequested, undefined);
+
+  const idB = seedLeased(f, { id: "cancel-by-name", agentName: "Curie" });
+  const byName = json(ownershipPreload(f, adoptAtLockSource("requestCancel", idB), ["cancel", "Curie", "--json"]), 2);
+  assert.equal(byName.status, "ownership_moved");
+  assert.deepEqual([storedJob(f, idB).sessionId, storedJob(f, idB).cancelRequested], ["replacement", undefined]);
+});
+
+test("JSON wait leaves unread activity available when the final write fails", () => {
+  const f = fixture("review-ok");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const id = "epipe-wait";
+  const record = { id, workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+    jobClass: "task", kind: "task", request: { cwd: f.repo }, createdAt: new Date().toISOString(), status: "completed",
+    activity: [{ seq: 1, type: "agentMessage", text: "progress" }],
+    result: { status: 0, turnEnded: true, rawOutput: "done" }, reportTracking: 1 };
+  upsertJob(f.repo, record); writeJobFile(f.repo, id, record);
+  const args = ["wait", id, "--json"];
+  const failed = ownershipPreload(f, `process.stdout.write = (_line, callback) => {
+    process.nextTick(callback, Object.assign(new Error("closed"), { code: "EPIPE" })); return false;
+  };`, args);
+  assert.equal(failed.status, 130, failed.stderr);
+  assert.equal(failed.stdout, "");
+  assert.equal(storedJob(f, id).activityCursors?.[activityReader()], undefined);
+  assert.equal(storedJob(f, id).reportEmittedAt, undefined);
+  const retry = json(f.call(...args));
+  assert.deepEqual([retry.activityCount, retry.cursor], [1, 1]);
+  assert.equal(json(f.call(...args)).activityCount, 0);
+});
+
+test("parent loss rechecks original ownership and adopted foreground jobs follow the replacement", t => {
+  let now = 100000, tick = null;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setInterval", callback => { tick = callback; return null; });
+  const cwd = makeTempDir(), id = "runtime-fg-adopt";
+  const file = writeJobFile(cwd, id, { id, workspaceRoot: cwd, jobClass: "task", status: "running", ownerId: "original", leaseSec: 180, leaseExpiresAt: now + 180000 });
+  const ppid = Object.getOwnPropertyDescriptor(process, "ppid");
+  const runtime = new JobRuntime(cwd, id, { foreground: true });
+  try {
+    Object.defineProperty(process, "ppid", { value: ppid.value + 1 });
+    const read = fs.readFileSync;
+    let adopted = false;
+    t.mock.method(fs, "readFileSync", function(target, ...args) {
+      const bytes = read.call(this, target, ...args);
+      if (target === file && !adopted) {
+        adopted = true;
+        assert.equal(adoptJob(cwd, id, "next-session").adopted, true);
+      }
+      return bytes;
+    });
+    tick();
+    now += 250;
+    tick();
+    assert.equal(adopted, true);
+    assert.equal(runtime.reason, null);
+    const replacement = readJobFile(file).ownerId;
+    markOwnerAttachment(cwd, id, replacement);
+    markOwnerAttachment(cwd, id, replacement, "signal");
+    tick();
+    assert.equal(runtime.reason, "owner_stopped");
+  } finally { Object.defineProperty(process, "ppid", ppid); runtime.close(); }
 });

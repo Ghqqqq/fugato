@@ -2,7 +2,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { lifecycleHarness } from "./fake-codex-fixture.mjs";
-import { defaultModeSetup, personaModelsSetup, readPersonaModels, readWorkerDefaults, workerDefaultsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { defaultModeSetup, personaModelsSetup, readPersonaModels, readWorkerDefaults, roleModelsSetup, workerDefaultsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 import { setMode } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
 import { PERSONAS } from "../plugins/codex/scripts/lib/roundtable-personas.mjs";
 import { BUILTIN_ROLES } from "../plugins/codex/scripts/lib/roles.mjs";
@@ -124,6 +124,18 @@ test("worker defaults reject unsafe tokens without writes and tolerate malformed
   }
   fs.rmSync(file); fs.mkdirSync(file);
   assert.deepEqual(readWorkerDefaults(f.env), BUILTIN);
+
+  // Codex roleless defaults reject Gemini and safely ignore an incompatible saved model.
+  const g = fixture(), gFile = preferenceFile(g);
+  assert.throws(() => workerDefaultsSetup({ env: g.env, defaultModel: "gemini-4-neon" }), /Codex/);
+  assert.equal(fs.existsSync(gFile), false);
+  fs.mkdirSync(path.dirname(gFile), { recursive: true });
+  const savedGemini = 'defaultModel = "gemini-4-neon"\ndefaultEffort = "low"\n';
+  fs.writeFileSync(gFile, savedGemini);
+  assert.equal(readWorkerDefaults(g.env).model, BUILTIN.model);
+  assert.equal(readWorkerDefaults(g.env).effort, "low");
+  assert.equal(fs.readFileSync(gFile, "utf8"), savedGemini);
+  assert.doesNotThrow(() => roleModelsSetup({ env: g.env, models: ["implement=gemini-4-neon"], dryRun: true }));
 });
 
 test("model setup validates both tiers against the isolated catalog and warns when it is unavailable", () => {
@@ -208,4 +220,38 @@ test("startup, mode status and reminders expose effective worker models without 
   for (const res of [start, status, reminder]) assert.equal(res.status, 0, res.stderr);
   assert.ok(start.stdout.includes("saved-worker") && [status.stdout, reminder.stdout].every(text => ["saved-worker", "saved-routine"].every(model => text.includes(model))));
   assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
+});
+
+test("persona setup extends the deepest table in a mixed dotted-key document and rejects conflicts", () => {
+  const f = fixture(), pref = preferenceFile(f), header = "[roundtable.personas]";
+  fs.mkdirSync(path.dirname(pref), { recursive: true });
+  const before = 'roundtable.title = "weekly"\n' + header + '\nconjecturer.model = "one"\n[notes]\ntitle = "preserve"\n';
+  fs.writeFileSync(pref, before);
+  const result = personaModelsSetup({ env: f.env, models: ["critic=two"] });
+  assert.equal(fs.readFileSync(result.backups[0], "utf8"), before);
+  assert.equal(fs.readFileSync(pref, "utf8"), before.replace(header, header + '\n"critic"."model" = "two"'));
+  for (const conflict of ['[roundtable.personas.critic.model]\nlabel = "keep"\n', '[[roundtable.personas.critic]]\nlabel = "keep"\n']) {
+    fs.writeFileSync(pref, conflict);
+    assert.throws(() => personaModelsSetup({ env: f.env, models: ["critic=two"] }), /conflicts/);
+    assert.equal(fs.readFileSync(pref, "utf8"), conflict);
+  }
+});
+
+test("role and persona setup use efforts advertised for the selected fresh model", () => {
+  const f = fixture(), cache = path.join(f.env.CODEX_COMPANION_HOME, "models_cache.json");
+  fs.mkdirSync(path.dirname(cache), { recursive: true });
+  const writeCatalog = (entries, ageHours = 0) => fs.writeFileSync(cache, JSON.stringify({
+    fetched_at: new Date(Date.now() - ageHours * 3600000).toISOString(),
+    models: entries.map(([slug, efforts = []]) => ({ slug, supported_reasoning_levels: efforts.map(effort => ({ effort })) }))
+  }));
+  const entries = [["small", ["low"]], ["large", ["ultra"]], ["unspecified"]];
+  writeCatalog(entries);
+  for (const [setup, id] of [[roleModelsSetup, "implement"], [personaModelsSetup, "critic"]]) {
+    const choose = pair => setup({ env: f.env, models: [`${id}=${pair}`], dryRun: true });
+    assert.throws(() => choose("small:ultra"), /effort.*small.*low/);
+    assert.doesNotThrow(() => choose("small:low"));
+    assert.doesNotThrow(() => choose("unspecified:ultra"));
+  }
+  writeCatalog(entries, 48);
+  assert.doesNotThrow(() => roleModelsSetup({ env: f.env, models: ["implement=small:ultra"], dryRun: true }));
 });

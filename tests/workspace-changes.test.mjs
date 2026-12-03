@@ -193,3 +193,27 @@ test("task reports warn about overlapping writable workers without attributing t
   assert.deepEqual(details.changedFilesSharedWith, [{ worker: peer.agentName, jobId: peer.id }]);
   assert.equal(JSON.parse(fs.readFileSync(details.resultFile)).changedFilesShared, true);
 });
+
+test("staging an initialized submodule commit reports its gitlink without a file event", () => {
+  const cwd = makeTempDir(), sub = path.join(cwd, "component");
+  fs.mkdirSync(sub);
+  initGitRepo(cwd);
+  initGitRepo(sub);
+  const git = (repo, ...args) => {
+    const result = run("git", args, { cwd: repo });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git(sub, "commit", "--allow-empty", "-m", "one");
+  git(cwd, "update-index", "--add", "--cacheinfo", "160000", git(sub, "rev-parse", "HEAD"), "component");
+  git(cwd, "commit", "-m", "pin component");
+  const before = snapshotWorkspace(cwd);
+  assert.deepEqual(before.unavailablePaths, ["component"]);
+  git(sub, "commit", "--allow-empty", "-m", "two");
+  const unstaged = snapshotWorkspace(cwd);
+  assert.deepEqual(compareWorkspaceSnapshots(before, unstaged).touchedFiles, []);
+  git(cwd, "update-index", "--cacheinfo", "160000", git(sub, "rev-parse", "HEAD"), "component");
+  const delta = compareWorkspaceSnapshots(before, snapshotWorkspace(cwd));
+  assert.equal(delta.fileTracking.status, "partial");
+  assert.deepEqual(delta.touchedFiles, ["component"]);
+});

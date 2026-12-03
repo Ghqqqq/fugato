@@ -228,4 +228,15 @@ test("fallback scan bounds content reads and reports eligible omitted rules", t 
   const rendered = renderClaudeInstructions(scanned);
   assert.ok(rendered.developerInstructions.includes("Omitted instruction files (budget):"));
   assert.doesNotMatch(rendered.developerInstructions, /CONDITIONAL_RULE|UNFOLLOWED_IMPORT/);
+
+  // Single oversized CLAUDE.md (>4 MiB) is recorded as a named bounded omission.
+  t.mock.restoreAll();
+  const oversizedDir = makeTempDir("oversized-claude-md-"), oversizedFile = path.join(oversizedDir, "CLAUDE.md");
+  fs.writeFileSync(oversizedFile, "");
+  fs.truncateSync(oversizedFile, 4 * 1024 * 1024 + 1);
+  const oversized = scanClaudeInstructions(oversizedDir, { ...f.env, CLAUDE_CONFIG_DIR: path.join(oversizedDir, "empty-cfg") });
+  assert.equal(oversized.bounded, true);
+  assert.deepEqual(oversized.omittedPaths, [fs.realpathSync(oversizedFile)]);
+  assert.equal(oversized.omittedCount, 1);
+  assert.deepEqual(oversized.entries, []);
 });

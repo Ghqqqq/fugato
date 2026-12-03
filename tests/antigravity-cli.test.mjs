@@ -244,13 +244,18 @@ test("Google dispatch refuses unsupported safety and Codex-only options before l
   }
   assert.doesNotThrow(() => validateAntigravityTask(base));
 
-  // Verify CLI invokes the guard before spawning ACP or Codex.
+  // Verify CLI invokes the guard before spawning ACP or Codex, including --ultrafast refusal and --ultrafast=false acceptance.
   const f = fixture(); f.env.CODEX_COMPANION_BIN = f.codexTrap;
   const refused = f.call("task", "--backend", "antigravity", "--sandbox", "read-only", "--json", "Complete the fixture.");
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr + refused.stdout, /Antigravity|ACP/i);
+  const refusedUf = f.call("task", "--backend", "antigravity", "--ultrafast", "Must not launch Gemini.");
+  assert.equal(refusedUf.status, 1);
+  assert.match(refusedUf.stderr + refusedUf.stdout, /--ultrafast is only supported by the Codex backend\./);
   assert.equal(f.requests().length, 0);
   assertNoCodex(f);
+  const allowedUfFalse = f.call("task", "--backend", "antigravity", "--ultrafast=false", "Allowed with =false.");
+  assert.equal(allowedUfFalse.status, 0, allowedUfFalse.stderr + allowedUfFalse.stdout);
 });
 
 test("Google running-time budgets stop the owned ACP turn", async () => {

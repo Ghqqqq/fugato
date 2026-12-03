@@ -6,11 +6,15 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { installFakeAntigravity } from "./fake-antigravity-fixture.mjs";
 import { initGitRepo, makeTempDir, waitForCondition, writeExecutable } from "./helpers.mjs";
+import { AcpClient } from "../plugins/codex/scripts/lib/acp-client.mjs";
 import { acpProcessGone } from "../plugins/codex/scripts/lib/acp-process.mjs";
+import { runAntigravityTurn } from "../plugins/codex/scripts/lib/antigravity.mjs";
 import { tryAcquireConcurrency } from "../plugins/codex/scripts/lib/concurrency.mjs";
 import { answerQuestion, PARENT_BRIDGE_ENV } from "../plugins/codex/scripts/lib/job-runtime.mjs";
-import { resolveJobFile, unresolvedTask, updateJob, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { contextSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { readJobFile, resolveJobFile, unresolvedTask, updateJob, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { reconcileLostTurn } from "../plugins/codex/scripts/codex-companion.mjs";
 
 const cli = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
@@ -150,6 +154,7 @@ test("cancelling a crashed worker by name stops its ACP group including a stubbo
 test("recovery publishes only the ended result artifact for the exact ACP assignment", async () => {
   const f = fixture(), { jobId } = f.complete("--backend", "antigravity");
   const original = f.job(jobId), bytes = fs.readFileSync(original.resultFile, "utf8");
+  if (process.platform !== "win32") assert.equal(original.acpProcessExited, true);
   const saved = JSON.parse(bytes);
   const losePublication = () => updateJob(f.repo, jobId, () => ({ status: "running", phase: "working",
     pid: original.acpProcessPid, completedAt: null, recovered: false, result: null, report: null, recovery: null, turnResolution: null }));
@@ -170,6 +175,17 @@ test("recovery publishes only the ended result artifact for the exact ACP assign
     await reconcileLostTurn(f.repo, f.job(jobId));
     assert.equal(f.job(jobId).turnResolution, "unknown");
   }
+  // Cancelling a dead ACP worker with a mismatched artifact preserves cancelled/unconfirmed/unknown.
+  losePublication();
+  updateJob(f.repo, jobId, () => ({ pid: 2147483647, acpProcessExited: true }));
+  fs.writeFileSync(original.resultFile, JSON.stringify({ ...saved, jobId: "other-job" }));
+  const cancelled = f.command(["cancel", jobId, "--json"], { status: 2 });
+  assert.equal(cancelled.confirmation, "unconfirmed");
+  const settled = f.job(jobId);
+  assert.deepEqual([settled.status, settled.report.status, settled.result.workerStatus], ["cancelled", "cancelled", "cancelled"]);
+  assert.equal(settled.result.interruptionReason, "cancelled_by_user");
+  assert.equal(settled.result.interruptionConfirmed, false);
+  assert.equal(settled.turnResolution, "unknown");
   assert.equal(f.requests("session/prompt").length, 1);
 });
 
@@ -416,4 +432,48 @@ test("concurrency admission skips acpProcessGone for live antigravity wrappers a
   assert.ok(exited);
   assert.equal(probeCalls, 2);
   exited.release();
+});
+
+test("simulated win32 enumeration failure sets ACP_TREE_UNCONFIRMED, retains submitted slot, and records blocker", async t => {
+  const dir = makeTempDir("acp-win32-unconfirmed-");
+  const isolated = path.join(dir, "isolated");
+  const prevHome = process.env.CODEX_COMPANION_HOME, prevBin = process.env.FUGATO_ANTIGRAVITY_BIN;
+  const fake = installFakeAntigravity(dir, "normal");
+  process.env.CODEX_COMPANION_HOME = isolated;
+  process.env.FUGATO_ANTIGRAVITY_BIN = fake.binary;
+  const slotsFile = path.join(isolated, "duet", "concurrency", "slots.json");
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.CODEX_COMPANION_HOME;
+    else process.env.CODEX_COMPANION_HOME = prevHome;
+    if (prevBin === undefined) delete process.env.FUGATO_ANTIGRAVITY_BIN;
+    else process.env.FUGATO_ANTIGRAVITY_BIN = prevBin;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  contextSetup({ env: process.env, maxConcurrent: 1 });
+  const jobId = "job-win32-unconfirmed";
+  const job = { id: jobId, workspaceRoot: dir, backend: "antigravity", status: "running", pid: process.pid, request: { backend: "antigravity" } };
+  upsertJob(dir, job);
+  writeJobFile(dir, jobId, job);
+
+  const failingRunner = (command, args) => (/powershell\.exe$/i.test(command)
+    ? { command, args, status: 1, signal: null, stdout: "", stderr: "WMI Win32_Process enumeration failed", error: null }
+    : { command, args, status: 128, signal: null, stdout: "", stderr: "Process not found", error: null });
+  const originalClose = AcpClient.prototype.close;
+  t.mock.method(AcpClient.prototype, "close", function () {
+    return originalClose.call(this, { platform: "win32", runCommandImpl: failingRunner });
+  });
+
+  const result = await runAntigravityTurn(dir, { jobId, prompt: "Complete the fixture task.", sandbox: "danger-full-access" });
+  assert.equal(result.acpProcessExited, false);
+  assert.equal(result.acpTreeCleanupUnconfirmed, true);
+  assert.ok(result.blockers.some(blocker => blocker.code === "acp_tree_unconfirmed"));
+
+  const stored = readJobFile(resolveJobFile(dir, jobId));
+  assert.equal(stored.acpProcessExited, false);
+  assert.equal(stored.acpTreeCleanupUnconfirmed, true);
+  const slots = JSON.parse(fs.readFileSync(slotsFile, "utf8"));
+  assert.equal(slots.length, 1);
+  assert.equal(slots[0].submitted, true);
+  assert.equal(tryAcquireConcurrency({ limit: 1, env: process.env }), null);
 });

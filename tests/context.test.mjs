@@ -13,7 +13,8 @@ import { skillInventory } from "../plugins/codex/hooks/claude-memory.mjs";
 import { buildTurnInput } from "../plugins/codex/scripts/lib/codex.mjs";
 import { contextSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 import { tryAcquireConcurrency, acquireConcurrency } from "../plugins/codex/scripts/lib/concurrency.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { JobRuntime } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { readJobFile, resolveStateDir, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 
 const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
@@ -154,4 +155,73 @@ test("Fugato concurrency is off by default and atomically queues across processe
   put(f.env.FIXTURE_JOB, JSON.stringify({ leaseExpiresAt: Date.now() - 1 }));
   await assert.rejects(acquireConcurrency({ env: f.env, jobFile: f.env.FIXTURE_JOB }), /lease expired/);
   assert.equal(contextSetup({ maxConcurrent: "off", env: f.env }).maxConcurrent, "off");
+});
+
+test("adversarial submissions and previously stranded review slots belong to the wrapper", () => {
+  const root = makeTempDir("duet-review-slot-");
+  const env = { ...process.env, CODEX_COMPANION_HOME: path.join(root, "isolated") };
+  const ledger = path.join(env.CODEX_COMPANION_HOME, "duet", "concurrency", "slots.json");
+  const jobFile = path.join(root, "review.json");
+  fs.writeFileSync(jobFile, JSON.stringify({ jobClass: "review", turnId: "adversarial" }));
+  const acquire = () => tryAcquireConcurrency({ limit: 1, jobFile, env });
+  const review = acquire();
+  review.submitted();
+  const [slot] = JSON.parse(fs.readFileSync(ledger));
+  assert.equal(slot.submitted, false);
+  assert.equal(acquire(), null);
+  fs.writeFileSync(ledger, JSON.stringify([{ ...slot, pid: 2147483647, submitted: true }]));
+  const next = acquire();
+  assert.ok(next);
+  next.release();
+});
+
+test("a queued watchdog handles a wake before admission and an ordinary expiry still aborts", async t => {
+  const time = { now: 100000, tick: null };
+  t.mock.method(Date, "now", () => time.now);
+  t.mock.method(globalThis, "setInterval", callback => { time.tick = callback; return { unref() {} }; });
+  const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
+  const root = makeTempDir("duet-queued-wake-");
+  const env = { ...process.env, CODEX_COMPANION_HOME: path.join(root, "isolated") };
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  contextSetup({ env, maxConcurrent: 1 });
+  for (const wake of [true, false]) {
+    const holder = tryAcquireConcurrency({ limit: 1, env });
+    const cwd = makeTempDir("duet-queued-job-");
+    const file = writeJobFile(cwd, "runtime", { id: "runtime", workspaceRoot: cwd, jobClass: "task", status: "queued", leaseSec: 1, leaseExpiresAt: time.now + 1000 });
+    const runtime = new JobRuntime(cwd, "runtime");
+    let polls = 0;
+    const timeoutMock = t.mock.method(globalThis, "setTimeout", (cb, delay, ...args) => {
+      if (delay !== 100) return realSetTimeout(cb, delay, ...args);
+      const token = { cancelled: false };
+      polls++;
+      // Poll 1 lets acquireConcurrency observe the expired deadline first; poll 2 runs the watchdog tick.
+      const runTick = polls === 2;
+      queueMicrotask(() => {
+        if (token.cancelled) return;
+        if (runTick) time.tick();
+        if (!token.cancelled) cb(...args);
+      });
+      return token;
+    });
+    const clearMock = t.mock.method(globalThis, "clearTimeout", token => {
+      if (token && typeof token === "object" && "cancelled" in token) token.cancelled = true;
+      else realClearTimeout(token);
+    });
+    try {
+      const queued = acquireConcurrency({ jobFile: file, signal: runtime.abort.signal, env, onQueued() {
+        holder.release();
+        time.now += wake ? 210000 : 1001;
+      } });
+      if (wake) {
+        (await queued).release();
+        assert.ok(polls >= 2);
+        assert.equal(readJobFile(file).leaseExpiresAt, time.now + 1000);
+        assert.equal(runtime.reason, null);
+      } else {
+        await assert.rejects(queued, { turnStatus: "notStarted" });
+        assert.ok(polls >= 2);
+        assert.equal(runtime.reason, "lease_expired");
+      }
+    } finally { timeoutMock.mock.restore(); clearMock.mock.restore(); holder.release(); runtime.close(); }
+  }
 });

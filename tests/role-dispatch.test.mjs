@@ -5,8 +5,12 @@ import { lifecycleHarness } from "./fake-codex-fixture.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 import { personaModelsSetup, roleModelsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { backendForModel, expandRole } from "../plugins/codex/scripts/lib/roles.mjs";
+import { formatRoleSummary } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
+import { renderRoleTable } from "../plugins/codex/scripts/lib/render.mjs";
+import { renderModels } from "../plugins/codex/scripts/lib/models.mjs";
 
-const { fixture, fs, path, run, direct, json } = await lifecycleHarness();
+const { fixture, fs, path, run, direct, json, hook } = await lifecycleHarness();
 const launcher = fileURLToPath(new URL("../plugins/codex/bin/fugato", import.meta.url));
 const freshError = "role flags apply to a fresh dispatch; follow-ups keep the recorded model and effort (use --model/--effort to change them)";
 const call = (f, args, input) => run(process.execPath, [launcher, ...args], { env: f.env, cwd: f.repo, input });
@@ -173,4 +177,35 @@ test("permission hook resolves saved role backends using the task workspace and 
   assert.equal(approved("--role implement"), true, "Codex fallback applies in the workspace without agy");
   assert.equal(approved("--role read --cwd with-agy"), true, "The saved Codex model applies to a built-in Gemini role");
   assert.equal(approved("--role read --backend antigravity --cwd with-agy"), false);
+});
+
+test("Claude role overrides render across setup, models and SessionStart, block CLI task dispatch and reset cleanly", () => {
+  const f = fixture("review-ok");
+  const configured = roleModelsSetup({ env: f.env, cwd: f.repo, models: ["verify=claude"] });
+  const row = role(configured.table, "verify");
+  assert.deepEqual(row, { id: "verify", backend: "claude", model: "inherit", effort: null, source: "saved" });
+  assert.equal(backendForModel("claude"), "claude");
+  assert.match(formatRoleSummary(configured.table), /verify claude\/inherit/);
+  assert.match(renderRoleTable(configured.table), /verify \| claude \| inherit \|  \| saved/);
+  assert.match(renderModels({
+    source: "fixture", fetchedAt: null, droppedInvalid: 0, models: [],
+    tiers: { strong: { value: "gpt-6-astra", source: "built-in" }, effort: { value: "xhigh", source: "built-in" }, routine: { value: "gpt-6.1-sol", source: "built-in" } },
+    roles: configured.table
+  }), /Claude role rows: verify claude\/inherit/);
+  assert.throws(() => expandRole(configured.table, { role: "verify" }), /Claude subagent with the Agent tool.*no DUET header/);
+
+  const refused = f.call("task", "--role", "verify", "Do not dispatch this fixture.");
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /Claude subagent with the Agent tool.*no DUET header/);
+
+  const session = run(process.execPath, [hook, "SessionStart"], {
+    cwd: f.repo, env: f.env, input: JSON.stringify({ session_id: f.env.CODEX_COMPANION_SESSION_ID, cwd: f.repo, source: "startup" })
+  });
+  assert.equal(session.status, 0, session.stderr);
+  assert.match(JSON.parse(session.stdout).hookSpecificOutput.additionalContext, /Worker roles: .*verify claude\/inherit/);
+
+  const reset = roleModelsSetup({ env: f.env, cwd: f.repo, models: ["verify=default"] });
+  assert.deepEqual(role(reset.table, "verify"), {
+    id: "verify", backend: "codex", model: "gpt-6.2-astra", effort: "xhigh", source: "built-in"
+  });
 });

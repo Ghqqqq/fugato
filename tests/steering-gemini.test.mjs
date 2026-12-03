@@ -14,7 +14,8 @@ import { registerSteering, GEMINI_BUSY } from "../plugins/codex/hooks/steering.m
 import { reportMarkdown } from "../plugins/codex/hooks/native-agent.mjs";
 import { runAntigravityTurn } from "../plugins/codex/scripts/lib/antigravity.mjs";
 import { FRESH_ROLE_ERROR } from "../plugins/codex/scripts/lib/command-options.mjs";
-import { answerQuestion, directReport, envelopeBytes, PARENT_BRIDGE_ENV } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { answerQuestion, directReport, envelopeBytes, progressSnapshot, PARENT_BRIDGE_ENV } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { renderJobStatusReport } from "../plugins/codex/scripts/lib/render.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 import { buildWorkerReport, REPORT_LINE_BUDGET } from "../plugins/codex/scripts/lib/worker-report.mjs";
 import { createRoom, postEvent } from "../plugins/codex/scripts/lib/forum.mjs";
@@ -539,4 +540,62 @@ test("report limits keep full reports within REPORT_LINE_BUDGET (max 3 + omitted
   ]) {
     assert.equal(isC2Report({ ...withEvidence, ...bad }), false, JSON.stringify(bad));
   }
+  // Truncating an unconsumed steering excerpt at a surrogate-pair emoji boundary avoids lone surrogates.
+  const prefix = "x".repeat(239);
+  const unicodeReport = buildWorkerReport({ rawOutput: "Finished.", status: 0, unconsumedSteers: [{ id: "unicode", text: prefix + "😀" }] }, { jobId: "unicode" });
+  assert.equal(unicodeReport.unconsumedSteers[0].text, prefix);
+  const unicodeDelivered = JSON.parse(JSON.stringify(directReport(unicodeReport)));
+  assert.equal(unicodeDelivered.unconsumedSteers[0].text, prefix);
+  assert.ok(isC2Report(unicodeDelivered));
+});
+
+test("a failed bridge reply keeps the note in flight and reports uncertain delivery without replay", async t => {
+  const dir = makeTempDir("bridge-lost-reply-"), isoHome = path.join(dir, "isolated"), id = "lost-reply";
+  fs.mkdirSync(isoHome, { recursive: true });
+  await withIsolatedHome(isoHome, async () => {
+    seedJob(dir, isoHome, { id });
+    const jobFile = resolveJobFile(dir, id), inbox = jobFile.replace(/\.json$/, ".steering.json");
+    await queueGeminiNote(dir, id, "Check this change.", { deliveryId: "steer-7" });
+    const snapshot = path.join(dir, "at-write.json"), preload = path.join(dir, "fail-output.cjs");
+    fs.writeFileSync(preload, `const fs = require("node:fs");
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk, ...args) => {
+        if (JSON.parse(chunk).id !== 7) return write(chunk, ...args);
+        fs.copyFileSync(${JSON.stringify(inbox)}, ${JSON.stringify(snapshot)});
+        args.find(arg => typeof arg === "function")?.(new Error("simulated lost write"));
+        return false;
+      };`);
+    const child = spawn(process.execPath, ["-r", preload, bridgeScript], { cwd: dir, stdio: ["pipe", "pipe", "inherit"],
+      env: { ...process.env, CODEX_COMPANION_HOME: isoHome, CODEX_COMPANION_BRIDGE_BACKEND: "antigravity",
+        [PARENT_BRIDGE_ENV.cwd]: dir, [PARENT_BRIDGE_ENV.jobId]: id } });
+    t.after(() => { try { child.kill("SIGKILL"); } catch {} });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_parent", arguments: { question: "" } } })}\n`);
+    await waitForCondition(() => fs.existsSync(snapshot), "bridge write", 4000);
+    const [atWrite] = JSON.parse(fs.readFileSync(snapshot, "utf8")).deliveries;
+    assert.deepEqual([atWrite.status, atWrite.text], ["submitting", "Check this change."]);
+    assert.deepEqual(await drainGeminiNotes(dir, id), []);
+    const unconsumedSteers = await finalizeUnconsumedGeminiNotes(dir, id);
+    assert.deepEqual(unconsumedSteers, [{ id: "steer-7", text: atWrite.text, status: "unknown" }]);
+    const [row] = JSON.parse(fs.readFileSync(inbox, "utf8")).deliveries;
+    assert.deepEqual([row.status, typeof row.textHash, row.text], ["unknown", "string", undefined]);
+    const receipt = await handoffSteering(dir, id, { deliveryId: row.deliveryId, text: atWrite.text, sessionId: "chair-session", ownerId: "owner-1" });
+    assert.deepEqual([receipt.status, receipt.fallback], ["unknown", false]);
+    const report = directReport(buildWorkerReport({ status: 0, rawOutput: "Finished.", unconsumedSteers }, { jobId: id }));
+    assert.deepEqual(report.unconsumedSteers, unconsumedSteers);
+    assert.match(report.notice, /unknown/i);
+    assert.doesNotMatch(report.notice, /resend with SendMessage/i);
+    assert.ok(isC2Report(report));
+  });
+});
+
+test("expired unanswered slots allow steering and human status offers no answer action", async () => {
+  const dir = makeTempDir("expired-steer-"), isoHome = path.join(dir, "isolated"), id = "expired-slot";
+  fs.mkdirSync(isoHome, { recursive: true });
+  await withIsolatedHome(isoHome, async () => {
+    const job = seedJob(dir, isoHome, { id, phase: "needs_answer", pendingQuestion: { id: "old", text: "Expired?", options: [], expiresAt: Date.now() - 1 } });
+    assert.equal(progressSnapshot(job).status, "running");
+    const receipt = await handoffSteering(dir, id, { deliveryId: "fresh", text: "Continue.", sessionId: "chair-session", ownerId: "owner-1" });
+    assert.deepEqual([receipt.status, receipt.fallback], ["queued", false]);
+    assert.doesNotMatch(renderJobStatusReport(job), /Waiting for an answer|Answer it|Expired\?|needs_answer/);
+  });
 });

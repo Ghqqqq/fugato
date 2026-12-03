@@ -4,7 +4,8 @@ import { lifecycleHarness } from './fake-codex-fixture.mjs';
 import { buildWorkerReport } from '../plugins/codex/scripts/lib/worker-report.mjs';
 import { directReport } from '../plugins/codex/scripts/lib/job-runtime.mjs';
 import { readTomlField } from '../plugins/codex/scripts/lib/setup-config.mjs';
-import { unresolvedTask } from '../plugins/codex/scripts/lib/state.mjs';
+import { unresolvedTask, upsertJob, writeJobFile } from '../plugins/codex/scripts/lib/state.mjs';
+import { appendActivity, planActivity } from '../plugins/codex/scripts/lib/activity.mjs';
 const {
   fs, path, makeTempDir, resolveStateDir, run, browserOriginSetup, transportSetup, redactActivity, itemActivity, activityReader, formatActivity, readJobFile, resolveSessionMarkersRoot, script, alive, fixture, json, direct, directError, waitUntil, patchJob
 } = await lifecycleHarness();
@@ -180,4 +181,68 @@ test("direct mode validates incompatible options before creating state", () => {
   directError(call("wait", "missing-job", "--direct", "--json"));
   assert.equal(fs.existsSync(path.join(env.CODEX_COMPANION_HOME, "duet", "state")), false);
   assert.equal(fs.existsSync(resolveSessionMarkersRoot(env)), false);
+});
+
+test("result delivers the stored inferred answer while exact-turn recovery is unreachable", () => {
+  const f = fixture("lost-turn:unreadable");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const now = Math.floor(Date.now() / 1000);
+  fs.writeFileSync(path.join(f.dir, "fake-codex-state.json"), JSON.stringify({ appServerStarts: 0, threads: [
+    { id: "thread", cwd: f.repo, createdAt: now, updatedAt: now, turns: [{ id: "turn", status: "inProgress", items: [], startedAt: now, completedAt: null }] }
+  ] }));
+  const answer = "Captured answer.";
+  const job = { id: "inferred-unreachable", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+    jobClass: "task", kind: "task", request: { cwd: f.repo }, createdAt: new Date().toISOString(), status: "completed",
+    threadId: "thread", turnId: "turn", result: { status: 0, rawOutput: answer, inferredCompletion: true, turnEnded: false } };
+  upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
+  const report = json(f.call("result", job.id, "--details", "--json"));
+  assert.equal(report.status, "completed");
+  assert.equal(report.summary, answer);
+  assert.equal(report.recovery.status, "unreachable");
+  assert.equal(report.blockers?.some(b => b.code === "thread_busy"), false);
+  assert.equal(storedJob(f, job.id).result.turnEnded, false);
+  assert.ok(f.requests().some(r => r.method === "thread/read" && r.params.threadId === "thread" && r.params.includeTurns));
+  const compact = json(f.call("result", job.id, "--report"));
+  assert.equal(compact.status, "completed");
+  assert.match(compact.notice, /unavailable/i);
+  const raw = json(f.call("result", job.id, "--json"));
+  assert.equal(raw.storedJob.result.rawOutput, answer);
+  assert.equal(raw.recovery.status, "unreachable");
+});
+
+test("exact-turn reconciliation retains an inferred needs_input report and exit code", () => {
+  const f = fixture("lost-turn:interrupted");
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const now = Math.floor(Date.now() / 1000);
+  fs.writeFileSync(path.join(f.dir, "fake-codex-state.json"), JSON.stringify({ appServerStarts: 0, threads: [
+    { id: "thread", cwd: f.repo, createdAt: now, updatedAt: now, turns: [{ id: "turn", status: "interrupted", items: [], startedAt: now, completedAt: now }] }
+  ] }));
+  const structured = { status: "needs_input", summary: "Captured report.", question: "Which scope?", blockers: [], keyFindings: [], assumptions: [], verification: [] };
+  const job = { id: "inferred-needs-input", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+    jobClass: "task", kind: "task", request: { cwd: f.repo }, createdAt: new Date().toISOString(), status: "needs_input",
+    threadId: "thread", turnId: "turn", report: { jobId: "inferred-needs-input", ...structured },
+    result: { status: 0, workerStatus: "needs_input", rawOutput: structured.summary, structured, inferredCompletion: true, turnEnded: false } };
+  upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
+  const report = json(f.call("result", job.id, "--details"), 2);
+  assert.deepEqual([report.status, report.exitCode, report.summary, report.question], ["needs_input", 2, structured.summary, structured.question]);
+  const saved = storedJob(f, job.id);
+  assert.deepEqual([saved.turnResolution, saved.result.turnEnded, saved.result.status], ["interrupted", true, 2]);
+  assert.deepEqual(saved.result.structured, structured);
+});
+
+test("plan history stays below the delivery reader limit and preserves completion counts", () => {
+  const plan = Array.from({ length: 300 }, () => ({ step: "設".repeat(80), status: "pending" }));
+  let job = {};
+  for (let i = 0; i < plan.length; i++) {
+    plan[i].status = "completed";
+    job = appendActivity(job, planActivity(plan));
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(job, null, 2)) < 16 * 1024 * 1024);
+  assert.equal(job.activityTotals.events, 300);
+  assert.match(formatActivity(job.activity.at(-2)), /299\/300/);
+  assert.match(formatActivity(job.activity.at(-1)), /300\/300/);
+  const giant = [...Array.from({ length: 2000 }, () => ({ step: "Done", status: "completed" })), { step: "Active tail", status: "inProgress" }];
+  const last = appendActivity(job, planActivity(giant)).activity.at(-1);
+  assert.ok(last.steps.length < giant.length);
+  assert.match(formatActivity(last), /2000\/2001 · Active tail/);
 });

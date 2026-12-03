@@ -9,14 +9,15 @@ import path from "node:path";
 import net from "node:net";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeTempDir, requireLocalSockets, run, readyBroker } from "./helpers.mjs";
+import { makeTempDir, requireLocalSockets, run, readyBroker, waitForCondition } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { CodexAppServerClient, createJsonLineReader, createOutboundQueue, MAX_OUTBOUND_BYTES, BROKER_BUSY_RPC_CODE } from "../plugins/codex/scripts/lib/app-server.mjs";
-import { ensureBrokerSession, loadBrokerSession, spawnBrokerProcess, teardownBrokerSession, waitForBrokerEndpoint, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { ensureBrokerSession, loadBrokerSession, restartBrokerRuntime, saveBrokerSession, spawnBrokerProcess, teardownBrokerSession, waitForBrokerEndpoint, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { readAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { resolveCodexRuntimeIdentity, resolveIsolatedCodexHome } from "../plugins/codex/scripts/lib/codex-home.mjs";
 import { spawnDetached, spawnOwned, stopOwnedProcessGroup } from "../plugins/codex/scripts/lib/process.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, tryAcquirePidLock } from "../plugins/codex/scripts/lib/state.mjs";
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } };
@@ -794,4 +795,188 @@ test("ensureBrokerSession returns promptly when the broker child exits immediate
       false, `waitForBrokerEndpoint must settle on ${event} before the next event-loop turn`);
     assert.equal(connections.mock.callCount(), pollsBefore + 1, "no retry after the child event");
   }
+});
+
+async function brokerWithScript(t, script, idleSec = "60") {
+  const f = fixture("review-ok", { mutable: true });
+  f.env.CODEX_COMPANION_BROKER_IDLE_SEC = idleSec;
+  const binary = path.join(f.dir, "codex"), marker = "    switch (message.method) {";
+  const source = fs.readFileSync(binary, "utf8");
+  assert.ok(source.includes(marker));
+  fs.writeFileSync(binary, source.replace(marker, () => script + "\n" + marker));
+  const session = await ensureBrokerSession(f.dir, { env: f.env, timeoutMs: 20000 });
+  assert.ok(session);
+  t.after(() => sendBrokerShutdown(session.endpoint));
+  const connect = async () => {
+    const c = await CodexAppServerClient.connect(f.dir, { env: f.env, brokerEndpoint: session.endpoint });
+    assert.equal(c.transport, "broker");
+    t.after(() => c.close());
+    return c;
+  };
+  return { ...f, session, connect, owner: await connect() };
+}
+
+test("stale completions preserve the current stream and terminal replies release ownership", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = await brokerWithScript(t, `
+    if (message.method === "turn/start") {
+      const { id, status } = message.params;
+      send({ id: message.id, result: { turn: buildTurn(id, status) } });
+      if (id === "current") {
+        const gate = setInterval(() => {
+          if (!fs.existsSync(STATE_PATH + ".release")) return;
+          clearInterval(gate);
+          for (const turnId of ["previous", "current"]) {
+            send({ method: "turn/completed", params: { threadId: "root", turn: buildTurn(turnId, "completed") } });
+          }
+        }, 10);
+      }
+      return;
+    }`);
+  const peer = await f.connect();
+  await f.owner.request("turn/start", { threadId: "root", id: "previous", status: "completed" });
+  assert.ok((await peer.request("account/read", {})).account);
+  const delivered = [];
+  peer.setNotificationHandler(m => delivered.push(m.params.turn.id));
+  await peer.request("turn/start", { threadId: "root", id: "current", status: "inProgress" });
+  fs.writeFileSync(path.join(f.dir, "fake-codex-state.json.release"), "");
+  await waitForCondition(() => delivered.includes("current"), "current completion", 15000);
+  assert.ok((await f.owner.request("account/read", {})).account);
+});
+
+test("background terminal cleanup precedes successor admission after owner disconnect with hung interrupt", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = await brokerWithScript(t, `
+    if (message.method === "turn/start") {
+      send({ id: message.id, result: { turn: buildTurn(message.params.id) } });
+      return;
+    }
+    if (message.method === "turn/interrupt") return;
+    if (message.method === "thread/backgroundTerminals/clean") {
+      send({ method: "turn/completed", params: { threadId: message.params.threadId, turn: buildTurn("first", "interrupted") } });
+      fs.writeFileSync(STATE_PATH + ".cleaning", "");
+      const timer = setInterval(() => {
+        if (!fs.existsSync(STATE_PATH + ".release")) return;
+        clearInterval(timer); send({ id: message.id, result: {} });
+      }, 10);
+      return;
+    }`);
+  const peer = await f.connect(), file = path.join(f.dir, "fake-codex-state.json");
+  await f.owner.request("turn/start", { threadId: "root", id: "first" });
+  await f.owner.close();
+  await waitForCondition(() => fs.existsSync(file + ".cleaning"), "cleanup dispatch", 15000);
+  const successor = () => peer.request("turn/start", { threadId: "root", id: "second" });
+  await assert.rejects(successor(), { rpcCode: -32001 });
+  await delay(3100);
+  await assert.rejects(successor(), { rpcCode: -32001 }, "caller timeout cannot release an unsettled cleanup");
+  fs.writeFileSync(file + ".release", "");
+  await waitForCondition(async () => {
+    try { return (await successor()).turn.id === "second"; }
+    catch (err) { if (err.rpcCode !== -32001) throw err; return false; }
+  }, "successor after cleanup", 15000);
+  const requests = fs.readFileSync(file + ".requests.jsonl", "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(requests.filter(r => ["turn/interrupt", "thread/backgroundTerminals/clean"].includes(r.method))
+    .map(({ method, params }) => [method, params]), [
+    ["turn/interrupt", { threadId: "root", turnId: "first" }], ["thread/backgroundTerminals/clean", { threadId: "root" }]
+  ]);
+});
+
+test("silent and erroring saved endpoints remain owned and leave time for private startup", async t => {
+  if (!await requireLocalSockets(t)) return;
+  for (const silent of [false, true]) {
+    const f = fixture(), requests = [];
+    const close = await serve(f, (socket, message) => {
+      requests.push(message.method);
+      if (!silent) socket.write(JSON.stringify({ id: message.id, error: { code: -32603, message: "fixture handshake error" } }) + "\n");
+    });
+    t.after(close);
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      pid: undefined, exitCode: 0, signalCode: null, kill() {}
+    });
+    fakeChild.stdin.setEncoding("utf8");
+    let buf = "";
+    fakeChild.stdin.on("data", chunk => {
+      buf += chunk;
+      for (let at; (at = buf.indexOf("\n")) >= 0;) {
+        const msg = JSON.parse(buf.slice(0, at)); buf = buf.slice(at + 1);
+        if (msg.method === "initialize") fakeChild.stdout.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+      }
+    });
+    const spawnMock = t.mock.method(childProcess, "spawn", () => fakeChild);
+    syncBuiltinESMExports();
+    try {
+      saveBrokerSession(f.dir, { endpoint: f.endpoint });
+      const c = await CodexAppServerClient.connect(f.dir, { env: f.env, connectTimeoutMs: 400 });
+      try {
+        assert.equal(c.transport, "direct");
+        assert.deepEqual(loadBrokerSession(f.dir), { endpoint: f.endpoint });
+        assert.deepEqual(requests, ["initialize"]);
+      } finally { await c.close(); }
+    } finally { spawnMock.mock.restore(); syncBuiltinESMExports(); }
+  }
+});
+
+test("repeated busy peers cannot extend retirement of an abandoned pending request", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = await brokerWithScript(t, `
+    if (message.method === "fixture/pending") {
+      fs.writeFileSync(STATE_PATH + ".pending", "");
+      return;
+    }`, "1");
+  f.owner.request("fixture/pending", {}).catch(() => {});
+  await waitForCondition(() => fs.existsSync(path.join(f.dir, "fake-codex-state.json.pending")), "pending request", 15000);
+  await f.owner.close();
+  const socketPath = parseBrokerEndpoint(f.session.endpoint).path;
+  for (const deadline = Date.now() + 15000; Date.now() < deadline && alive(f.session.pid);) {
+    await new Promise((resolve, reject) => {
+      const socket = net.createConnection(socketPath);
+      socket.setEncoding("utf8");
+      socket.once("connect", () => socket.write('{"id":1,"method":"account/read","params":{}}\n'));
+      socket.on("data", createJsonLineReader(line => {
+        try { assert.equal(JSON.parse(line).error.code, -32001); } catch (err) { reject(err); }
+        socket.destroy();
+      }));
+      socket.on("error", err => { if (!["ECONNRESET", "ECONNREFUSED", "ENOENT"].includes(err.code)) reject(err); });
+      socket.once("close", resolve);
+    });
+    await delay(80);
+  }
+  assert.equal(alive(f.session.pid), false);
+});
+
+test("broker restart honors the publication lock and removes only the retired generation's files", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = fixture();
+  const identity = { codexCompanionRuntime: resolveCodexRuntimeIdentity(f.env), codexCompanionHome: resolveIsolatedCodexHome(f.env),
+    codexCompanionBrokerControls: ["shutdownIfIdle"] };
+  const close = await serve(f, (socket, m) => {
+    socket.write(JSON.stringify({ id: m.id, result: m.method === "initialize" ? identity : { shutdown: true } }) + "\n");
+  });
+  t.after(close);
+  const sessionDir = path.join(f.dir, "retired");
+  fs.mkdirSync(sessionDir);
+  const session = { endpoint: f.endpoint, sessionDir, logFile: path.join(sessionDir, "broker.log"), pidFile: path.join(sessionDir, "broker.pid") };
+  for (const file of [session.logFile, session.pidFile]) fs.writeFileSync(file, "");
+  saveBrokerSession(f.dir, session);
+  const lockDir = path.join(identity.codexCompanionHome, "duet", "broker-spawn");
+  fs.mkdirSync(lockDir, { recursive: true });
+  const release = tryAcquirePidLock(path.join(lockDir, path.basename(resolveStateDir(f.dir)) + ".lock"));
+  assert.ok(release);
+  try {
+    const refused = await restartBrokerRuntime(f.dir, { env: f.env, timeoutMs: 70 });
+    assert.equal(refused.status, "refused");
+    assert.deepEqual(loadBrokerSession(f.dir), session);
+    const racing = restartBrokerRuntime(f.dir, { env: f.env });
+    const replacement = { endpoint: "replacement", pid: 42 };
+    saveBrokerSession(f.dir, replacement);
+    release();
+    assert.equal((await racing).status, "refused");
+    assert.deepEqual(loadBrokerSession(f.dir), replacement);
+    saveBrokerSession(f.dir, session);
+  } finally { release(); }
+  const retired = await restartBrokerRuntime(f.dir, { env: f.env });
+  assert.equal(retired.status, "retired");
+  assert.equal(loadBrokerSession(f.dir), null);
+  assert.equal(fs.existsSync(sessionDir), false);
 });

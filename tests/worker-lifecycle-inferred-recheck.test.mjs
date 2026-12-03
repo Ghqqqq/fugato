@@ -147,3 +147,27 @@ test("automatic inferred-turn recheck reconciles without a command and remains b
     assert.equal(readJobFile(resolveJobFile(cwd, "launcher-fallback")).status, "completed");
   });
 });
+
+test("inferred needs_input and blocked reports retain their outcome and schedule an exact-turn recheck", async t => {
+  const calls = [], spawn = cp.spawnSync;
+  t.mock.method(cp, "spawnSync", function(command, args, ...rest) {
+    if (command === process.execPath && args[0] === "--input-type=module") {
+      calls.push(JSON.parse(args.at(-1)).args);
+      return { status: 0, stdout: "1234" };
+    }
+    return spawn.call(this, command, args, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  for (const status of ["needs_input", "blocked"]) {
+    const root = makeTempDir(), job = { workspaceRoot: root, jobClass: "task", id: "task-" + status };
+    const report = { status, summary: "Response captured" };
+    await runTrackedJob(job, () => ({ jobStatus: status, exitStatus: 2, threadId: "thr", turnId: "turn",
+      payload: { inferredCompletion: true, turnEnded: false }, report }));
+    const current = readJobFile(path.join(resolveStateDir(root), "jobs", job.id + ".json"));
+    assert.deepEqual(current.report, report);
+    assert.equal(current.turnResolution, "unknown");
+    assert.equal(current.inferredRecheck.turnId, "turn");
+    assert.equal(calls.at(-1)[1], "inferred-turn-recheck");
+  }
+});

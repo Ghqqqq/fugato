@@ -400,3 +400,29 @@ test("recovery fetches the exact lost turn, even after a later turn on the same 
     }
   }
 });
+
+test("recovery preserves an accepted stop when the server completed", () => {
+  const f = fixture("lost-turn:completed");
+  const now = Math.floor(Date.now() / 1000);
+  fs.writeFileSync(path.join(f.dir, "fake-codex-state.json"), JSON.stringify({ appServerStarts: 0, threads: [
+    { id: "thread", cwd: f.repo, createdAt: now, updatedAt: now, turns: [{ id: "turn", status: "completed", items: [], startedAt: now, completedAt: now }] }
+  ] }));
+  const id = "accepted-stop-completed";
+  const record = { id, workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID, ownerId: "owner",
+    jobClass: "task", kind: "task", request: { cwd: f.repo }, createdAt: new Date().toISOString(), status: "failed",
+    threadId: "thread", turnId: "turn", cancelRequested: { reason: "cancelled_by_user" }, logFile: path.join(f.dir, "worker.log") };
+  const prevHome = process.env.CODEX_COMPANION_HOME;
+  process.env.CODEX_COMPANION_HOME = f.env.CODEX_COMPANION_HOME;
+  try { upsertJob(f.repo, record); writeJobFile(f.repo, id, record); }
+  finally { process.env.CODEX_COMPANION_HOME = prevHome; }
+  const res = f.call("result", id, "--details");
+  assert.equal(res.status, 1, res.stderr + res.stdout);
+  assert.equal(JSON.parse(res.stdout).status, "cancelled");
+  assert.equal(storedFixtureJob(f, id).turnResolution, "completed");
+  const cancelRes = f.call("cancel", id, "--json");
+  assert.equal(cancelRes.status, 0, cancelRes.stderr + cancelRes.stdout);
+  const reply = JSON.parse(cancelRes.stdout);
+  assert.deepEqual([reply.status, reply.turnInterruptAttempted, reply.turnInterrupted], ["cancelled", false, false]);
+  const requests = fs.readFileSync(path.join(f.dir, "fake-codex-state.json.requests.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(requests.some(r => r.method === "turn/interrupt"), false);
+});

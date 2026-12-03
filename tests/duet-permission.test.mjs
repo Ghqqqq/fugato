@@ -184,4 +184,24 @@ test("permission grammar rejects unsafe commands and untrusted bindings while qu
       }]);
     }
   }
+
+  // --ultrafast is allowed on Codex and declined for invalid speed combinations, --continue, or Gemini.
+  const ufEnv = { ...f.env, FUGATO_ANTIGRAVITY_BIN: process.execPath };
+  for (const allowed of [
+    "fugato task --ultrafast",
+    "duet task --ultrafast",
+    "fugato task --ultrafast=false",
+    "fugato task --backend antigravity --model gemini-4-neon --effort high --ultrafast=false"
+  ]) {
+    assert.equal(invoke(heredoc(allowed), {}, ufEnv).hookSpecificOutput.permissionDecision, "allow", allowed);
+  }
+  for (const declined of [
+    "fugato task --fast --ultrafast",
+    "fugato task --normal --ultrafast",
+    "fugato task --fast --normal --ultrafast",
+    "fugato task --continue job_1 --ultrafast",
+    "fugato task --backend antigravity --model gemini-4-neon --effort high --ultrafast"
+  ]) {
+    assert.deepEqual(invoke(heredoc(declined), {}, ufEnv), {}, declined);
+  }
 });

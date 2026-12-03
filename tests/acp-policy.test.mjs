@@ -254,3 +254,44 @@ test("evaluateCommand denies all denylisted commands, flag variants, and protect
   assert.deepEqual(evaluateCommand("node --test tests/a.test.mjs", { executionCwd: repo, env }), { allowed: true });
   assert.equal(evaluateCommand("cat ~/.gemini/settings.json", { executionCwd: repo, env }).code, "forbidden_command");
 });
+
+function seatFixture() {
+  const isolated = makeTempDir("acp-seat-");
+  const executionCwd = path.join(isolated, "room", "own seat");
+  const commandCwd = path.join(executionCwd, "src");
+  const other = path.join(isolated, "room", "other");
+  fs.mkdirSync(commandCwd, { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  return { executionCwd, commandCwd, other, env: { ...process.env, CODEX_COMPANION_HOME: isolated } };
+}
+
+test("evaluateCommand resolves shell operands and redirections from the command directory", () => {
+  const options = seatFixture();
+  fs.symlinkSync(options.other, path.join(options.commandCwd, "other-link"), "dir");
+  for (const command of ["cat other-link/README", "cat <other-link/README", "printf ok >other-link/log"]) {
+    assert.equal(evaluateCommand(command, options).code, "forbidden_command", command);
+    assert.deepEqual(evaluateCommand(command, { ...options, commandCwd: options.executionCwd }), { allowed: true });
+  }
+  assert.equal(evaluateCommand("cat ../other/README", { ...options, commandCwd: options.executionCwd }).code, "forbidden_command");
+  assert.deepEqual(evaluateCommand("cat ../README", options), { allowed: true });
+  assert.deepEqual(evaluateCommand("cat *.txt", options), { allowed: true });
+});
+
+test("evaluateCommand preserves a quoted or escaped space in an own-seat absolute operand", () => {
+  const options = seatFixture();
+  const file = path.join(options.executionCwd, "README file");
+  for (const word of [JSON.stringify(file), file.replaceAll(" ", "\\ ")]) {
+    for (const command of [`cat ${word}`, `sh -c 'cat ${word}'`, `echo $(cat ${word})`, `xargs cat ${word}`]) {
+      assert.deepEqual(evaluateCommand(command, options), { allowed: true }, command);
+    }
+  }
+});
+
+test("evaluateCommand reports a policy error only when nested executable text exceeds the budget", () => {
+  const options = seatFixture();
+  const nested = (text, depth) => "echo $(".repeat(depth) + text + ")".repeat(depth);
+  assert.deepEqual(evaluateCommand(nested("echo ok", 3), options), { allowed: true });
+  for (const cmd of ["echo $(echo ok)", "sh -c 'echo ok'", "env -S 'echo ok'", "eval 'echo ok'", "xargs echo"]) {
+    assert.equal(evaluateCommand(nested(cmd, 3), options).code, "policy_error", cmd);
+  }
+});

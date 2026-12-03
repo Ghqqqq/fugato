@@ -248,4 +248,34 @@ test("pruneSessionMarkers removes only stale markers without following symlinks"
   assert.equal(fs.readFileSync(externalMarker, "utf8"), "untouched");
   assert.deepEqual(fs.readdirSync(externalRoot), ["stale"], "no marker directory is written outside the isolated home");
 });
+
+test("SessionEnd retries a busy workspace lock before its deadline", () => {
+  const f = fixture(), dir = resolveStateDir(f.repo, f.env), id = "a", sessionCwd = path.join(f.dir, "chair");
+  fs.mkdirSync(sessionCwd);
+  const record = { id, status: "running", jobClass: "task", workspaceRoot: f.repo, sessionId: "owner", updatedAt: "2000-01-01T00:00:00.000Z" };
+  const file = path.join(dir, "jobs", `${id}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(record));
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ jobs: [record] }));
+  const hookUrl = new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url).href;
+  const code = `import fs from "node:fs";
+    const lock = ${JSON.stringify(path.join(dir, ".state-lock"))}, rename = fs.renameSync;
+    fs.mkdirSync(lock); const owner = lock + "/owner-" + process.pid + "-abc"; fs.writeFileSync(owner, "");
+    fs.renameSync = function(src, dst) {
+      try { return rename(src, dst); }
+      catch (error) {
+        if (dst === lock) {
+          fs.renameSync = rename;
+          setImmediate(() => { fs.unlinkSync(owner); fs.rmdirSync(lock); });
+        }
+        throw error;
+      }
+    };
+    process.argv[2] = "SessionEnd"; await import(${JSON.stringify(hookUrl)});`;
+  const result = run(process.execPath, ["--input-type=module", "-e", code], {
+    cwd: sessionCwd, env: f.env, input: JSON.stringify({ cwd: sessionCwd, session_id: "owner" })
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).cancelRequested?.reason, "session_end");
+});
 }

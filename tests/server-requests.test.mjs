@@ -302,4 +302,19 @@ test("actionApprovalRequest displays up to 16 KiB raw inline and stages larger o
   assert.ok(staged.request.question.includes(`Exact operation: ${staged.request.artifact.path}`));
   assert.equal(verifyApprovalArtifact(staged.request.artifact), true);
   assert.equal(fs.readFileSync(staged.request.artifact.path, "utf8").includes("b".repeat(20 * 1024)), true);
+
+  // Mapped command approvals validate optional wire field types before asking the parent.
+  const checkFields = fields => actionApprovalRequest({
+    id: 1, method: "item/commandExecution/requestApproval",
+    params: { ...ctx, itemId: "i", startedAtMs: 1, command: "echo ok", cwd: repo, ...fields }
+  }, ctx, { forwardActions: true });
+  for (const fields of [{ approvalId: 42 }, { commandActions: "invalid" }, { commandActions: [{ type: "read", command: "cat" }] }]) {
+    const verdict = checkFields(fields);
+    assert.equal(verdict.request, null);
+    assert.equal(verdict.reply.result.decision, "decline");
+    assert.equal(verdict.summary.reason, "malformed-request");
+  }
+  for (const fields of [{}, { approvalId: null, commandActions: null }, { approvalId: "a", commandActions: [{ type: "unknown", command: "echo ok" }] }]) {
+    assert.equal(checkFields(fields).summary.reason, "ask-parent");
+  }
 });

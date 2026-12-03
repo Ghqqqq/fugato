@@ -2,10 +2,11 @@ import fs from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildWorkerReport, classifyWorkerOutcome, classifyBrowserBlocker, parseStructuredReport } from "../plugins/codex/scripts/lib/worker-report.mjs";
-import { classifyCodexError, normalizeCodexErrorInfo } from "../plugins/codex/scripts/lib/blockers.mjs";
+import { classifyCodexError, classifyKnownBlockers, normalizeCodexErrorInfo, toolCallBlockers } from "../plugins/codex/scripts/lib/blockers.mjs";
 import { workerReportHarness } from "./fake-codex-fixture.mjs";
 import { splitRawArgumentString } from "../plugins/codex/scripts/lib/args.mjs";
 import { directReport, fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 
 const {
   fixture, storedFixtureJob, switchingFixture, directJson, checkDecisionReport
@@ -170,6 +171,31 @@ test("parseStructuredReport accepts the schema object or a trailing json block a
   // Declared blocked without entries names the summary.
   const bare = buildWorkerReport({ status: 0, rawOutput: "Blocked by the firewall.", structured: { ...parsed, status: "blocked", summary: "Blocked by the firewall.", question: null } });
   assert.deepEqual(bare.blockers, [{ code: "reported_blocked", message: "Blocked by the firewall." }]);
+  // Only a whole report or a final report fence can replace the worker message.
+  const sampleFence = "```json\n" + JSON.stringify({ status: "completed", summary: "Example only.", blockers: [], question: null }) + "\n```";
+  const embedded = `${sampleFence}\n\nWhich workspace should I use?`;
+  assert.equal(parseStructuredReport(embedded), null);
+  const embeddedFallback = buildWorkerReport({ status: 0, rawOutput: embedded });
+  assert.equal(embeddedFallback.status, "needs_input");
+  assert.match(embeddedFallback.question, /Which workspace/);
+  assert.equal(parseStructuredReport(`${sampleFence}\n\nActual result\n\n\`\`\`json\n${JSON.stringify({ status: "completed", summary: "Finished.", blockers: [], question: null })}\n\`\`\``).summary, "Finished.");
+});
+
+test("successful MCP content cannot block a completed report or enter its blocker record", () => {
+  const text = "Manual excerpt: Debugger unattached. Tab 123 was closed. Private document sentence.";
+  const item = { type: "mcpToolCall", status: "completed", server: "documents",
+    error: { message: text }, result: { isError: false, content: [{ type: "text", text }], structuredContent: { error: text } } };
+  const blockers = toolCallBlockers(item);
+  assert.equal(buildWorkerReport({ status: 0, structured: parseStructuredReport(JSON.stringify({ status: "completed", summary: "Finished.", blockers: [], question: null })), blockers }).status, "completed");
+  assert.deepEqual(blockers, []);
+  const [resultError] = toolCallBlockers({ ...item, result: { ...item.result, isError: true } });
+  assert.deepEqual([resultError.code, resultError.tabId, resultError.message], ["browser_tab_debugger_unattached", "123", "Debugger unattached"]);
+  assert.doesNotMatch(JSON.stringify(resultError), /Manual excerpt|Private document sentence/);
+  for (const failed of [{ ...item, status: "failed" }, { ...item, runtimeError: true }]) {
+    const [record] = toolCallBlockers(failed);
+    assert.deepEqual([record.tabId, record.code], ["123", "browser_tab_debugger_unattached"]);
+    assert.doesNotMatch(JSON.stringify(record), /Manual excerpt|Private document sentence/);
+  }
 });
 
 test("question-only is needs_input, not success", () => {
@@ -296,4 +322,24 @@ test("runtime refusals and declared blocks retain typed blockers and their statu
     }
     assert.equal(f.state().nextTurnId, index + 2, "classification must not replay the turn");
   }
+
+  // Negative and contradictory tab cleanup evidence survives compact reporting.
+  for (const [diagnostic, expected] of [["Tab 123 was not closed.", false], ["Tab 123 was closed.", true],
+    ["Tab 123 could not be closed.", false], ["Tab 123 was not closed. Tab 123 was closed successfully.", undefined],
+    ["Tab 123 was inspected. Another window was closed.", undefined], ["Tab 123 was closed, but tab 456 was not closed.", true]]) {
+    const compact = directReport(buildWorkerReport({ status: 0, blockers: classifyKnownBlockers(`Debugger unattached. ${diagnostic}`) }, { jobId: "cleanup" }));
+    assert.deepEqual([compact.blockers[0].tabId, compact.blockers[0].closed], ["123", expected], diagnostic);
+  }
+  // Compact and details reports deduplicate runtime and structured blockers before counting omissions.
+  const runtimeBlocker = { code: "computer_use_app_not_approved", app: "Example", message: "Refusal" };
+  const missingBlocker = { code: "missing_dependency", message: "Tooling unavailable" };
+  const mergedResult = { status: 0, blockers: [runtimeBlocker], structured: parseStructuredReport(JSON.stringify({ status: "blocked", summary: "Blocked.", blockers: [missingBlocker, runtimeBlocker], question: null })) };
+  assert.deepEqual(buildWorkerReport(mergedResult, { jobId: "merge" }).blockers.map(b => b.code), [runtimeBlocker.code, missingBlocker.code]);
+  mergedResult.structured.blockers.push(...Array.from({ length: 4 }, (_, i) => ({ code: `missing_${i}`, message: "Details".repeat(40) })));
+  const mergedReport = buildWorkerReport(mergedResult, { jobId: "merge" });
+  const mergedCompact = directReport(mergedReport, { result: mergedResult });
+  assert.equal(mergedReport.blockers.length + mergedReport.blockersOmitted, 6);
+  assert.equal(mergedCompact.blockers.length + mergedCompact.blockersOmitted, 6);
+  assert.equal(fullReport(mergedReport, { result: mergedResult }).blockers.length, 6);
+  assert.ok(isC2Report(mergedCompact));
 });

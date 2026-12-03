@@ -85,6 +85,13 @@ test("boundary policy extracts paths, commands, URIs and symlink traversals befo
   assert.equal(deny({ name: "read_file", kind: "read", rawInput: { Path: `${f.repo}${path.sep}link${path.sep}..${path.sep}oauth_creds.json` } }).code, "protected_home");
   fs.symlinkSync(path.join(f.home, ".gemini", "sub"), path.join(f.home, "hop"));
   assert.equal(deny({ name: "write_file", kind: "edit", rawInput: { Path: "~/hop/../oauth_creds.json", Content: "" } }).code, "protected_home");
+  // Shell operands resolve from rawInput.Cwd rather than the job root.
+  const otherProtected = path.join(f.isolated, "other");
+  fs.mkdirSync(otherProtected, { recursive: true });
+  fs.writeFileSync(path.join(otherProtected, "README"), "sibling\n");
+  fs.symlinkSync(otherProtected, path.join(f.repo, "sub", "other-link"), "dir");
+  assert.equal(deny({ name: "run_command", kind: "execute", rawInput: { CommandLine: "cat other-link/README", Cwd: path.join(f.repo, "sub") } })?.code, "forbidden_command");
+  assert.equal(deny({ name: "run_command", kind: "execute", rawInput: { CommandLine: "cat other-link/README" } }), null);
 });
 
 test("built-in edit_file cards warn on ambiguous and missing targets but stay parked", () => {

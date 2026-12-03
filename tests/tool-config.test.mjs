@@ -184,6 +184,24 @@ test("setup tolerates a config lock disappearing during path safety checks and r
       link === "symlink" ? /refuses symlinked paths/ : /refuses hard-linked files/);
     assert.equal(fs.readFileSync(f.source, "utf8"), f.config);
   }
+
+  // Tool sync preserves a dangling destination link and rechecks a mid-sync replacement before publish.
+  const s = fixture();
+  fs.mkdirSync(s.env.CODEX_COMPANION_HOME, { recursive: true });
+  fs.symlinkSync("missing-dotfiles", s.destination);
+  assert.throws(() => syncToolConfig({ env: s.env }), /symlink/);
+  assert.equal(fs.readlinkSync(s.destination), "missing-dotfiles");
+  fs.unlinkSync(s.destination);
+  const origWrite = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", function (target, ...args) {
+    const result = origWrite.call(this, target, ...args);
+    if (typeof target === "string" && target.startsWith(s.destination + ".") && target.endsWith(".tmp")) {
+      fs.symlinkSync("missing-dotfiles", s.destination);
+    }
+    return result;
+  });
+  assert.throws(() => syncToolConfig({ env: s.env }), /symlink/);
+  assert.equal(fs.readlinkSync(s.destination), "missing-dotfiles");
 });
 
 test("dry run does not create home and rejects home/config aliases", () => {

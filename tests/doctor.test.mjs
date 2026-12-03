@@ -1,4 +1,6 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
@@ -231,6 +233,14 @@ test("doctor detects and gives actionable fixes for missing agy, native-unavaila
   assert.equal(brokenLive.status, "warn");
   assert.equal(brokenLive.code, "fugato_live_manifest_invalid");
   assert.ok(brokenLive.fix);
+
+  // Obstructed .state-lock regular file warns on state.workspace without modifying or removing it.
+  const lockFile = path.join(stateDir, ".state-lock");
+  fs.writeFileSync(lockFile, "keep");
+  const workspace = findCheck(await runDoctor({ cwd: f.repo, offline: true, env: f.env }), "state.workspace");
+  assert.equal(workspace.status, "warn");
+  assert.match(workspace.summary, /\.state-lock/);
+  assert.equal(fs.readFileSync(lockFile, "utf8"), "keep");
 });
 
 test("doctor fails (exit 1) on missing Codex binary, symlinked isolated home, or permission_mapping=claude with Gemini roles", async () => {
@@ -264,12 +274,18 @@ test("doctor fails (exit 1) on missing Codex binary, symlinked isolated home, or
   assert.equal(findCheck(report3, "config.default_sandbox").code, "default_sandbox_gemini_conflict");
 
   const f3b = createFixture({ withAgy: false });
-  fs.mkdirSync(path.join(f3b.isolated, "duet"), { recursive: true });
-  fs.writeFileSync(path.join(f3b.isolated, "duet", "config.toml"), 'permission_mapping = "claude"\n[roundtable.personas.critic]\nmodel = "gemini-4-neon"\n');
+  const pref3b = path.join(f3b.isolated, "duet", "config.toml");
+  fs.mkdirSync(path.dirname(pref3b), { recursive: true });
+  fs.writeFileSync(pref3b, 'permission_mapping = "claude"\ndefault_sandbox = "read-only"\n[roles.implement]\nmodel = "gemini-4-neon"\n');
+  const beforeSeat = await runDoctor({ cwd: f3b.repo, offline: true, env: f3b.env });
+  assert.equal(findCheck(beforeSeat, "config.permission_mapping").code, "permission_mapping_ok");
+  assert.equal(findCheck(beforeSeat, "config.default_sandbox").code, "default_sandbox_ok");
+  fs.appendFileSync(pref3b, '[roundtable.personas.critic]\nmodel = "gemini-4-neon"\n');
   const report3b = await runDoctor({ cwd: f3b.repo, offline: true, env: f3b.env });
   assert.equal(report3b.ok, false);
   assert.equal(findCheck(report3b, "config.permission_mapping").code, "permission_mapping_gemini_conflict");
   assert.match(findCheck(report3b, "config.permission_mapping").summary, /critic/);
+  assert.match(findCheck(report3b, "config.default_sandbox").summary, /critic/);
 });
 
 test("doctor enforces per-probe timeout on hanging probes without stalling", async () => {
@@ -332,4 +348,141 @@ test("doctor CLI rejects invalid flags without mutating state and supports --arg
   });
   assert.match(rendered, /ISSUES FOUND/);
   assert.match(rendered, /Fix: install codex/);
+});
+
+function installCustomAgy(f) {
+  f.env.FUGATO_ANTIGRAVITY_BIN = path.join(f.root, "custom-agy");
+  writeExecutable(f.env.FUGATO_ANTIGRAVITY_BIN, `#!${process.execPath}
+if (process.argv.includes("--version")) {
+  console.log(process.env.DOCTOR_BANNER || "agy 1.5.16");
+  process.exit(Number(process.env.DOCTOR_EXIT || 0));
+}
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id } = JSON.parse(line);
+  console.log(JSON.stringify({ id, jsonrpc: "2.0", ...JSON.parse(process.env.DOCTOR_RESPONSE) }));
+});
+`);
+}
+
+function mockBrokerFixture(t) {
+  const f = createFixture({ withAgy: false }), targets = [], requests = [];
+  f.env.CODEX_COMPANION_BIN = path.join(f.root, "version-codex");
+  writeExecutable(f.env.CODEX_COMPANION_BIN, `#!${process.execPath}\nconsole.log("codex-cli 0.1.0");\n`);
+  f.env.CODEX_COMPANION_APP_SERVER_ENDPOINT = `unix:${path.join(f.root, "selected")}`;
+  const reply = { mode: "matching" };
+  t.mock.method(net, "createConnection", options => {
+    targets.push(options.path);
+    const socket = new EventEmitter();
+    socket.destroy = () => { socket.destroyed = true; };
+    socket.setEncoding = () => {};
+    socket.writable = true;
+    socket.write = line => {
+      const request = JSON.parse(line);
+      requests.push(request.method);
+      if (request.method === "initialize" && reply.mode === "close") {
+        queueMicrotask(() => socket.emit("close"));
+      } else if (request.id) {
+        const result = request.method === "initialize"
+          ? { codexCompanionHome: fs.realpathSync(f.isolated), codexCompanionRuntime: reply.mode === "stale" ? "obsolete" : request.params.codexCompanionRuntime }
+          : { account: { type: "chatgpt" } };
+        queueMicrotask(() => socket.emit("data", JSON.stringify({ id: request.id, result }) + "\n"));
+      }
+    };
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  });
+  return { ...f, reply, targets, requests };
+}
+
+test("doctor classifies provider and CLI failures without copying credentials into JSON or text", async () => {
+  const f = createFixture({ withAgy: false });
+  const markers = ["DUMMY_OAUTH_912", "RFVNTVk6MTI=", "URL_SECRET_912"];
+  const detail = `{"access_token":"${markers[0]}"} Authorization: Basic ${markers[1]} https://user:${markers[2]}@example.com`;
+  installCustomAgy(f);
+  const codex = path.join(f.root, "noisy-codex");
+  f.env.CODEX_COMPANION_BIN = codex;
+  f.env.DOCTOR_RESPONSE = JSON.stringify({ error: { code: -32110, message: detail } });
+  writeExecutable(codex, `#!${process.execPath}
+console.log(${JSON.stringify(detail)});
+process.exit(process.argv.includes("--version") ? Number(process.env.DOCTOR_EXIT || 0) : 1);
+`);
+  for (const exit of [0, 1]) {
+    f.env.DOCTOR_EXIT = String(exit);
+    f.env.DOCTOR_BANNER = exit ? detail : "agy 1.5.16";
+    const report = await runDoctor({ cwd: f.repo, env: f.env, offline: false });
+    assert.equal(findCheck(report, "codex.binary").code, exit ? "codex_binary_missing" : "codex_app_server_unavailable");
+    assert.equal(findCheck(report, exit ? "antigravity.binary" : "antigravity.auth").code,
+      exit ? "antigravity_binary_unusable" : "antigravity_acp_error");
+    for (const output of [JSON.stringify(report), renderDoctorReport(report)]) {
+      assert.ok(markers.every(marker => !output.includes(marker)), "raw provider or CLI error in doctor output");
+    }
+  }
+});
+
+test("doctor broker and account probes require matching initialize results and honor explicit endpoint overrides", async t => {
+  const f = mockBrokerFixture(t);
+  for (const mode of ["close", "stale", "matching"]) {
+    f.requests.length = 0;
+    f.reply.mode = mode;
+    const report = await runDoctor({ cwd: f.repo, env: f.env, offline: false });
+    const broker = findCheck(report, "runtime.broker");
+    if (mode === "matching") {
+      assert.equal(broker.code, "broker_ok");
+      assert.ok(f.requests.includes("account/read"));
+      assert.equal(findCheck(report, "codex.auth").code, "codex_auth_ok");
+    } else {
+      assert.equal(broker.status, "warn");
+      if (mode === "stale") assert.equal(broker.code, "broker_runtime_stale");
+      assert.deepEqual(f.requests, ["initialize"]);
+      assert.equal(findCheck(report, "codex.auth").code, "codex_auth_absent");
+    }
+  }
+
+  const state = resolveStateDir(f.repo, f.env);
+  fs.mkdirSync(state, { recursive: true });
+  const record = path.join(state, "broker.json"), recorded = path.join(f.root, "recorded");
+  for (const contents of [JSON.stringify({ endpoint: `unix:${recorded}`, pid: 71239 }), "{"]) {
+    fs.writeFileSync(record, contents);
+    const broker = findCheck(await runDoctor({ cwd: f.repo, env: f.env, offline: true }), "runtime.broker");
+    assert.equal(f.targets.at(-1), path.join(f.root, "selected"));
+    assert.equal(broker.code, "broker_ok");
+    assert.match(broker.summary, /CODEX_COMPANION_APP_SERVER_ENDPOINT/);
+    assert.doesNotMatch(broker.summary, /71239/);
+  }
+});
+
+test("unreadable admission state and a concurrently removed approvals directory remain local checks", async t => {
+  const f = createFixture({ withAgy: false });
+  const admission = path.join(f.isolated, "duet/antigravity-session-admission");
+  const approvals = path.join(resolveStateDir(f.repo, f.env), "approvals");
+  for (const dir of [admission, approvals]) fs.mkdirSync(dir, { recursive: true });
+  const original = fs.readdirSync;
+  let approvalError = "ENOENT";
+  t.mock.method(fs, "readdirSync", function (dir, ...args) {
+    const code = dir === admission ? "EACCES" : dir === approvals ? approvalError : null;
+    if (code) throw Object.assign(new Error("fixture directory error"), { code });
+    return original.call(this, dir, ...args);
+  });
+  for (const code of ["ENOENT", "EACCES"]) {
+    approvalError = code;
+    const report = await runDoctor({ cwd: f.repo, env: f.env, offline: true });
+    assert.equal(findCheck(report, "state.admission_locks").code, "admission_locks_unreadable");
+    assert.equal(findCheck(report, "state.approval_artifacts").code, code === "ENOENT" ? "approval_artifacts_ok" : "approval_artifacts_unreadable");
+    assert.equal(findCheck(report, "state.workspace").code, "state_workspace_ok");
+  }
+});
+
+test("online continuation requires ACP version and loadSession while offline reports the CLI banner", async () => {
+  const f = createFixture({ withAgy: false });
+  installCustomAgy(f);
+  f.env.DOCTOR_BANNER = "agy 1.5.16";
+  for (const [version, loadSession, supported] of [["1.5.14", false, false], ["1.5.15", true, true]]) {
+    f.env.DOCTOR_RESPONSE = JSON.stringify({ result: { protocolVersion: 1, agentInfo: { version }, agentCapabilities: { loadSession } } });
+    const binary = findCheck(await runDoctor({ cwd: f.repo, env: f.env, offline: false }), "antigravity.binary");
+    assert.equal(binary.status, supported ? "pass" : "warn");
+    assert.equal(binary.summary.includes("continuation supported"), supported);
+  }
+  const offline = findCheck(await runDoctor({ cwd: f.repo, env: f.env, offline: true }), "antigravity.binary");
+  assert.match(offline.summary, /1\.5\.16/);
+  assert.doesNotMatch(offline.summary, /continuation supported/);
 });

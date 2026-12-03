@@ -20,6 +20,8 @@ import { directReport, fullReport } from "../plugins/codex/scripts/lib/job-runti
 import * as render from "../plugins/codex/scripts/lib/render.mjs";
 import { listJobs, resolveStateDir, upsertJob, updateJob, writeJobFile, setConfig } from "../plugins/codex/scripts/lib/state.mjs";
 import { parseArgs, splitRawArgumentString, splitReviewArgumentString } from "../plugins/codex/scripts/lib/args.mjs";
+import { agentMessageActivity } from "../plugins/codex/scripts/lib/activity.mjs";
+import { queueGeminiNote } from "../plugins/codex/scripts/lib/steering.mjs";
 import { claudeSnapshotFile, recordClaudeTranscript, readClaudeTranscript, readClaudeSnapshot, writeClaudeSnapshot } from "../plugins/codex/scripts/lib/claude-memory.mjs";
 import { instructionInventory } from "../plugins/codex/hooks/claude-memory.mjs";
 
@@ -328,6 +330,14 @@ test("quoted slash-command arguments preserve backslashes, empty values and sepa
   assert.equal(passthrough.options.direct, true);
   assert.equal(passthrough.options.help, undefined);
   assert.deepEqual(passthrough.positionals, ["--help", "--json", "--follow", "-x"]);
+  const winCwd = String.raw`C:\Work Files\Repo`, winConfig = { valueOptions: ["cwd"] };
+  for (const fn of [splitRawArgumentString, splitReviewArgumentString]) {
+    for (const tail of ["", " -- exact focus"]) {
+      const tokens = fn(`--cwd "${winCwd}"${tail}`, winConfig);
+      assert.equal(parseArgs(tokens, winConfig).options.cwd, winCwd);
+      if (tail) assert.deepEqual(tokens.slice(2), fn === splitRawArgumentString ? ["--", "exact", "focus"] : ["--", "exact focus"]);
+    }
+  }
 });
 
 test("transfer fails visibly when native import is unsupported or returns no ledger record", () => {
@@ -457,6 +467,43 @@ test("fork rejects oversized sources before import and import failure never star
   assert.deepEqual(fs.readdirSync(f.projects), ["-repo"], "failed imports remove their snapshots");
 });
 
+test("fork import persists on the reservation before enqueue and retries reuse it after source deletion", () => {
+  const f = forkFixture();
+  const args = ["task", "--fork", "--source", f.source, "--direct", "--quiet", "--dispatch-nonce", "fork-crash-nonce", "Fork"];
+  const preload = path.join(f.directory, "crash-after-import.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+    const append = fs.appendFileSync;
+    fs.appendFileSync = function(file, data, ...rest) {
+      if (typeof data === "string" && data.includes("Queued for background execution.")) throw new Error("simulated launcher death");
+      return append.call(this, file, data, ...rest);
+    };`);
+  const interrupted = run(process.execPath, ["--import", preload, SCRIPT, ...args], { cwd: f.repo, env: f.env });
+  assert.equal(interrupted.status, 1);
+  const stateDir = resolveStateDir(f.repo, f.env);
+  const [reserved] = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8")).jobs;
+  const imported = f.state().lastExternalAgentImport;
+  assert.deepEqual([reserved.status, reserved.threadId, reserved.forkImportId], ["queued", imported.threadId, imported.importId]);
+  const storedPrivate = () => JSON.parse(fs.readFileSync(path.join(stateDir, "jobs", `${reserved.id}.json`), "utf8"));
+  assert.deepEqual([storedPrivate().threadId, storedPrivate().forkImportId, storedPrivate().forked], [imported.threadId, imported.importId, true]);
+
+  // Live launcher retry waits without re-importing.
+  withEnv(f.env, () => updateJob(f.repo, reserved.id, () => ({ launcherPid: process.pid })));
+  const whileAlive = f.json(run(process.execPath, [SCRIPT, "task", "--fork", "--source", f.source, "--direct", "--quiet",
+    "--dispatch-nonce", "fork-crash-nonce", "--timeout-sec", "1", "Fork"], { cwd: f.repo, env: f.env }));
+  assert.deepEqual([whileAlive.jobId, whileAlive.status], [reserved.id, "queued"]);
+  assert.equal(f.state().externalAgentImports.length, 1);
+
+  // Post-crash retry and post-completion replay both reuse the persisted import after source deletion.
+  withEnv(f.env, () => updateJob(f.repo, reserved.id, () => ({ launcherPid: 2147483647 })));
+  fs.unlinkSync(f.source);
+  const retried = f.json(run(process.execPath, [SCRIPT, ...args], { cwd: f.repo, env: f.env }));
+  assert.deepEqual([retried.jobId, retried.status], [reserved.id, "completed"]);
+  assert.equal(f.json(run(process.execPath, [SCRIPT, ...args], { cwd: f.repo, env: f.env })).jobId, reserved.id);
+  assert.equal(f.state().externalAgentImports.length, 1);
+  assert.deepEqual([storedPrivate().request.threadId, storedPrivate().request.forkImportId, storedPrivate().request.forked],
+    [imported.threadId, imported.importId, true]);
+});
+
 test("adversarial base review returns structured findings and asks Codex to collect larger diffs", () => {
   const { repo, binDir, env } = runtimeFixture();
   fs.mkdirSync(path.join(repo, "src"));
@@ -479,6 +526,10 @@ test("adversarial base review returns structured findings and asks Codex to coll
   assert.equal(payload.parseError, null);
   const state = JSON.parse(fs.readFileSync(fixtureStatePath(binDir), "utf8"));
   assert.doesNotMatch(state.lastTurnStart.prompt, /PROMPT_SELF_COLLECT_/);
+  // Native branch review passes the verified qualified base ref.
+  const nativeBranch = run("node", [SCRIPT, "review", "--scope", "branch"], { cwd: repo, env });
+  assert.equal(nativeBranch.status, 0, nativeBranch.stderr);
+  assert.match(nativeBranch.stdout, /Reviewed changes against refs\/heads\/main\./);
 });
 
 test("task resume discovery stays in the current Claude session", () => {
@@ -695,11 +746,39 @@ test("human review and result displays neutralize controls while JSON details re
     controls: /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(output) })),
     outputs.map(() => ({ marker: true, controls: false })));
   assert.equal(render.renderReviewDetails({}, { result: { result: review } }).summary, raw);
+  // Malformed reviews and stderr stay inside a Markdown fence longer than embedded backticks after display cleanup.
+  const diagnostic = "Unexpected output\n```\n# Worker heading\n```\x1b[0m``";
+  for (const text of [render.renderReviewResult({ parsed: null, rawOutput: diagnostic }, meta),
+    render.renderReviewResult({ parsed: {}, rawOutput: diagnostic }, meta),
+    render.renderNativeReviewResult({ stdout: "", stderr: diagnostic, status: 1 }, meta)]) {
+    assert.match(text, /\n(`{6,})text\nUnexpected output\n```\n# Worker heading\n`````\n\1\n/);
+  }
+});
+
+test("shared display cleanup consumes OSC titles and links through BEL or ST", async () => {
+  for (const open of ["\x1b]", "\x9d"]) for (const close of ["\x07", "\x1b\\", "\x9c"]) {
+    const rawOutput = `ab${open}0;Title${close}cd ${open}8;;https://example.invalid${close}guide${open}8;;${close}\u200e\u200f\u061c`;
+    assert.equal(render.renderTaskResult({ rawOutput }).trim(), "abcd guide");
+    assert.equal(agentMessageActivity(rawOutput)[0].text, "abcd guide");
+  }
+  const cwd = makeTempDir("osc-steer-"), id = "osc-only";
+  writeJobFile(cwd, id, { id, workspaceRoot: cwd, status: "running", threadId: "t1", turnId: "t2",
+    ownerId: "owner", sessionId: "chair", turnSubmission: { at: new Date().toISOString() }, request: { backend: "antigravity" } });
+  await assert.rejects(queueGeminiNote(cwd, id, "\x1b]0;Title\x07"), /non-empty displayable text/);
 });
 
 test("status --wait returns an active job with a timeout marker", () => {
   const workspace = makeTempDir();
   seedLegacyJobs(workspace, [{ id: "task-live", status: "running", jobClass: "task" }]);
+  for (const invalid of ["-1", "1.5"]) {
+    const bad = run(process.execPath, [SCRIPT, "status", "task-live", "--wait", "--timeout-ms=" + invalid, "--json"], { cwd: workspace });
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /timeout-ms/);
+  }
+  const immediate = run(process.execPath, [SCRIPT, "status", "task-live", "--wait", "--timeout-ms", "0", "--json"], { cwd: workspace });
+  assert.equal(immediate.status, 0, immediate.stderr);
+  const immediatePayload = JSON.parse(immediate.stdout);
+  assert.deepEqual([immediatePayload.timeoutMs, immediatePayload.waitTimedOut, immediatePayload.job.status], [0, true, "running"]);
   const result = run(process.execPath, [SCRIPT, "status", "task-live", "--wait", "--timeout-ms", "1", "--json"], { cwd: workspace });
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
@@ -1060,4 +1139,55 @@ test("stop hook explains a missing runtime and a failed review instead of blocki
   assert.equal(note.decision, undefined);
   assert.match(note.systemMessage, /^Codex is not set up for the review gate\..* Run \/fugato:setup\.$/s);
   assert.equal(fs.existsSync(path.join(missing.binDir, "fake-codex-state.json")), false, "no review starts without a runtime");
+});
+
+test("stop hook combines stop_hook_active and active-job notes in one nonblocking systemMessage", () => {
+  const cwd = makeTempDir("stop-notes-");
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "file.txt"), "base\n");
+  assert.equal(run("git", ["add", "file.txt"], { cwd }).status, 0);
+  assert.equal(run("git", ["commit", "-qm", "base"], { cwd }).status, 0);
+  setConfig(cwd, "stopReviewGate", true);
+  upsertJob(cwd, { id: "pending-reader", jobClass: "task", sandbox: "read-only", status: "running" });
+  const result = run(process.execPath, [STOP_HOOK], { cwd, env: process.env, input: JSON.stringify({ cwd, stop_hook_active: true }) });
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(payload), ["systemMessage"]);
+  assert.match(payload.systemMessage, /already ran/);
+  assert.match(payload.systemMessage, /pending-reader/);
+});
+
+test("stop hook treats a bare ALLOW line as unexpected output and allows ALLOW with a summary", () => {
+  const cwd = makeTempDir("stop-allow-");
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "file.txt"), "base\n");
+  assert.equal(run("git", ["add", "file.txt"], { cwd }).status, 0);
+  assert.equal(run("git", ["commit", "-qm", "base"], { cwd }).status, 0);
+  setConfig(cwd, "stopReviewGate", true);
+  fs.writeFileSync(path.join(cwd, "file.txt"), "changed\n");
+  const preload = path.join(cwd, "review-answer.cjs");
+  fs.writeFileSync(preload, `
+    const childProcess = require("node:child_process");
+    const { syncBuiltinESMExports } = require("node:module");
+    const original = childProcess.spawnSync;
+    childProcess.spawnSync = (cmd, args, options) => {
+      if (args?.[0] === "--version" || (args?.[0] === "app-server" && args[1] === "--help")) {
+        return { status: 0, stdout: "codex-cli 0.146.0", stderr: "" };
+      }
+      if (cmd === process.execPath && args?.[1] === "task") {
+        return { status: 0, stdout: JSON.stringify({ rawOutput: process.env.TEST_GATE_ANSWER }), stderr: "" };
+      }
+      return original(cmd, args, options);
+    };
+    syncBuiltinESMExports();
+  `);
+  const review = answer => run(process.execPath, ["-r", preload, STOP_HOOK], {
+    cwd, env: { ...process.env, TEST_GATE_ANSWER: answer }, input: JSON.stringify({ cwd })
+  });
+  const malformed = review("ALLOW:   \nDetails on a later line");
+  assert.equal(malformed.status, 0, malformed.stderr);
+  assert.match(malformed.stdout ? JSON.parse(malformed.stdout).systemMessage : malformed.stderr, /unexpected answer/);
+  const valid = review("ALLOW: Looks clean");
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(valid.stdout, "");
 });

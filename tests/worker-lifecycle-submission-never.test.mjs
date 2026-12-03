@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lifecycleHarness } from './fake-codex-fixture.mjs';
-import { readyBroker, requireLocalSockets } from './helpers.mjs';
+import { spawn } from 'node:child_process';
+import { lifecycleHarness, buildEnv, installFakeCodex } from './fake-codex-fixture.mjs';
+import { makeTempDir, readyBroker, requireLocalSockets, waitForCondition } from './helpers.mjs';
 import { sendBrokerShutdown } from '../plugins/codex/scripts/lib/broker-lifecycle.mjs';
 const {
   fs, path, initGitRepo, resolveStateDir, run, readJobFile, script, alive, fixture, json, direct, waitUntil, patchJob
@@ -116,4 +117,42 @@ test("submission records distinguish a dead wrapper's pending start from a never
     assert.equal(storedJob(f, report.jobId).turnSubmission, null);
     assert.equal(requests(f).filter(request => request.method === "turn/start").length, 0);
   });
+});
+
+test("an owner stop recorded before submission sends no turn and confirms the interruption", async () => {
+  const dir = makeTempDir("glue-presubmit-"), repo = path.join(dir, "repo"), binDir = path.join(dir, "bin");
+  fs.mkdirSync(repo); fs.mkdirSync(binDir);
+  initGitRepo(repo);
+  installFakeCodex(binDir, "task-ok", { mutable: true });
+  const binary = path.join(binDir, "codex"), starting = path.join(dir, "starting"), release = path.join(dir, "release");
+  const source = fs.readFileSync(binary, "utf8");
+  const gated = source.replace('case "thread/start": {', `case "thread/start": {
+    fs.writeFileSync(${JSON.stringify(starting)}, "ready");
+    while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(resolve => setTimeout(resolve, 25));`);
+  assert.notEqual(gated, source);
+  fs.writeFileSync(binary, gated);
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_HOME: path.join(dir, "isolated"), CODEX_COMPANION_SESSION_ID: "glue-session" };
+  const owner = spawn(process.execPath, [script, "task", "--direct", "--quiet", "--fresh"], { cwd: repo, env, stdio: ["pipe", "pipe", "pipe"] });
+  owner.stdin.end("Stop me before the turn starts.");
+  const exited = new Promise(resolve => owner.once("exit", code => resolve(code)));
+  const jobs = () => {
+    const file = path.join(resolveStateDir(repo, env), "state.json");
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).jobs : [];
+  };
+  const privateJob = id => JSON.parse(fs.readFileSync(path.join(resolveStateDir(repo, env), "jobs", `${id}.json`), "utf8"));
+  try {
+    await waitForCondition(() => fs.existsSync(starting) && jobs().some(job => job.ownerAttached), "gated thread start with attached owner");
+    owner.kill("SIGINT");
+    assert.equal(await exited, 130);
+    await waitForCondition(() => jobs().some(job => job.ownerAttached === false), "owner detach");
+  } finally { fs.writeFileSync(release, "continue"); }
+  const id = jobs()[0].id;
+  await waitForCondition(() => !["queued", "running"].includes(privateJob(id).status), "job end");
+  const job = privateJob(id);
+  const state = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(job.status, "interrupted");
+  assert.equal(job.turnSubmission, null);
+  assert.equal(state.nextTurnId, 1, "no turn/start reached the runtime");
+  assert.equal(job.result.interruptionConfirmed, true);
+  assert.equal(job.result.turnStatus, "notStarted");
 });

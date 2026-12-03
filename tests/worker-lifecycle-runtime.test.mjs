@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lifecycleHarness } from './fake-codex-fixture.mjs';
 import { createJobProgressUpdater, createProgressReporter, runTrackedJob } from '../plugins/codex/scripts/lib/tracked-jobs.mjs';
-import { reserveAgentName, validAgentName } from '../plugins/codex/scripts/lib/agent-names.mjs';
+import { releaseSpawnReservation, reserveAgentName, validAgentName } from '../plugins/codex/scripts/lib/agent-names.mjs';
 import { listSessionJobs } from '../plugins/codex/scripts/lib/state.mjs';
 import { writeSessionMarker } from '../plugins/codex/scripts/lib/session-markers.mjs';
 const {
@@ -212,7 +212,7 @@ test("runtime-2: heartbeat and notification diagnostics cannot crash a tracked t
   assert.equal(readJobFile(jobFile).status, "completed");
 });
 
-test("runtime-3: final log failures preserve committed outcomes", async t => {
+test("runtime-3: final log failures preserve committed outcomes and persistent review artifact failures record the first error", async t => {
   const cwd = makeTempDir(), id = "final-task", logFile = path.join(cwd, "final.log");
   const failure = Object.assign(new Error("injected write failure"), { code: "EIO" });
   const append = fs.appendFileSync;
@@ -226,6 +226,47 @@ test("runtime-3: final log failures preserve committed outcomes", async t => {
   assert.equal(result, execution);
   assert.equal(failures, 1);
   assert.equal(readJobFile(resolveJobFile(cwd, id)).status, "completed");
+
+  // Persistent review resultFile failure records the original error message and clears pid.
+  const reviewDir = makeTempDir(), review = { workspaceRoot: reviewDir, id: "review-fail", jobClass: "review",
+    rawOutputFile: path.join(reviewDir, "output"), resultFile: path.join(reviewDir, "result") };
+  const write = fs.writeFileSync;
+  let attempt = 0;
+  t.mock.method(fs, "writeFileSync", function(file, ...args) {
+    if (file === review.resultFile) throw new Error("artifact write " + ++attempt);
+    return write.call(this, file, ...args);
+  });
+  await assert.rejects(runTrackedJob(review, () => ({ exitStatus: 0, payload: { status: 0, turnEnded: true }, rendered: "Review completed.", summary: "Done" })), /artifact write 1/);
+  const failed = readJobFile(resolveJobFile(reviewDir, review.id));
+  assert.deepEqual([failed.status, failed.pid, failed.errorMessage], ["failed", null, "artifact write 1"]);
+});
+
+test("cancellation accepted during review artifact publication wins the terminal commit", async t => {
+  const dir = makeTempDir(), review = { workspaceRoot: dir, id: "review-cancel-race", jobClass: "review",
+    rawOutputFile: path.join(dir, "output"), resultFile: path.join(dir, "result") };
+  const write = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", function(file, ...args) {
+    if (file === review.rawOutputFile) updateJob(review.workspaceRoot, review.id, () => ({ cancelRequested: { reason: "cancelled_by_user" } }));
+    return write.call(this, file, ...args);
+  });
+  const result = await runTrackedJob(review, () => ({ exitStatus: 0, payload: { status: 0, turnEnded: true }, rendered: "Review completed.", summary: "Done" }));
+  assert.deepEqual([result.exitStatus, result.jobStatus], [1, "cancelled"]);
+  assert.equal(JSON.parse(fs.readFileSync(review.resultFile, "utf8")).interruptionReason, "cancelled_by_user");
+  const saved = readJobFile(resolveJobFile(review.workspaceRoot, review.id));
+  assert.deepEqual([saved.status, saved.result.interruptionConfirmed, saved.turnInterruptAttempted ?? false], ["cancelled", true, false]);
+});
+
+test("a spawn release token frees only its session's unclaimed reservation", () => {
+  const cwd = makeTempDir("release-token-"), session = `session-${path.basename(cwd)}`;
+  const token1 = "00000000-0000-4000-8000-000000000001", token2 = "00000000-0000-4000-8000-000000000002";
+  assert.equal(reserveAgentName([], { cwd, sessionId: session, preferredName: "Ada", reserveForSpawn: true, releaseToken: token1 }), "Ada");
+  assert.equal(releaseSpawnReservation("foreign-session", token1), false);
+  assert.equal(releaseSpawnReservation(session, token1), true);
+  assert.equal(reserveAgentName([], { cwd, sessionId: session, preferredName: "Ada", reserveForSpawn: true, releaseToken: token2 }), "Ada");
+  assert.equal(releaseSpawnReservation(session, token1), false);
+  assert.equal(reserveAgentName([], { cwd, sessionId: session, preferredName: "Ada", claimOwner: "nonce-1" }), "Ada");
+  assert.equal(releaseSpawnReservation(session, token2), false);
+  assert.notEqual(reserveAgentName([], { cwd, sessionId: session, preferredName: "Ada", reserveForSpawn: true, releaseToken: "00000000-0000-4000-8000-000000000003" }), "Ada");
 });
 
 test("runtime stop always aborts despite progress or cancellation persistence failures", async t => {

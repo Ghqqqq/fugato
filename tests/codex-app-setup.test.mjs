@@ -191,11 +191,21 @@ test("browser access is unrestricted by default: tasks mirror never_ask into the
   assert.deepEqual([applied.browserApproval, applied.approval, applied.changedFiles], ["never-ask", "never-ask", [browserFile]]);
   assert.equal(fs.readFileSync(browserFile, "utf8"), '"approval_mode" = "never_ask"\n');
   assert.deepEqual(ensureBrowserApproval({ env: f.env }).changedFiles, [], "idempotent once written");
-  // The user's explicit ask wins over the built-in default on later tasks.
+  // The user's explicit ask wins over the built-in default on later tasks and repairs stale never_ask with backup.
   setup({ approval: "ask" });
   applied = ensureBrowserApproval({ env: f.env });
   assert.deepEqual([applied.browserApproval, applied.approval, applied.changedFiles], ["ask", "ask", []]);
   assert.equal(fs.readFileSync(browserFile, "utf8"), "");
+  const other = '[origins]\nallowed = ["https://example.com"]\n';
+  const stale = 'approval_mode = "never_ask"\n' + other;
+  fs.writeFileSync(browserFile, stale);
+  const repaired = ensureBrowserApproval({ env: f.env });
+  assert.equal(repaired.approval, "ask");
+  assert.deepEqual(repaired.changedFiles, [browserFile]);
+  assert.equal(fs.readFileSync(repaired.backups[0], "utf8"), stale);
+  assert.equal(fs.readFileSync(browserFile, "utf8"), other);
+  fs.writeFileSync(browserFile, 'approval_mode = "manual"\n' + other);
+  assert.deepEqual(ensureBrowserApproval({ env: f.env }).changedFiles, []);
   // A hand-written custom value is never overwritten either.
   setup({ approval: "never-ask" }); fs.writeFileSync(browserFile, 'approval_mode = "custom_mode"\n');
   assert.deepEqual(ensureBrowserApproval({ env: f.env }).changedFiles, []);

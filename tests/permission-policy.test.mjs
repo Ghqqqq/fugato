@@ -12,6 +12,7 @@ import { actionApprovalRequest, ServerRequestRelay } from "../plugins/codex/scri
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { JobRuntime, directReport, askParentQuestion, answerQuestion } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 import { writeJobFile, readJobFile, resolveJobFile, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
+import { turnSettings } from "../plugins/codex/scripts/codex-companion.mjs";
 
 const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 function fixture(behavior = "review-ok") {
@@ -70,6 +71,7 @@ test("mapped worktrees confine roots and cwd, preserve only linked git metadata,
   f.json(f.call("setup", "--permission-mapping", "claude", "--json"));
   const first = f.json(f.call("task", "--detached", "--json", "--cwd", wt, "--native-cwd", wt,
     "--claude-permission-mode", "default", "--sandbox", "danger-full-access", "inspect"));
+  assert.equal(first.approvalPolicy, "untrusted");
   f.json(f.call("wait", first.jobId, "--cwd", wt, "--owner", first.ownerId, "--json"));
   assert.deepEqual(f.state().lastTurnStart.sandboxPolicy, policy);
   assert.equal(f.state().lastTurnStart.approvalPolicy, "untrusted");
@@ -188,7 +190,11 @@ test("permission mapping defaults off and explicit off preserves existing native
 
 test("mapped follow-ups retain an explicit sandbox ceiling and cannot widen it", () => {
   const f = fixture();
+  const unmapped = f.json(f.call("task", "--json", "--sandbox", "read-only", "first unmapped turn"));
   f.json(f.call("setup", "--permission-mapping", "claude", "--json"));
+  const enabledMidThread = f.json(f.call("task", "--to", unmapped.jobId, "--claude-permission-mode", "default", "--json", "continue mapped"));
+  assert.equal(enabledMidThread.sandboxPolicy.type, "readOnly");
+  assert.equal(f.json(f.call("status", enabledMidThread.jobId, "--json")).job.request.permissionPolicy.explicitSandbox, "read-only");
   let launch = f.json(f.call("task", "--detached", "--json", "--claude-permission-mode", "default", "--sandbox", "read-only", "inspect"));
   f.json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json"));
   launch = f.json(f.call("task", "--to", launch.jobId, "--detached", "--json", "--claude-permission-mode", "default", "inspect again"));
@@ -199,6 +205,24 @@ test("mapped follow-ups retain an explicit sandbox ceiling and cannot widen it",
   launch = f.json(f.call("task", "--to", launch.jobId, "--detached", "--json", "--claude-permission-mode", "default", "--sandbox", "workspace-write", "inspect once more"));
   f.json(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--json"));
   assert.deepEqual(f.state().lastTurnStart.sandboxPolicy, { type: "readOnly", networkAccess: false });
+});
+
+test("turn-sandbox narrows one turn without lowering the thread sandbox ceiling", () => {
+  assert.equal(turnSettings("workspace-write", null, "read-only").sandbox, "read-only");
+  assert.equal(turnSettings("read-only", null, "danger-full-access").sandbox, "read-only");
+  assert.throws(() => turnSettings("workspace-write", null, "invalid"), /--turn-sandbox/);
+  const f = fixture();
+  f.json(f.call("setup", "--permission-mapping", "claude", "--json"));
+  const first = f.json(f.call("task", "--json", "--claude-permission-mode", "default",
+    "--sandbox", "workspace-write", "--turn-sandbox", "read-only", "Read now"));
+  assert.equal(first.sandboxPolicy.type, "readOnly");
+  const saved = f.json(f.call("status", first.jobId, "--json")).job;
+  assert.equal(saved.request.sandbox, "workspace-write");
+  assert.equal(saved.request.turnSandbox, "read-only");
+  assert.equal(saved.request.permissionPolicy.explicitSandbox, "workspace-write");
+  const next = f.json(f.call("task", "--json", "--to", first.jobId, "--claude-permission-mode", "default", "Next turn"));
+  assert.equal(next.sandboxPolicy.type, "workspaceWrite");
+  assert.match(f.call("task", "--turn-sandbox", "invalid", "Task").stderr, /--turn-sandbox/);
 });
 
 test("mapped live wait cancels when the active permission mode changes", () => {
@@ -352,4 +376,22 @@ test("Codex mapped file-change approvals inline 3 KiB, stage 40 KiB, decline on 
   feed(fileApproval("oversized")); await flushRequests();
   assert.equal(displayed.length, shownBefore);
   assert.deepEqual(replies.at(-1), { id: "oversized", result: { decision: "decline" } });
+});
+
+test("implicit worktree confinement recognizes alternate spelling by directory identity", t => {
+  const dir = fs.realpathSync(makeTempDir("sec15-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mixed = path.join(dir, ".Claude", "Worktrees"), worktree = path.join(mixed, "seat");
+  fs.mkdirSync(worktree, { recursive: true });
+  // On a case-sensitive filesystem, supply the same directory identities the
+  // standard spellings already have on a case-insensitive volume.
+  const lower = path.join(dir, ".claude"), marker = path.join(lower, "worktrees");
+  if (!fs.existsSync(lower)) fs.symlinkSync(path.dirname(mixed), lower, "dir");
+  if (!fs.existsSync(marker)) fs.symlinkSync(mixed, marker, "dir");
+  assert.throws(() => permissionWorktree(dir, { hostCwd: worktree }), /inside the isolation worktree/);
+  const result = permissionWorktree(worktree);
+  assert.equal(result.worktree, fs.realpathSync(worktree));
+  assert.equal(mapPermissionPolicy({
+    mode: "bypassPermissions", configuredSandbox: "danger-full-access", isolated: Boolean(result.worktree)
+  }).sandbox, "workspace-write");
 });

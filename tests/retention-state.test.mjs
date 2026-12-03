@@ -144,6 +144,19 @@ test("roundtable retention protects dirty, ignored, committed or unknown worktre
   assert.ok(fs.existsSync(roomDir(f, commitRoom.roomId)));
   const worktrees = run("git", ["worktree", "list", "--porcelain"], { cwd: f.cwd }).stdout;
   for (const wt of cleanPaths) assert.equal(worktrees.includes(wt), false, "clean worktree unregistered via git worktree remove");
+
+  // Retention also removes clean member worktrees after the chair checkout disappears.
+  const chair = path.join(f.root, "chair");
+  assert.equal(run("git", ["worktree", "add", "--detach", chair, "HEAD"], { cwd: f.cwd }).status, 0);
+  const goneChairRoom = createRoom({ sessionId: f.env.CODEX_COMPANION_SESSION_ID, workspaceRoot: chair, goal: "Gone chair", members: resolveRoster({ roles: ["critic", "improver"] }) }, f.env);
+  setStatus(goneChairRoom.roomId, "closed", f.env);
+  const goneChairFile = path.join(roomDir(f, goneChairRoom.roomId), "room.json");
+  writeJson(goneChairFile, { ...JSON.parse(fs.readFileSync(goneChairFile, "utf8")), closedAt: f.old });
+  assert.equal(run("git", ["worktree", "remove", chair], { cwd: f.cwd }).status, 0);
+  const goneApplied = await applyRetention(planRetention({ now: f.now, env: f.env }));
+  assert.deepEqual(goneApplied.errors, []);
+  assert.equal(goneApplied.roomsDeleted, 1);
+  assert.equal(run("git", ["worktree", "list", "--porcelain"], { cwd: f.cwd }).stdout.includes(goneChairRoom.roomId), false);
 });
 
 test("roundtable apply rechecks under lock for reopened/modified rooms, locked worktrees and unknown status", async () => {

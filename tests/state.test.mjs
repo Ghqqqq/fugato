@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { ensureStateDir, listJobs, listSessionJobs, loadState, resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateDirForRoot, resolveStateFile, resolveStateRoot, saveState, updateJob, updateState, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { ensureStateDir, listJobs, listSessionJobs, loadState, readJobFile, resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateDirForRoot, resolveStateFile, resolveStateRoot, saveState, updateJob, updateState, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { buildSingleJobSnapshot, buildStatusSnapshot, readStoredJob, resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
 
 test("resolveStateDir is a per-workspace directory under the isolated home, independent of CLAUDE_PLUGIN_DATA and the temp dir", () => {
   const workspace = makeTempDir();
@@ -148,6 +149,21 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
   const rechecked = updateState(anchored, () => {});
   assert.equal(rechecked.jobs.some(job => job.id === "anchor-0"), false);
   assert.ok(rechecked.jobs.some(job => job.id === "refused"));
+
+  // Count pruning preserves journal evidence and attached terminal readers beyond the 50-job cap.
+  const preserved = makeTempDir(), old = "2000-01-01T00:00:00.000Z";
+  const special = [
+    { id: "journal", status: "completed", jobClass: "task", runId: "run-1", updatedAt: old, completedAt: old, result: { turnEnded: true } },
+    { id: "attached", status: "completed", jobClass: "task", ownerAttached: true, updatedAt: old, completedAt: old, result: { turnEnded: true } }
+  ];
+  const newer = Array.from({ length: 50 }, (_, i) => ({
+    id: `new-${i}`, status: "completed", jobClass: "task", updatedAt: "2001-01-01", completedAt: "2001-01-01", result: { turnEnded: true }
+  }));
+  for (const job of [...newer, ...special]) writeJobFile(preserved, job.id, job);
+  fs.writeFileSync(resolveStateFile(preserved), JSON.stringify({ jobs: [...newer, ...special].map(({ result, ...entry }) => entry) }));
+  updateState(preserved, () => {});
+  for (const job of special) assert.ok(fs.existsSync(resolveJobFile(preserved, job.id)));
+  assert.equal(listJobs(preserved).length, 52);
 });
 
 test("unreadable indexes degrade for reads and are rebuilt, never emptied, by writers", t => {
@@ -202,4 +218,183 @@ test("unreadable indexes degrade for reads and are rebuilt, never emptied, by wr
   assert.deepEqual(keptFiles(workspace).map(name => fs.readFileSync(path.join(stateDir, name), "utf8")), [damaged]);
   assert.deepEqual(loadState(workspace).jobs.map(job => job.id), ["task-legacy-state"]);
   assert.equal(fs.existsSync(marker), true);
+});
+
+test("status and result snapshots repair terminal private publication ahead of the index", () => {
+  for (const view of ["list", "result", "latest"]) {
+    const cwd = makeTempDir("repair-index-"), session = "session-repair";
+    const older = { id: "older", workspaceRoot: cwd, sessionId: session, jobClass: "task", status: "completed",
+      updatedAt: "2000-01-01T00:00:00.000Z", result: { status: 0, rawOutput: "old" } };
+    const active = { id: "newer", workspaceRoot: cwd, sessionId: session, jobClass: "task", status: "running",
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    upsertJob(cwd, older); writeJobFile(cwd, older.id, older);
+    upsertJob(cwd, active);
+    writeJobFile(cwd, active.id, { ...active, status: "completed", phase: "done", result: { status: 0, rawOutput: "new", turnEnded: true } });
+    assert.equal(listJobs(cwd).find(j => j.id === active.id).status, "running");
+    if (view === "list") {
+      const snap = buildStatusSnapshot(cwd, { env: { ...process.env, CODEX_COMPANION_SESSION_ID: session } });
+      assert.equal(snap.running.length, 0);
+      assert.equal(snap.latestFinished.id, active.id);
+      assert.equal(snap.latestFinished.result, undefined);
+    } else {
+      const prev = process.env.CODEX_COMPANION_SESSION_ID;
+      process.env.CODEX_COMPANION_SESSION_ID = session;
+      try {
+        const resolved = resolveResultJob(cwd, view === "result" ? active.id : undefined);
+        assert.equal(resolved.job.id, active.id);
+        assert.equal(readStoredJob(cwd, resolved.job.id).result.rawOutput, "new");
+      } finally {
+        if (prev === undefined) delete process.env.CODEX_COMPANION_SESSION_ID;
+        else process.env.CODEX_COMPANION_SESSION_ID = prev;
+      }
+    }
+    assert.equal(listJobs(cwd).find(j => j.id === active.id).status, "completed");
+  }
+});
+
+test("status projects authoritative private turnEnded for exact and listed jobs", () => {
+  const cwd = makeTempDir("turn-ended-proj-"), session = "session-proj";
+  const seed = (id, patch) => {
+    const record = { id, workspaceRoot: cwd, sessionId: session, jobClass: "task", createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(), status: "running", ...patch };
+    upsertJob(cwd, { id }); updateJob(cwd, id, () => record);
+    return id;
+  };
+  const failedAcp = seed("failed-acp", { status: "failed", backend: "antigravity",
+    result: { status: 1, turnEnded: true, error: "fixture", rawOutput: "private output" } });
+  const pending = seed("pending", { pid: process.pid, result: { turnEnded: false } });
+  const env = { ...process.env, CODEX_COMPANION_SESSION_ID: session };
+  for (const job of [buildSingleJobSnapshot(cwd, failedAcp, { env }).job, buildStatusSnapshot(cwd, { all: true, env }).latestFinished]) {
+    assert.deepEqual([job.id, job.turnEnded, job.result], [failedAcp, true, undefined]);
+  }
+  assert.equal(buildSingleJobSnapshot(cwd, pending, { env }).job.turnEnded, false);
+  const legacy = seed("legacy", { status: "completed", result: { status: 0, rawOutput: "original result" } });
+  assert.equal(buildSingleJobSnapshot(cwd, legacy, { env }).job.turnEnded, true);
+  const refused = seed("refused", { status: "blocked", turnSubmission: null, result: { turnEnded: false } });
+  assert.equal(buildSingleJobSnapshot(cwd, refused, { env }).job.turnEnded, true);
+});
+
+test("mismatched private IDs are rejected on read and update and protected during pruning or removal", () => {
+  const ws = makeTempDir("state-id-"), old = "2000-01-01T00:00:00.000Z";
+  const rec = (id, extra = {}) => ({ id, status: "completed", jobClass: "task", updatedAt: old, completedAt: old, result: { turnEnded: true }, ...extra });
+  const a = rec("a"), b = rec("b");
+  for (const job of [a, b]) writeJobFile(ws, job.id, job);
+  saveState(ws, { jobs: [a, b] });
+  fs.writeFileSync(resolveJobFile(ws, "a"), JSON.stringify(b));
+  const baseline = fs.readFileSync(resolveStateFile(ws), "utf8");
+  assert.throws(() => updateJob(ws, "a", () => ({ phase: "changed" })), /ID/);
+  assert.equal(fs.readFileSync(resolveStateFile(ws), "utf8"), baseline);
+  assert.deepEqual(JSON.parse(fs.readFileSync(resolveJobFile(ws, "a"), "utf8")), b);
+  const { id, ...legacy } = a;
+  fs.writeFileSync(resolveJobFile(ws, "a"), JSON.stringify(legacy));
+  assert.equal(updateJob(ws, "a", () => ({ phase: "updated" })).id, id);
+  assert.throws(() => updateJob(ws, "a", () => ({ id: "b" })), /ID/);
+
+  const pruneWs = makeTempDir("state-id-prune-"), victim = rec("victim"), foreign = rec("foreign");
+  const newer = Array.from({ length: 50 }, (_, i) => rec(`new-${i}`, { updatedAt: "2001-01-01" }));
+  for (const job of [...newer, victim, foreign]) writeJobFile(pruneWs, job.id, job);
+  fs.writeFileSync(resolveStateFile(pruneWs), JSON.stringify({ jobs: [...newer, victim, foreign].map(({ result, ...entry }) => entry) }));
+  fs.writeFileSync(resolveJobFile(pruneWs, victim.id), JSON.stringify(foreign));
+  const victimLog = resolveJobLogFile(pruneWs, victim.id);
+  fs.writeFileSync(victimLog, "keep log");
+  assert.throws(() => readJobFile(resolveJobFile(pruneWs, victim.id)), /ID/);
+  updateState(pruneWs, () => {});
+  const state = JSON.parse(fs.readFileSync(resolveStateFile(pruneWs), "utf8"));
+  assert.ok(state.jobs.some(job => job.id === victim.id));
+  assert.equal(new Set(state.jobs.map(job => job.id)).size, state.jobs.length);
+  assert.deepEqual(JSON.parse(fs.readFileSync(resolveJobFile(pruneWs, victim.id), "utf8")), foreign);
+  updateState(pruneWs, next => { next.jobs = next.jobs.filter(job => job.id !== victim.id); });
+  assert.deepEqual(JSON.parse(fs.readFileSync(resolveJobFile(pruneWs, victim.id), "utf8")), foreign);
+  assert.ok(fs.existsSync(victimLog));
+});
+
+test("private publication rejects linked jobs and workspace directories", () => {
+  const root = makeTempDir("state-link-"), cwd = path.join(root, "workspace"), outside = path.join(root, "elsewhere");
+  fs.mkdirSync(cwd); fs.mkdirSync(outside);
+  const dir = resolveStateDir(cwd);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, "jobs"), "dir");
+  assert.throws(() => writeJobFile(cwd, "a", { id: "a" }), /directory/i);
+  assert.deepEqual(fs.readdirSync(outside), []);
+  fs.unlinkSync(path.join(dir, "jobs")); fs.rmdirSync(dir); fs.symlinkSync(outside, dir, "dir");
+  assert.throws(() => resolveJobFile(cwd, "a"), /directory/i);
+  assert.deepEqual(fs.readdirSync(outside), []);
+});
+
+test("submission and ownership changes flush the private file before rename and its directory after", t => {
+  const ws = makeTempDir("state-fsync-"), old = "2000-01-01T00:00:00.000Z";
+  const job = { id: "a", status: "completed", jobClass: "task", updatedAt: old, turnSubmission: null };
+  writeJobFile(ws, "a", job);
+  saveState(ws, { jobs: [job] });
+  listJobs(ws);
+  const file = resolveJobFile(ws, "a"), directory = path.dirname(file), events = [];
+  const sync = fs.fsyncSync, rename = fs.renameSync;
+  t.mock.method(fs, "fsyncSync", fd => {
+    events.push(["flush", fs.fstatSync(fd).ino]);
+    return sync(fd);
+  });
+  t.mock.method(fs, "renameSync", (src, dst) => {
+    const result = rename(src, dst);
+    if (dst === file) events.push(["publish", fs.statSync(dst).ino]);
+    return result;
+  });
+  for (const patch of [{ turnSubmission: { at: old } }, { ownerId: "new-owner", sessionId: "new-session" }]) {
+    events.length = 0; updateJob(ws, "a", () => patch);
+    const inode = fs.statSync(file).ino, expected = [["flush", inode], ["publish", inode]];
+    if (process.platform !== "win32") expected.push(["flush", fs.statSync(directory).ino]);
+    assert.deepEqual(events.slice(0, expected.length), expected);
+  }
+});
+
+test("workspace index retains compact outcome evidence across updateJob, upsertJob, rebuild, and migration", () => {
+  const ws = makeTempDir("state-live1-"), stateFile = resolveStateFile(ws);
+  const indexed = (id, file = stateFile) => JSON.parse(fs.readFileSync(file, "utf8")).jobs.find(j => j.id === id);
+  const assertEvidence = (row, { turnEnded, interruptionConfirmed, interruptionReason, inferredCompletion }) => {
+    assert.equal(row.result, undefined); assert.equal(row.report, undefined);
+    assert.equal(row.turnEnded, turnEnded);
+    if (interruptionConfirmed !== undefined) assert.equal(row.interruptionConfirmed, interruptionConfirmed);
+    if (interruptionReason === undefined) assert.equal("interruptionReason" in row, false);
+    else assert.equal(row.interruptionReason, interruptionReason);
+    if (inferredCompletion === undefined) assert.equal("inferredCompletion" in row, false);
+    else assert.equal(row.inferredCompletion, inferredCompletion);
+  };
+
+  // 1. updateJob preserves compact fields across unrelated updates and recovery.
+  const id = "task-live1-interrupted";
+  updateState(ws, cur => { cur.jobs.unshift({ id, jobClass: "task", workspaceRoot: ws, status: "running", turnId: "turn-1" }); });
+  updateJob(ws, id, () => ({ status: "interrupted", completedAt: new Date().toISOString(), result: { turnEnded: false, interruptionConfirmed: false } }));
+  updateJob(ws, id, () => ({ cursor: 3, summary: "Unresolved interruption" }));
+  assertEvidence(indexed(id), { turnEnded: false, interruptionConfirmed: false });
+  updateJob(ws, id, () => ({ result: { turnEnded: false, interruptionConfirmed: false, interruptionReason: "owner_stopped", inferredCompletion: true } }));
+  assertEvidence(indexed(id), { turnEnded: false, interruptionConfirmed: false, interruptionReason: "owner_stopped", inferredCompletion: true });
+  updateJob(ws, id, () => ({ recovered: true, result: { turnEnded: true, interruptionConfirmed: true, interruptionReason: "owner_stopped", inferredCompletion: false } }));
+  assertEvidence(indexed(id), { turnEnded: true, interruptionConfirmed: true, interruptionReason: "owner_stopped" });
+
+  // 2. writeJobFile + upsertJob path.
+  const upsertId = "task-live1-upsert";
+  writeJobFile(ws, upsertId, { id: upsertId, jobClass: "task", workspaceRoot: ws, status: "interrupted", turnId: "turn-2",
+    result: { turnEnded: false, interruptionConfirmed: false, interruptionReason: "lease_expired" } });
+  upsertJob(ws, { id: upsertId, jobClass: "task", workspaceRoot: ws, status: "interrupted", turnId: "turn-2" });
+  assertEvidence(indexed(upsertId), { turnEnded: false, interruptionConfirmed: false, interruptionReason: "lease_expired" });
+
+  // 3. Rebuild from private files after index corruption.
+  const inferredId = "task-live1-inferred";
+  writeJobFile(ws, inferredId, { id: inferredId, jobClass: "task", workspaceRoot: ws, status: "completed", turnId: "turn-3",
+    result: { turnEnded: false, inferredCompletion: true } });
+  fs.writeFileSync(stateFile, "{corrupt");
+  updateJob(ws, upsertId, () => null);
+  assertEvidence(indexed(upsertId), { turnEnded: false, interruptionConfirmed: false, interruptionReason: "lease_expired" });
+  assertEvidence(indexed(inferredId), { turnEnded: false, inferredCompletion: true });
+
+  // 4. Legacy migration path.
+  const migWs = makeTempDir("state-live1-mig-"), migStateDir = resolveStateDir(migWs);
+  const legacyDir = path.join(process.env.CLAUDE_PLUGIN_DATA, "state", path.basename(migStateDir));
+  fs.mkdirSync(path.join(legacyDir, "jobs"), { recursive: true, mode: 0o700 });
+  const legacyId = "task-m123-live1";
+  const legacyJob = { id: legacyId, jobClass: "task", workspaceRoot: migWs, status: "interrupted", turnId: "turn-legacy",
+    updatedAt: "2026-10-01T00:00:00.000Z", result: { turnEnded: false, interruptionConfirmed: false } };
+  fs.writeFileSync(path.join(legacyDir, "jobs", `${legacyId}.json`), JSON.stringify(legacyJob), { mode: 0o600 });
+  fs.writeFileSync(path.join(legacyDir, "state.json"), JSON.stringify({ version: 1, jobs: [{ ...legacyJob, result: undefined }] }), { mode: 0o600 });
+  listJobs(migWs);
+  assertEvidence(indexed(legacyId, path.join(migStateDir, "state.json")), { turnEnded: false, interruptionConfirmed: false });
 });

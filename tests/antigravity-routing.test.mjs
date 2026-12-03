@@ -37,10 +37,25 @@ test("resume-last and rescue select the latest task on the requested backend", (
   const candidate = (...flags) => json(f.call("task-resume-candidate", "--json", ...flags)).candidate;
   assert.equal(candidate().id, codex.id);
   assert.equal(candidate("--backend", "antigravity").id, gemini.id);
-  assert.equal(f.task("--resume-last").threadId, codex.threadId);
+  const latestCodex = f.task("--resume-last");
+  assert.equal(latestCodex.threadId, codex.threadId);
   assert.equal(f.task("--resume-last", "--backend", "antigravity").threadId, gemini.threadId);
   assert.equal(f.state().lastThreadResume.threadId, codex.threadId);
   assert.equal(f.acp.requests().find(message => message.method === "session/load").params.sessionId, gemini.threadId);
+
+  // Rescue skips a newer failed attempt with turnStatus notStarted and threads running in another session.
+  const newer = f.task("--fresh", "--sandbox", "read-only");
+  patchJob(f, newer.id, { status: "failed", turnId: null, result: { turnStatus: "notStarted", turnEnded: true } });
+  assert.equal(candidate().id, latestCodex.id);
+  patchJob(f, newer.id, { status: "completed", turnId: "actual", result: { turnEnded: true } });
+  const otherBusy = { id: "task-other-live", jobClass: "task", workspaceRoot: f.repo, sessionId: "another",
+    status: "running", turnId: "live", threadId: newer.threadId, pid: process.pid, createdAt: new Date(Date.now() + 1000).toISOString() };
+  fs.writeFileSync(path.join(f.stateDir, "jobs", `${otherBusy.id}.json`), JSON.stringify(otherBusy));
+  const indexPath = path.join(f.stateDir, "state.json");
+  const state = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+  state.jobs.push(otherBusy);
+  fs.writeFileSync(indexPath, JSON.stringify(state));
+  assert.equal(candidate().id, latestCodex.id);
 });
 
 test("an exact --to job selects its backend when another provider shares its handle", () => {
