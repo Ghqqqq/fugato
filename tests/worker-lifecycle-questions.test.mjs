@@ -472,7 +472,8 @@ test("queue admission and the answer slot share the original deadline and progre
     const deadline = readJobFile(file).questionQueue[0].expiresAt;
     clock += 850_000;
     updateJob(cwd, id, () => ({ pendingQuestion: null }));
-    for (let i = 0; !readJobFile(file).pendingQuestion && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    // Date.now is mocked, so bound the poll by iterations (about 15 s, spent only on failure).
+    for (let i = 0; !readJobFile(file).pendingQuestion && i < 1500; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(readJobFile(file).pendingQuestion?.expiresAt, deadline);
     clock = deadline;
     assert.throws(() => answerQuestion(cwd, id, readJobFile(file).pendingQuestion.id, "Late", "owner"), /no longer pending/);
