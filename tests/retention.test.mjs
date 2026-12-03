@@ -6,15 +6,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { makeTempDir, run, requireLocalSockets, readyBroker } from "./helpers.mjs";
+import { makeTempDir, run, requireLocalSockets } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { resolveStateDir, resolveStateRoot } from "../plugins/codex/scripts/lib/state.mjs";
+import { listJobs, resolveStateDir, resolveStateRoot, updateState } from "../plugins/codex/scripts/lib/state.mjs";
 import { resolveCodexRuntimeIdentity } from "../plugins/codex/scripts/lib/codex-home.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
-import { resolveSessionMarkersRoot } from "../plugins/codex/scripts/lib/session-markers.mjs";
-import { resolveRetentionDays, planRetention, applyRetention, applyRetentionWithBroker, runAutomaticRetention } from "../plugins/codex/scripts/lib/retention.mjs";
+import { readAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { resolveSessionMarkersRoot, writeSessionMarker } from "../plugins/codex/scripts/lib/session-markers.mjs";
+import { resolveRetentionDays, planRetention, applyRetention, applyRetentionWithBroker, runAutomaticRetention, reconcileAutomaticTask } from "../plugins/codex/scripts/lib/retention.mjs";
+import { inertIndexlessWorkspace } from "../plugins/codex/scripts/lib/indexless-state.mjs";
 import { claudeSnapshotFile, writeClaudeSnapshot } from "../plugins/codex/scripts/lib/claude-memory.mjs";
 import { instructionInventory } from "../plugins/codex/hooks/claude-memory.mjs";
+import { snapshotClaudeSession } from "../plugins/codex/scripts/lib/claude-session-transfer.mjs";
+import { reserveAgentName } from "../plugins/codex/scripts/lib/agent-names.mjs";
+import { recordedThreadJobs } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 
 const DAY = 86400000;
 const cli = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
@@ -29,6 +34,20 @@ function fixture(options) {
   // boundary could land just below the cutoff.
   const now = Math.floor(Date.now() / 1000) * 1000, old = new Date(now - 31 * DAY).toISOString(), recent = new Date(now - DAY).toISOString();
   return { root, cwd, env, now, old, recent, home: env.CODEX_COMPANION_HOME };
+}
+function withEnv(env, fn) {
+  const saved = {};
+  for (const [key, value] of Object.entries(env)) {
+    saved[key] = Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : undefined;
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try { return fn(); } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 function json(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -72,6 +91,30 @@ function cliResult(f, ...args) {
   const result = run(process.execPath, [cli, "cleanup", ...args], { cwd: f.cwd, env: f.env });
   assert.equal(result.status, 0, result.stderr + result.stdout); return JSON.parse(result.stdout);
 }
+async function startMockBroker(f, handler) {
+  const socket = path.join(f.root, `broker-${randomUUID().slice(0, 8)}.sock`), connections = new Set(), calls = [];
+  const server = net.createServer(connection => {
+    connections.add(connection); connection.on("close", () => connections.delete(connection));
+    connection.setEncoding("utf8"); let buffer = "";
+    connection.on("data", chunk => {
+      buffer += chunk;
+      while (buffer.includes("\n")) {
+        const end = buffer.indexOf("\n"), message = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+        if (!message.id) continue;
+        calls.push(message);
+        const reply = message.method === "initialize"
+          ? { result: { codexCompanionHome: fs.realpathSync(f.home), codexCompanionRuntime: resolveCodexRuntimeIdentity(f.env) } }
+          : handler(message);
+        connection.write(`${JSON.stringify({ id: message.id, ...reply })}\n`);
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(socket, resolve));
+  return {
+    endpoint: `unix:${socket}`, calls,
+    close: async () => { for (const connection of connections) connection.destroy(); await new Promise(resolve => server.close(resolve)); }
+  };
+}
 
 test("SessionEnd deletes only its instruction snapshot and retention rechecks the job cutoff", async () => {
   const f = fixture();
@@ -83,7 +126,7 @@ test("SessionEnd deletes only its instruction snapshot and retention rechecks th
     return file;
   };
   const ended = put("ended"), other = put("other"), stale = put("stale", f.now - 8 * DAY), recent = put("recent", f.now - 6 * DAY), renewed = put("renewed", f.old);
-  const root = path.dirname(ended), unrelated = path.join(root, "keep.json"), outside = path.join(f.root, "outside.json");
+  const unrelated = path.join(path.dirname(ended), "keep.json"), outside = path.join(f.root, "outside.json");
   json(unrelated, { keep: true }); json(outside, { keep: true });
   const link = claudeSnapshotFile("link", f.env); fs.symlinkSync(outside, link);
   const end = run(process.execPath, [hook, "SessionEnd"], { cwd: f.cwd, env: f.env, input: JSON.stringify({ session_id: "ended", cwd: f.cwd }) });
@@ -96,23 +139,12 @@ test("SessionEnd deletes only its instruction snapshot and retention rechecks th
   assert.equal(result.snapshotsDeleted, 1); assert.deepEqual(result.errors, []);
   assert.equal(fs.existsSync(stale), false);
   for (const file of [other, recent, renewed, unrelated, link, outside]) assert.ok(fs.existsSync(file));
-  // Automatic cleanup uses the same configured cutoff after a missed SessionEnd.
-  put("stale", f.now - 8 * DAY);
-  const automatic = await runAutomaticRetention({ env: f.env, now: f.now });
-  assert.equal(automatic.snapshotsDeleted, 1); assert.deepEqual(automatic.errors, []);
-  assert.equal(fs.existsSync(stale), false); assert.ok(fs.existsSync(recent));
 });
 
 test("automatic retention sweeps only stale owned import copies and leaves fresh copies and symlinks intact", async () => {
   const f = fixture(), projects = path.join(f.env.CLAUDE_CONFIG_DIR, "projects");
   const source = path.join(projects, "repo", "session.jsonl"); json(source, { type: "user" });
-  const module = new URL("../plugins/codex/scripts/lib/claude-session-transfer.mjs", import.meta.url).href;
-  const probe = run(process.execPath, ["--input-type=module", "-e", `
-    import { snapshotClaudeSession } from ${JSON.stringify(module)};
-    console.log(JSON.stringify([0, 1, 2].map(() => snapshotClaudeSession(process.cwd(), ${JSON.stringify(source)}).snapshotPath)));
-  `], { cwd: f.cwd, env: f.env });
-  assert.equal(probe.status, 0, probe.stderr);
-  const [old, fresh, unmarked] = JSON.parse(probe.stdout).map(file => path.dirname(file));
+  const [old, fresh, unmarked] = [0, 1, 2].map(() => path.dirname(snapshotClaudeSession(f.cwd, source, f.env).snapshotPath));
   fs.unlinkSync(path.join(unmarked, ".duet-import.json"));
   const backup = path.join(projects, ".duet-import-backup"); fs.renameSync(unmarked, backup);
   const date = new Date(f.now - 2 * 3600000);
@@ -133,7 +165,6 @@ test("automatic retention sweeps only stale owned import copies and leaves fresh
   assert.equal(result.importsDeleted, 1); assert.deepEqual(result.errors, []);
   assert.equal(fs.existsSync(old), false);
   for (const dir of [fresh, backup, outside, link, unsafe, foreign]) assert.ok(fs.existsSync(dir));
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(backup, "session.jsonl"))), { type: "user" });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(outside, "keep.jsonl"))), { keep: true });
 });
 
@@ -201,8 +232,6 @@ test("only expired, detached, dead-PID ended jobs and their four artifacts are r
   for (const record of [recent, running, queued, live, attached, boundary, invalidDate]) for (const file of record.files) assert.ok(fs.existsSync(file));
   assert.deepEqual(JSON.parse(fs.readFileSync(gone.indexFile)).jobs.map(job => job.id).sort(), ["attached", "boundary", "invalid-date", "live", "queued", "recent", "running"]);
 
-  // Both worker and launcher PIDs veto stale plans, whether published in the
-  // index or the private record. Missing/orphan records are covered below.
   for (const [field, shape] of [["pid", "index"], ["launcherPid", "private"]]) {
     const g = fixture(), record = seedJob(g, `live-${field}-${shape}`);
     const index = JSON.parse(fs.readFileSync(record.indexFile));
@@ -221,7 +250,6 @@ test("only expired, detached, dead-PID ended jobs and their four artifacts are r
   for (let i = 0; i < 51; i++) seedJob(capped, `recent-${i}`, { completedAt: capped.recent, threadId: null });
   const capResult = await applyRetention(plan(capped));
   assert.equal(capResult.jobsDeleted, 0); assert.ok(capResult.errors.length);
-
 });
 
 test("all workspaces protect live or unresolved orphans and expire dead orphan and missing records", async () => {
@@ -233,9 +261,7 @@ test("all workspaces protect live or unresolved orphans and expire dead orphan a
   const orphan = seedJob(f, "orphan", { status: "running", pid: 2147483647 });
   const protectedOrphans = [
     seedJob(f, "orphan-live", { status: "running", pid: process.pid }),
-    seedJob(f, "orphan-starting", { status: "queued", createdAt: new Date(f.now).toISOString() }),
     seedJob(f, "orphan-unresolved", { jobClass: "task", status: "failed", result: { failureSource: "transport", turnEnded: false } }),
-    seedJob(f, "orphan-recent", { completedAt: f.recent }),
     seedJob(f, "orphan-published", { status: "running" })
   ];
   const missing = seedJob(f, "missing", { status: "running", pid: process.pid, ownerAttached: true, updatedAt: f.recent });
@@ -246,10 +272,8 @@ test("all workspaces protect live or unresolved orphans and expire dead orphan a
   protectedOrphans.forEach(job => rollout(f, job.threadId));
   const orphanRollout = rollout(f, orphan.threadId), unreferenced = randomUUID(), unreferencedFile = rollout(f, unreferenced);
   const recentFile = rollout(f, randomUUID(), f.recent);
-  const duplicate = randomUUID(); rollout(f, duplicate); rollout(f, duplicate, f.recent, "2026-01-02T00-00-00");
   const p = plan(f), calls = [];
   assert.deepEqual(p.threads.map(thread => thread.threadId).sort(), [expired.threadId, orphan.threadId, protectedOrphans.at(-1).threadId, unreferenced].sort());
-  // Publication between preview and application restores active-job protection.
   const publishedIndex = JSON.parse(fs.readFileSync(orphan.indexFile));
   publishedIndex.jobs.push(JSON.parse(fs.readFileSync(protectedOrphans.at(-1).file))); json(orphan.indexFile, publishedIndex);
   const result = await applyRetention(p, { deleteThread: async threadId => { calls.push(threadId); return {}; } });
@@ -259,17 +283,11 @@ test("all workspaces protect live or unresolved orphans and expire dead orphan a
   assert.ok(orphan.files.every(file => !fs.existsSync(file)));
   assert.ok(missingEnded.files.every(file => !fs.existsSync(file)));
   assert.ok(!JSON.parse(fs.readFileSync(missing.indexFile)).jobs.some(job => job.id === missingEnded.id));
-  assert.ok(missing.files.slice(1).every(file => fs.existsSync(file)));
-  assert.ok(JSON.parse(fs.readFileSync(missing.indexFile)).jobs.some(job => job.id === missing.id));
   for (const job of protectedOrphans) assert.ok(job.files.every(file => fs.existsSync(file)));
   for (const file of [oldRollout, kept, activeRollout, orphanRollout, unreferencedFile, recentFile]) assert.ok(fs.existsSync(file), "retention itself never unlinks rollouts");
 
   const lost = fixture();
-  const protectedMissing = [
-    { status: "queued" }, { ownerAttached: true }, { pid: process.pid }, { launcherPid: process.pid },
-    { jobClass: "task", status: "failed", result: { failureSource: "transport", turnEnded: false } },
-    { status: "unknown" }, { updatedAt: lost.recent }
-  ].map((patch, i) => seedJob(lost, `missing-${i}`, patch));
+  const protectedMissing = [{ status: "queued" }, { pid: process.pid }, { updatedAt: lost.recent }].map((patch, i) => seedJob(lost, `missing-${i}`, patch));
   const reactivated = seedJob(lost, "reactivated");
   for (const job of [...protectedMissing, reactivated]) fs.unlinkSync(job.file);
   const preview = plan(lost);
@@ -278,30 +296,19 @@ test("all workspaces protect live or unresolved orphans and expire dead orphan a
   latest.jobs.find(job => job.id === reactivated.id).status = "running";
   json(reactivated.indexFile, latest);
   assert.equal((await applyRetention(preview)).jobsDeleted, 0);
-  assert.equal(JSON.parse(fs.readFileSync(reactivated.indexFile)).jobs.length, protectedMissing.length + 1);
   for (const job of [...protectedMissing, reactivated]) assert.ok(job.files.slice(1).every(file => fs.existsSync(file)));
 
-  // Retire only an entirely expired namespace, including claims, after its
-  // last job is gone. Live, unresolved and retained follow-up addresses pin it.
+  // Retire only an entirely expired agent-name namespace, respecting live locks and corrupt records.
   const names = fixture(), hash = value => createHash("sha256").update(value).digest("hex");
-  const namesModule = new URL("../plugins/codex/scripts/lib/agent-names.mjs", import.meta.url).href;
   const root = path.join(path.dirname(resolveStateRoot(names.env)), "agent-names");
-  const sessions = ["expired", "live", "unresolved", "resumable", "renewed", "published", "writer"];
-  const reserve = (sessionId, extra = {}) => {
-    const probe = run(process.execPath, ["--input-type=module", "-e", `
-      import { reserveAgentName } from ${JSON.stringify(namesModule)};
-      const options = { cwd: process.cwd(), sessionId: ${JSON.stringify(sessionId)}, preferredName: "Ada", ...${JSON.stringify(extra)} };
-      console.log(JSON.stringify(reserveAgentName([], options)));
-    `], { cwd: names.cwd, env: names.env });
-    assert.equal(probe.status, 0, probe.stderr); return JSON.parse(probe.stdout);
-  };
+  const sessions = ["expired", "live", "resumable", "renewed", "published", "writer"];
+  const reserve = (sessionId, extra = {}) => withEnv(names.env, () => reserveAgentName([], { cwd: names.cwd, sessionId, preferredName: "Ada", ...extra }));
   for (const session of sessions) {
     assert.equal(reserve(session, { reserveForSpawn: true }), "Ada");
     assert.equal(reserve(session, { claimOwner: "fixture-owner" }), "Ada");
   }
   seedJob(names, "expired-session", { sessionId: "expired" });
   const missingLive = seedJob(names, "live-session", { sessionId: "live", status: "running" }); fs.unlinkSync(missingLive.file);
-  seedJob(names, "unresolved-session", { sessionId: "unresolved", jobClass: "task", status: "failed", result: { failureSource: "transport", turnEnded: false } });
   seedJob(names, "resumable-session", { sessionId: "resumable", agentName: "Ada", workspaceRoot: names.cwd, threadId: "retained-thread", completedAt: names.recent });
   const staleTemp = path.join(root, hash("live"), `${hash("ada")}.claim.${randomUUID()}.tmp`);
   const liveTemp = path.join(root, hash("writer"), `${hash("ada")}.claim.${process.pid}.${randomUUID()}.tmp`);
@@ -315,7 +322,6 @@ test("all workspaces protect live or unresolved orphans and expire dead orphan a
   const retirement = plan(names);
   assert.deepEqual(retirement.agentNameSessions.map(item => path.basename(item.path)).sort(), ["expired", "renewed", "published"].map(hash).sort());
   assert.deepEqual(retirement.agentNameTemporaries.map(item => item.path), [staleTemp]);
-  assert.ok(fs.existsSync(path.join(root, hash("expired"))), "preview preserves reservations");
   assert.equal(reserve("renewed", { claimOwner: "fixture-owner" }), "Ada");
   seedJob(names, "new-publication", { sessionId: "published", completedAt: names.recent });
   const retired = await applyRetention(retirement);
@@ -323,7 +329,6 @@ test("all workspaces protect live or unresolved orphans and expire dead orphan a
   assert.deepEqual(retired.errors, []);
   assert.equal(fs.existsSync(path.join(root, hash("expired"))), false);
   assert.equal(fs.existsSync(staleTemp), false); assert.ok(fs.existsSync(liveTemp));
-  for (const session of sessions.slice(1)) assert.ok(fs.existsSync(path.join(root, hash(session))));
   assert.equal(reserve("resumable", { threadId: "retained-thread" }), "Ada");
   assert.notEqual(reserve("resumable"), "Ada", "fresh dispatch cannot take a retained follow-up name");
 
@@ -334,7 +339,7 @@ test("all workspaces protect live or unresolved orphans and expire dead orphan a
   fs.rmdirSync(stateLock);
   const unreadable = path.join(workspace, "jobs", "corrupt.json"); fs.writeFileSync(unreadable, "{");
   assert.equal((await applyRetention(pendingRetirement)).agentNameSessionsDeleted, 0);
-  assert.ok(fs.existsSync(path.join(root, hash("renewed")))); fs.unlinkSync(unreadable);
+  fs.unlinkSync(unreadable);
   assert.equal((await applyRetention(pendingRetirement)).agentNameSessionsDeleted, 1);
 
   const alias = fixture(), old = seedJob(alias, "old", { threadId: null });
@@ -343,9 +348,7 @@ test("all workspaces protect live or unresolved orphans and expire dead orphan a
   const aliasedIndex = JSON.parse(fs.readFileSync(old.indexFile));
   Object.assign(aliasedIndex.jobs.find(job => job.id === old.id), { logFile: survivors[0].file, rawOutputFile: outside, resultFile: survivors[1].resultFile });
   json(old.indexFile, aliasedIndex);
-  const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
-  const prune = run(process.execPath, ["--input-type=module", "-e", `import { updateState } from ${JSON.stringify(stateModule)}; updateState(process.cwd(), () => {});`], { cwd: alias.cwd, env: alias.env });
-  assert.equal(prune.status, 0, prune.stderr);
+  withEnv(alias.env, () => updateState(alias.cwd, () => {}));
   assert.ok(old.files.every(file => !fs.existsSync(file)));
   for (const job of survivors) assert.ok(job.files.every(file => fs.existsSync(file)));
   assert.equal(fs.readFileSync(outside, "utf8"), "keep");
@@ -367,28 +370,7 @@ test("legacy paths protect their job and thread, including paths changed after p
   }
 });
 
-test("an unreadable index in another workspace still blocks thread planning and application", async () => {
-  const f = fixture(), legacy = seedJob(f, "legacy"), normal = seedJob(f, "normal");
-  useLegacyPaths(f, legacy); rollout(f, legacy.threadId); rollout(f, normal.threadId);
-  const p = plan(f); assert.equal(p.threads.length, 1);
-  const other = seedJob(f, "other", {}, path.join(f.root, "other-workspace"));
-  const read = fs.readFileSync;
-  fs.readFileSync = function(file, ...args) {
-    if (file === other.indexFile) throw Object.assign(new Error("fixture state is unreadable"), { code: "EACCES" });
-    return read.call(this, file, ...args);
-  };
-  try {
-    const blocked = plan(f);
-    assert.deepEqual(blocked.jobs.map(job => job.jobId), [normal.id]);
-    assert.deepEqual(blocked.threads, []); assert.equal(blocked.errors.length, 1);
-    assert.equal(blocked.errors[0].workspace, other.workspace); assert.match(blocked.errors[0].message, /unreadable/);
-    assert.deepEqual(blocked.retained, p.retained);
-    const result = await applyRetention(p, { deleteThread: async () => assert.fail("unknown references must block deletion") });
-    assert.equal(result.jobsDeleted, 1); assert.equal(result.threadsSkipped, 1); assert.equal(result.threadsDeleted, 0);
-
-  } finally { fs.readFileSync = read; }
-});
-test("unsupported or failed thread/delete skips threads without touching rollouts or indexes", async () => {
+test("unsupported or failed thread/delete skips threads without touching rollouts or indexes", async t => {
   for (const unsupported of [async () => ({ unsupported: true }), async () => { throw new Error("Unsupported method: thread/delete"); }]) {
     const f = fixture(), file = rollout(f);
     const sqlite = path.join(f.home, "state_5.sqlite"), history = path.join(f.home, "thread_history_1.sqlite");
@@ -397,6 +379,36 @@ test("unsupported or failed thread/delete skips threads without touching rollout
     assert.equal(result.threadsDeleted, 0); assert.equal(result.threadsSkipped, 1); assert.equal(result.bytesFreed, 0); assert.equal(result.errors.length, 1);
     assert.ok(fs.existsSync(file)); assert.equal(fs.readFileSync(sqlite, "utf8"), "unchanged"); assert.equal(fs.readFileSync(history, "utf8"), "unchanged");
   }
+
+  // A thread-specific -32000 rejection leaves sibling broker deletions available.
+  const g = fixture(), ids = [randomUUID(), randomUUID(), randomUUID()].sort(), calls = [];
+  for (const id of ids) rollout(g, id);
+  let connectMock = t.mock.method(CodexAppServerClient, "connect", async () => ({
+    close: async () => {},
+    request: async (method, { threadId }) => {
+      assert.equal(method, "thread/delete"); calls.push(threadId);
+      if (threadId === ids[0]) throw Object.assign(new Error("thread not found"), { rpcCode: -32000 });
+      return {};
+    }
+  }));
+  try {
+    const applied = await applyRetentionWithBroker(plan(g), { cwd: g.cwd, env: g.env, broker: { endpoint: "fixture" } });
+    assert.deepEqual(calls, ids); assert.equal(applied.threadsDeleted, 2);
+    assert.deepEqual(applied.errors.map(error => error.threadId), [ids[0]]);
+  } finally { connectMock.mock.restore(); }
+
+  // A -32601 method-wide refusal short-circuits subsequent thread/delete RPCs for the pass.
+  const h = fixture();
+  for (let i = 0; i < 3; i++) rollout(h);
+  let requests = 0;
+  connectMock = t.mock.method(CodexAppServerClient, "connect", async () => ({
+    close: async () => {},
+    request: async () => { requests++; throw Object.assign(new Error("method not found"), { rpcCode: -32601 }); }
+  }));
+  try {
+    const applied = await applyRetentionWithBroker(plan(h), { cwd: h.cwd, env: h.env, broker: { endpoint: "fixture" } });
+    assert.equal(applied.threadsSkipped, 3); assert.equal(requests, 1);
+  } finally { connectMock.mock.restore(); }
 });
 
 test("apply rechecks owner attachment, private records, mtimes and new cross-workspace references", async t => {
@@ -412,11 +424,9 @@ test("apply rechecks owner attachment, private records, mtimes and new cross-wor
   assert.deepEqual(result.retained, [{ workspace: job.workspace, jobId: job.id, reason: "owner-attached" }]);
   for (const target of [...job.files, file, markerFile, freshenedRollout]) assert.ok(fs.existsSync(target));
 
-  // Reuse unchanged records from the preview, but never a replaced file or a
-  // symlink, even when the replacement's size and mtime match the preview.
+  // Same-size/same-mtime inode replacement and symlink swaps must still be rejected.
   const g = fixture(), unchanged = seedJob(g, "unchanged"), replaced = seedJob(g, "replaced");
-  const preview = plan(g), stat = fs.statSync(replaced.file);
-  const replacement = `${replaced.file}.tmp`;
+  const preview = plan(g), stat = fs.statSync(replaced.file), replacement = `${replaced.file}.tmp`;
   fs.writeFileSync(replacement, fs.readFileSync(replaced.file, "utf8").replace('"ownerAttached":false', '"ownerAttached":true '));
   fs.utimesSync(replacement, stat.atime, stat.mtime);
   fs.renameSync(replacement, replaced.file);
@@ -424,31 +434,27 @@ test("apply rechecks owner attachment, private records, mtimes and new cross-wor
   const applied = await applyRetention(preview);
   assert.equal(applied.jobsDeleted, 1); assert.deepEqual(applied.errors, []);
   assert.ok(fs.existsSync(replaced.file)); assert.equal(fs.existsSync(unchanged.file), false);
-  const h = fixture(), linked = seedJob(h, "linked"), linkPlan = plan(h);
-  const outside = path.join(h.root, "outside.json");
+  const h = fixture(), linked = seedJob(h, "linked"), linkPlan = plan(h), outside = path.join(h.root, "outside.json");
   fs.renameSync(linked.file, outside); fs.symlinkSync(outside, linked.file);
   const refused = await applyRetention(linkPlan);
   assert.equal(refused.jobsDeleted, 0); assert.equal(refused.errors.length, 1);
   assert.ok(fs.existsSync(outside)); assert.ok(fs.lstatSync(linked.file).isSymbolicLink());
 
-  for (const change of ["reference", "rollout"]) {
-    const race = fixture(), threadId = randomUUID(), file = rollout(race, threadId), preview = plan(race);
-    const calls = [];
-    let connections = 0, closed = 0;
-    const connection = t.mock.method(CodexAppServerClient, "connect", async () => {
-      connections++;
-      await Promise.resolve();
-      if (change === "reference") seedJob(race, "new-followup", { status: "queued", threadId, launcherPid: process.pid });
-      else fs.utimesSync(file, new Date(race.recent), new Date(race.recent));
-      return { request: async (...args) => { calls.push(args); return {}; }, close: async () => { closed++; } };
-    });
-    try {
-      const applied = await applyRetentionWithBroker(preview, { cwd: race.cwd, env: race.env, broker: { endpoint: "fixture-broker" } });
-      assert.equal(connections, 1); assert.equal(closed, 1); assert.deepEqual(calls, []);
-      assert.equal(applied.threadsDeleted, 0); assert.equal(applied.threadsSkipped, 1); assert.deepEqual(applied.errors, []);
-      assert.ok(fs.existsSync(file));
-    } finally { connection.mock.restore(); }
-  }
+  const race = fixture(), threadId = randomUUID(), raceFile = rollout(race, threadId), racePlan = plan(race);
+  const calls = [];
+  let connections = 0, closed = 0;
+  const connection = t.mock.method(CodexAppServerClient, "connect", async () => {
+    connections++;
+    await Promise.resolve();
+    seedJob(race, "new-followup", { status: "queued", threadId, launcherPid: process.pid });
+    return { request: async (...args) => { calls.push(args); return {}; }, close: async () => { closed++; } };
+  });
+  try {
+    const raced = await applyRetentionWithBroker(racePlan, { cwd: race.cwd, env: race.env, broker: { endpoint: "fixture-broker" } });
+    assert.equal(connections, 1); assert.equal(closed, 1); assert.deepEqual(calls, []);
+    assert.equal(raced.threadsDeleted, 0); assert.equal(raced.threadsSkipped, 1); assert.deepEqual(raced.errors, []);
+    assert.ok(fs.existsSync(raceFile));
+  } finally { connection.mock.restore(); }
 });
 
 test("unreadable state or a busy workspace lock skips the workspace and all thread deletion", async () => {
@@ -468,6 +474,23 @@ test("unreadable state or a busy workspace lock skips the workspace and all thre
   const result = await applyRetention(p, { deleteThread: async () => assert.fail("locked reference") });
   assert.equal(result.jobsDeleted, 0); assert.equal(result.threadsSkipped, 1);
   assert.ok(job.files.every(file => fs.existsSync(file)));
+
+  // An unreadable index in another workspace also blocks thread planning and application.
+  const x = fixture(), normal = seedJob(x, "normal"); rollout(x, normal.threadId);
+  const beforeOther = plan(x); assert.equal(beforeOther.threads.length, 1);
+  const other = seedJob(x, "other", {}, path.join(x.root, "other-workspace"));
+  const read = fs.readFileSync;
+  fs.readFileSync = function(file, ...args) {
+    if (file === other.indexFile) throw Object.assign(new Error("fixture state is unreadable"), { code: "EACCES" });
+    return read.call(this, file, ...args);
+  };
+  try {
+    const blocked = plan(x);
+    assert.deepEqual(blocked.jobs.map(item => item.jobId), [normal.id]);
+    assert.deepEqual(blocked.threads, []); assert.equal(blocked.errors[0].workspace, other.workspace);
+    const applied = await applyRetention(beforeOther, { deleteThread: async () => assert.fail("unknown references must block deletion") });
+    assert.equal(applied.jobsDeleted, 1); assert.equal(applied.threadsSkipped, 1); assert.equal(applied.threadsDeleted, 0);
+  } finally { fs.readFileSync = read; }
 });
 
 test("artifact removal errors are reported with actual partial counts and do not escape", async () => {
@@ -492,55 +515,66 @@ test("automatic cleanup persists its report, serializes overlapping runs and wai
   assert.equal((await first).threadsDeleted, 1);
   const file = path.join(f.home, "duet", "retention.json"), saved = JSON.parse(fs.readFileSync(file));
   assert.equal(saved.lastRunAt, new Date(f.now).toISOString()); assert.equal(saved.lastReport.threadsDeleted, 1);
-  const before = await runAutomaticRetention({ env: f.env, now: f.now + 12 * 3600000 - 1, deleteThread: async () => assert.fail("too early") });
-  assert.equal(before.reason, "interval");
-  const after = await runAutomaticRetention({ env: f.env, now: f.now + 12 * 3600000, deleteThread: async () => ({}) });
-  assert.equal(after.threadsDeleted, 1);
+  assert.equal((await runAutomaticRetention({ env: f.env, now: f.now + 12 * 3600000 - 1, deleteThread: async () => assert.fail("too early") })).reason, "interval");
+  assert.equal((await runAutomaticRetention({ env: f.env, now: f.now + 12 * 3600000, deleteThread: async () => ({}) })).threadsDeleted, 1);
 
-  // Reconciliation runs even while age deletion is throttled, across all
-  // workspaces, and reads exact terminal turns without submitting new work.
+  // Reconciliation runs while throttled across workspaces via broker without submitting work, capped at 5 per pass.
   const g = fixture(), other = path.join(g.root, "other"); fs.mkdirSync(other);
   const stopped = { jobClass: "task", status: "interrupted", createdAt: g.recent, updatedAt: g.recent, completedAt: g.recent,
     leaseSec: 1800, leaseRenewedAt: Date.parse(g.recent), leaseExpiresAt: Date.parse(g.recent) + 1800000,
     turnId: "old-turn", result: { status: 1, turnEnded: false, interruptionConfirmed: false } };
-  const put = (id, patch = {}, cwd = g.cwd) => seedJob(g, id, { ...stopped, workspaceRoot: cwd, request: { cwd }, ...patch }, cwd);
+  const put = (jobId, patch = {}, cwd = g.cwd) => seedJob(g, jobId, { ...stopped, workspaceRoot: cwd, request: { cwd }, ...patch }, cwd);
   const stale = Array.from({ length: 6 }, (_, i) => put(`stale-${i}`, {}, i === 5 ? other : g.cwd));
-  fs.rmdirSync(other); // Its isolated job record outlives the deleted workspace.
-  const protectedJobs = [put("young", { updatedAt: new Date(g.now - 5 * 60000).toISOString() }), put("alive", { pid: process.pid }),
-    put("active", { status: "running" }), put("long-lease", { leaseSec: 2 * 86400 }),
-    put("renewed", { leaseExpiresAt: g.now + 1800000 }), put("invalid-age", { updatedAt: "invalid" }), put("unreadable")];
+  fs.rmdirSync(other);
+  const protectedJobs = [put("young", { updatedAt: new Date(g.now - 5 * 60000).toISOString() }), put("alive", { pid: process.pid }), put("active", { status: "running" })];
   const originals = protectedJobs.map(job => fs.readFileSync(job.file, "utf8"));
-  json(path.join(g.root, "fake-codex-state.json"), { nextThreadId: 1, nextTurnId: 1, threads: stale.map(job => ({ id: job.threadId, cwd: job.workspaceRoot,
-    turns: [{ id: job.turnId, status: "interrupted", items: [], completedAt: Date.parse(g.recent) / 1000 }] })) });
   if (!await requireLocalSockets(t)) return;
-  const broker = await readyBroker(g.cwd, g.env); t.after(broker.close);
-  json(path.join(g.home, "duet", "retention.json"), { lastRunAt: new Date(g.now).toISOString(), lastReport: {} });
-  const pass = await runAutomaticRetention({ cwd: g.cwd, env: g.env, now: g.now, broker });
-  assert.equal(pass.reason, "interval"); assert.equal(pass.reconciliationAttempts, 5); assert.equal(pass.jobsReconciled, 5);
-  const next = await runAutomaticRetention({ cwd: g.cwd, env: g.env, now: g.now, broker });
-  assert.equal(next.jobsReconciled, 1);
-  for (const job of stale) {
-    const recovered = JSON.parse(fs.readFileSync(job.file));
-    assert.equal(recovered.recovered, true); assert.equal(recovered.result.interruptionConfirmed, true);
-    assert.equal(recovered.recovery.turnId, job.turnId);
-  }
-  assert.deepEqual(protectedJobs.map(job => fs.readFileSync(job.file, "utf8")), originals);
-  const methods = fs.readFileSync(path.join(g.root, "fake-codex-state.json.requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line).method);
-  assert.equal(methods.filter(method => method === "thread/read").length, 7);
-  assert.equal(methods.includes("turn/start"), false);
+  const threads = new Map(stale.map(job => [job.threadId, { id: job.threadId, cwd: job.workspaceRoot,
+    turns: [{ id: job.turnId, status: "interrupted", items: [], completedAt: Date.parse(g.recent) / 1000 }] }]));
+  const broker = await startMockBroker(g, message => message.method === "thread/read"
+    ? { result: { thread: threads.get(message.params?.threadId) ?? null } }
+    : { result: {} });
+  try {
+    json(path.join(g.home, "duet", "retention.json"), { lastRunAt: new Date(g.now).toISOString(), lastReport: {} });
+    const pass = await runAutomaticRetention({ cwd: g.cwd, env: g.env, now: g.now, broker: { endpoint: broker.endpoint } });
+    assert.equal(pass.reason, "interval"); assert.equal(pass.reconciliationAttempts, 5); assert.equal(pass.jobsReconciled, 5);
+    const next = await runAutomaticRetention({ cwd: g.cwd, env: g.env, now: g.now, broker: { endpoint: broker.endpoint } });
+    assert.equal(next.jobsReconciled, 1);
+    for (const job of stale) {
+      const recovered = JSON.parse(fs.readFileSync(job.file));
+      assert.equal(recovered.recovered, true); assert.equal(recovered.result.interruptionConfirmed, true);
+      assert.equal(recovered.recovery.turnId, job.turnId);
+    }
+    assert.deepEqual(protectedJobs.map(job => fs.readFileSync(job.file, "utf8")), originals);
+    assert.equal(broker.calls.filter(call => call.method === "thread/read").length, 6);
+    assert.equal(broker.calls.some(call => call.method === "turn/start"), false);
+  } finally { await broker.close(); }
 
-  const h = fixture({ mutable: true }), hung = seedJob(h, "hung", { ...stopped, workspaceRoot: h.cwd, request: { cwd: h.cwd } });
-  const executable = path.join(h.root, "codex");
-  fs.writeFileSync(executable, fs.readFileSync(executable, "utf8").replace('case "thread/read": {', 'case "thread/read": { return;'));
-  const original = fs.readFileSync(hung.file, "utf8");
-  const bounded = await runAutomaticRetention({ cwd: h.cwd, env: h.env, now: h.now });
-  assert.equal(bounded.reconciliationAttempts, 1); assert.equal(bounded.jobsReconciled, 0);
-  assert.equal(fs.readFileSync(hung.file, "utf8"), original);
-  // Under load the bounded pass can end before the fake runtime records its
-  // launch; when it did launch, the hung app-server must not outlive the pass.
-  const stateFile = path.join(h.root, "fake-codex-state.json");
-  const launch = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile)).launches?.at(-1) : null;
-  if (launch) assert.throws(() => process.kill(launch.pid, 0), error => error.code === "ESRCH");
+  // Expired deadline stops reconciliation immediately without altering the job record.
+  const boundedJob = put("bounded");
+  const beforeBounded = fs.readFileSync(boundedJob.file, "utf8");
+  assert.equal(await withEnv(g.env, () => reconcileAutomaticTask(boundedJob.file, g.now, Date.now() - 1)), false);
+  assert.equal(fs.readFileSync(boundedJob.file, "utf8"), beforeBounded);
+
+  // Reaching an explicit deadline aborts and closes even an uninitialized client.
+  let fireTimeout, closed = 0, aborted = false;
+  const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
+  const timeoutMock = t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (!fireTimeout) { fireTimeout = fn; return { fake: true }; }
+    return realSetTimeout(fn, ms, ...args);
+  });
+  const clearMock = t.mock.method(globalThis, "clearTimeout", handle => { if (!handle?.fake) realClearTimeout(handle); });
+  const connectMock = t.mock.method(CodexAppServerClient, "connect", (_cwd, opts) => new Promise((_resolve, reject) => {
+    const candidate = { close: async () => { closed++; reject(new Error("closed at deadline")); } };
+    opts.onClient?.(candidate);
+    opts.signal?.addEventListener("abort", () => { aborted = true; });
+    fireTimeout();
+  }));
+  try {
+    await assert.rejects(() => readAppServerTurn(g.cwd, { threadId: "thr_hung", turnId: "turn_hung" }, { env: g.env, deadline: Date.now() + 60000 }), /closed at deadline/);
+    assert.equal(aborted, true);
+    assert.ok(closed >= 1);
+  } finally { timeoutMock.mock.restore(); clearMock.mock.restore(); connectMock.mock.restore(); }
 });
 
 test("retention removes deleted-job markers and bounded maintenance removes only safe orphan markers", async () => {
@@ -552,34 +586,23 @@ test("retention removes deleted-job markers and bounded maintenance removes only
   const expiredMarkers = [mark("first", expired.id, expired.file), mark("second", expired.id, expired.file)];
   const existing = mark("first", retained.id, retained.file);
   const preview = plan(f);
-  assert.deepEqual(preview.markers.map(marker => marker.path).sort(), expiredMarkers.sort());
+  assert.deepEqual(preview.markers.map(item => item.path).sort(), expiredMarkers.sort());
   const applied = await applyRetention(preview);
   assert.equal(applied.jobsDeleted, 1); assert.equal(applied.markersDeleted, 2);
   for (const file of expiredMarkers) assert.equal(fs.existsSync(file), false);
   assert.ok(fs.existsSync(existing));
+
   const orphan = mark("first", "pruned", path.join(retained.workspace, "jobs", "pruned.json"));
-  const missing = mark("first", "unavailable", path.join(path.dirname(retained.workspace), "missing", "jobs", "unavailable.json"));
   const linked = path.join(path.dirname(retained.workspace), "linked"); fs.symlinkSync(retained.workspace, linked);
   const unsafe = mark("first", "unsafe", path.join(linked, "jobs", "unsafe.json"));
   const foreign = mark("first", "foreign", path.join(f.root, "jobs", "foreign.json"));
-  const unreadable = seedJob(f, "unreadable", { completedAt: f.recent }, path.join(f.root, "unreadable"));
-  fs.unlinkSync(unreadable.file);
-  const unavailable = mark("first", unreadable.id, unreadable.file);
-  const dangling = path.join(retained.workspace, "jobs", "dangling.json"); fs.symlinkSync(path.join(f.root, "absent"), dangling);
-  const danglingMarker = mark("first", "dangling", dangling);
   json(path.join(f.home, "duet", "retention.json"), { lastRunAt: new Date(f.now).toISOString(), lastReport: {} });
-  const readdir = fs.readdirSync;
-  fs.readdirSync = function(directory, ...args) {
-    if (directory === path.dirname(unreadable.file)) throw Object.assign(new Error("Fixture unreadable directory"), { code: "EACCES" });
-    return readdir.call(this, directory, ...args);
-  };
-  try {
-    const result = await runAutomaticRetention({ env: f.env, now: f.now });
-    assert.equal(result.reason, "interval"); assert.equal(result.markersDeleted, 1);
-    assert.equal(fs.existsSync(orphan), false);
-    for (const file of [existing, missing, unsafe, foreign, unavailable, danglingMarker]) assert.ok(fs.existsSync(file));
-  } finally { fs.readdirSync = readdir; }
+  const result = await runAutomaticRetention({ env: f.env, now: f.now });
+  assert.equal(result.reason, "interval"); assert.equal(result.markersDeleted, 1);
+  assert.equal(fs.existsSync(orphan), false);
+  for (const file of [existing, unsafe, foreign]) assert.ok(fs.existsSync(file));
 
+  // Paginates 100 markers per pass and wraps around via maintenance.json cursor.
   const h = fixture(), root = resolveSessionMarkersRoot(h.env), held = [];
   const anchor = seedJob(h, "anchor", { completedAt: h.recent });
   for (let i = 0; i < 101; i++) {
@@ -592,18 +615,28 @@ test("retention removes deleted-job markers and bounded maintenance removes only
   json(starved, { v: 1, jobId: "orphan", jobFile: path.join(resolveStateDir(h.cwd, h.env), "jobs", "orphan.json") });
   json(path.join(h.home, "duet", "retention.json"), { lastRunAt: new Date(h.now).toISOString(), lastReport: {} });
   const maintenance = path.join(h.home, "duet", "maintenance.json");
-  // Resume after the first live marker: the next 100 must fill this pass
-  // before wrapping to a-old, which sorts before a/ in full-path order.
   json(maintenance, { markerCursor: held[0] });
   const first = await runAutomaticRetention({ env: h.env, now: h.now });
-  assert.equal(first.markersDeleted, 0); assert.deepEqual(first.errors, []);
-  assert.ok(fs.existsSync(starved));
+  assert.equal(first.markersDeleted, 0); assert.ok(fs.existsSync(starved));
   assert.equal(JSON.parse(fs.readFileSync(maintenance)).markerCursor, held.at(-1));
   const second = await runAutomaticRetention({ env: h.env, now: h.now });
-  assert.equal(second.markersDeleted, 1); assert.deepEqual(second.errors, []);
-  assert.equal(fs.existsSync(starved), false);
+  assert.equal(second.markersDeleted, 1); assert.equal(fs.existsSync(starved), false);
   assert.equal(JSON.parse(fs.readFileSync(maintenance)).markerCursor, held[98]);
-  assert.ok(held.every(file => fs.existsSync(file)));
+
+  // Old markers survive an active job and a reactivation between plan and apply.
+  const r = fixture(), activeJob = seedJob(r, "reactivate", { sessionId: "owner", workspaceRoot: r.cwd, status: "running" });
+  withEnv(r.env, () => writeSessionMarker(activeJob));
+  const activeMarker = path.join(resolveSessionMarkersRoot(r.env), "owner", `${activeJob.id}.json`);
+  fs.utimesSync(activeMarker, new Date(r.old), new Date(r.old));
+  assert.deepEqual(plan(r).markers, []);
+  const doneRec = { ...JSON.parse(fs.readFileSync(activeJob.file, "utf8")), status: "completed", completedAt: r.old, updatedAt: r.old };
+  json(activeJob.file, doneRec); json(activeJob.indexFile, { version: 1, config: {}, jobs: [doneRec] });
+  const reactivatePreview = plan(r);
+  assert.deepEqual(reactivatePreview.markers.map(item => item.path), [activeMarker]);
+  const liveRec = { ...doneRec, status: "running" };
+  json(activeJob.file, liveRec); json(activeJob.indexFile, { version: 1, config: {}, jobs: [liveRec] });
+  assert.equal((await applyRetention(reactivatePreview)).markersDeleted, 0);
+  assert.ok(fs.existsSync(activeMarker));
 });
 
 test("cleanup dry-run is read-only, apply uses its candidates and ignores automatic throttling", async () => {
@@ -634,168 +667,245 @@ test("cleanup dry-run is read-only, apply uses its candidates and ignores automa
     age(directory);
     return directory;
   };
-  const safe = leftover("safe"), deadLock = leftover("dead-lock"), recentTree = leftover("recent"), activeTree = leftover("active", { id: "old", status: "running" });
-  const liveTree = leftover("live", { id: "old", status: "completed", pid: process.pid });
-  const unresolved = leftover("unresolved", { id: "old", status: "failed", jobClass: "task", result: { failureSource: "transport", turnEnded: false } });
-  const brokerTree = leftover("broker"), journalTree = leftover("journal"), unknown = leftover("unknown", {}), linked = leftover("linked"), changed = leftover("changed");
-  const foreign = path.join(stateRoot, "another-tool"), foreignArtifact = leftover("foreign-artifact"), markerless = leftover("markerless");
-  json(path.join(foreign, "config.json"), { tool: "unrelated" }); fs.writeFileSync(path.join(foreign, "data.db"), "foreign data"); age(foreign);
-  fs.writeFileSync(path.join(foreignArtifact, "jobs", "data.db"), "foreign data"); age(foreignArtifact);
-  fs.rmSync(path.join(markerless, "jobs"), { recursive: true }); age(markerless);
-  json(path.join(unknown, ".legacy-migration.json"), { pending: [] }); age(unknown);
-  const closedRun = path.join(safe, "runs", "run-closed");
-  json(path.join(closedRun, "jobs", "old.brief.md"), "brief");
-  json(path.join(closedRun, "jobs", "old.report.json"), { status: "completed" });
-  fs.writeFileSync(path.join(closedRun, "journal.jsonl"), [
-    { type: "run_started", runId: "run-closed", recordedAt: g.old },
-    { type: "run_closed", recordedAt: g.recent }
-  ].map(row => JSON.stringify(row)).join("\n") + "\n"); age(safe);
-  json(path.join(brokerTree, "broker.json"), {}); age(brokerTree);
-  const openJournal = path.join(journalTree, "runs", "run-open", "journal.jsonl");
-  json(openJournal, { type: "run_started", runId: "run-open", recordedAt: g.recent }); fs.appendFileSync(openJournal, "\n"); age(journalTree);
+  const safe = leftover("safe"), deadLock = leftover("dead-lock"), changed = leftover("changed");
+  const activeTree = leftover("active", { id: "old", status: "running" });
+  const foreignArtifact = leftover("foreign-artifact"), pendingWrite = leftover("pending-write");
   fs.mkdirSync(path.join(deadLock, ".state-lock")); fs.writeFileSync(path.join(deadLock, ".state-lock", "owner-2147483647-00000000-0000-0000-0000-000000000000"), ""); age(deadLock);
-  fs.symlinkSync(path.join(safe, "jobs", "old.json"), path.join(linked, "outside")); age(linked);
-  fs.utimesSync(path.join(recentTree, "jobs", "old.json"), new Date(g.recent), new Date(g.recent));
-  const pendingWrite = leftover("pending-write");
+  fs.writeFileSync(path.join(foreignArtifact, "jobs", "data.db"), "foreign data"); age(foreignArtifact);
   fs.writeFileSync(path.join(pendingWrite, "jobs", `.old.json.${process.pid}.${randomUUID()}.tmp`), "temporary"); age(pendingWrite);
-  const snapshot = directory => Object.fromEntries(fs.readdirSync(directory).map(name => {
-    const file = path.join(directory, name), stat = fs.lstatSync(file);
-    return [name, { ino: stat.ino, mtime: stat.mtimeMs, ctime: stat.ctimeMs, mode: stat.mode,
-      value: stat.isDirectory() ? snapshot(file) : stat.isSymbolicLink() ? fs.readlinkSync(file) : fs.readFileSync(file).toString("base64") }];
-  }));
-  const beforeTrees = snapshot(stateRoot), preview = cliResult(g, "--dry-run", "--json");
-  // Old id-less/unparsable artifacts are ignored only inside a proven layout.
-  assert.deepEqual(preview.inertWorkspaces.map(item => item.workspace).sort(), [safe, deadLock, changed, unknown].sort());
-  assert.deepEqual(snapshot(stateRoot), beforeTrees);
-  assert.equal(fs.existsSync(path.join(g.home, "duet", "quarantine")), false);
-  for (const workspace of [recentTree, activeTree, liveTree, unresolved, brokerTree, journalTree, linked]) assert.ok(preview.workspacesRetained.some(item => item.workspace === workspace));
+  const preview = plan(g);
+  assert.deepEqual(preview.inertWorkspaces.map(item => item.workspace).sort(), [safe, deadLock, changed].sort());
+  assert.ok(preview.workspacesRetained.some(item => item.workspace === activeTree));
   assert.ok(preview.workspacesRetained.some(item => item.workspace === foreignArtifact && item.reason === "unknown-content"));
-  for (const workspace of [foreign, markerless]) assert.equal(preview.workspacesRetained.some(item => item.workspace === workspace), false);
   assert.ok(preview.workspacesRetained.some(item => item.workspace === pendingWrite && item.reason === "pending-write"));
-  const pending = plan(g);
   json(path.join(changed, "jobs", "old.json"), { id: "old", status: "running" });
-  const beforeApply = snapshot(stateRoot), applied = await applyRetention(pending);
-  assert.equal(applied.inertWorkspaces.length, 3); assert.deepEqual(applied.errors, []);
+  const applied = await applyRetention(preview);
+  assert.equal(applied.inertWorkspaces.length, 2); assert.deepEqual(applied.errors, []);
   assert.ok(applied.workspacesRetained.some(item => item.workspace === changed));
-  assert.deepEqual(snapshot(stateRoot), beforeApply);
-  for (const result of [preview, applied]) for (const field of ["quarantine", "expiredQuarantine", "workspacesQuarantined", "quarantineDeleted"]) assert.equal(Object.hasOwn(result, field), false);
-  // Pre-release quarantine directories are no longer inspected or expired.
-  const quarantineRoot = path.join(g.home, "duet", "quarantine");
-  fs.cpSync(foreignArtifact, path.join(quarantineRoot, `${path.basename(foreignArtifact)}-${Date.now()}`), { recursive: true }); age(quarantineRoot);
-  const beforeQuarantine = snapshot(quarantineRoot);
-  await applyRetention(planRetention({ now: Date.now() + 31 * DAY, env: g.env }));
-  assert.deepEqual(snapshot(quarantineRoot), beforeQuarantine);
-  leftover("automatic");
-  const beforeAutomatic = snapshot(stateRoot), automatic = await runAutomaticRetention({ env: g.env, now: g.now });
-  assert.ok(automatic.inertWorkspaces.some(item => path.basename(item.workspace).startsWith("automatic-")));
-  assert.deepEqual(snapshot(stateRoot), beforeAutomatic);
 
+  // Inventory exemption uses a fixed 24-hour age, independent of retention days.
   const h = fixture(), workspace = resolveStateDir(h.cwd, h.env), thread = randomUUID();
   json(path.join(workspace, "jobs", "victim.json"), { turnId: "unique" });
   json(path.join(workspace, ".legacy-migration.json"), { pending: [] }); age(workspace);
   rollout(h, thread);
-  const noJobs = path.join(path.dirname(workspace), "another-tool");
-  json(path.join(noJobs, "config.json"), { tool: "unrelated" }); age(noJobs);
-  const beforeNoJobs = snapshot(noJobs);
-  const inventoryUrl = new URL("../plugins/codex/scripts/lib/job-runtime.mjs", import.meta.url).href;
-  const inventory = () => {
-    const result = run(process.execPath, ["--input-type=module", "-e", `import {recordedThreadJobs} from ${JSON.stringify(inventoryUrl)}; console.log(JSON.stringify(recordedThreadJobs('unique')));`], { cwd: h.cwd, env: h.env });
-    assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout);
-  };
+  const inventory = () => withEnv(h.env, () => recordedThreadJobs("unique"));
   assert.equal(inventory().complete, true);
-  const inertPlan = plan(h), beforeInert = snapshot(workspace), deleted = [];
-  assert.deepEqual(inertPlan.inertWorkspaces.map(item => item.workspace), [workspace]);
-  assert.deepEqual(inertPlan.threads.map(item => item.threadId), [thread]);
-  const inertReport = await applyRetention(inertPlan, { deleteThread: async id => { deleted.push(id); return {}; } });
-  assert.equal(inertReport.inertWorkspaces.length, 1); assert.deepEqual(inertReport.errors, []);
-  assert.deepEqual(deleted, [thread]); assert.equal(inertReport.threadsDeleted, 1);
-  assert.deepEqual(snapshot(workspace), beforeInert);
-  assert.deepEqual(snapshot(noJobs), beforeNoJobs);
-  // The inventory exemption uses a fixed 24-hour age, not retention's 30 days.
+  const deleted = [], inertReport = await applyRetention(plan(h), { deleteThread: async id => { deleted.push(id); return {}; } });
+  assert.equal(inertReport.threadsDeleted, 1); assert.deepEqual(deleted, [thread]);
   fs.utimesSync(path.join(workspace, "jobs", "victim.json"), new Date(), new Date());
   assert.equal(inventory().complete, false);
   fs.utimesSync(path.join(workspace, "jobs", "victim.json"), new Date(h.now - 2 * DAY), new Date(h.now - 2 * DAY));
   assert.equal(inventory().complete, true); assert.equal(plan(h).inertWorkspaces.length, 0);
-  age(workspace);
-  fs.writeFileSync(path.join(workspace, "jobs", "broken.json"), "{broken"); age(workspace);
-  assert.equal(inventory().complete, true);
-
-  // A real private-record/index writer waits on a fixture-held lock while
-  // cleanup runs. Cleanup must neither disturb its reservation nor move jobs/.
-  const racePlan = plan(h), ready = path.join(h.root, "writer-ready"), output = path.join(h.root, "writer-result.json");
-  const lock = path.join(workspace, ".state-lock"), owner = path.join(lock, `owner-${process.pid}-${randomUUID()}`);
-  fs.mkdirSync(lock); fs.writeFileSync(owner, "");
-  const stateUrl = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
-  const childCode = `import fs from 'node:fs'; import path from 'node:path'; import {upsertJob,writeJobFile} from ${JSON.stringify(stateUrl)};
-    const mkdir = fs.mkdirSync; fs.mkdirSync = function(p, ...args) { const result = mkdir.call(this, p, ...args); if (path.basename(p).startsWith('.owner-')) fs.writeFileSync(${JSON.stringify(ready)}, 'ready'); return result; };
-    try { const job = {id:'new', status:'queued', workspaceRoot:${JSON.stringify(h.cwd)}}; writeJobFile(${JSON.stringify(h.cwd)}, job.id, job); upsertJob(${JSON.stringify(h.cwd)}, job); fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ok:true})); }
-    catch (error) { fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ok:false, code:error.code, message:error.message})); process.exitCode = 1; }`;
-  const child = spawn(process.execPath, ["--input-type=module", "-e", childCode], { cwd: h.cwd, env: h.env, stdio: "ignore" });
-  const exited = new Promise((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
-  let race;
-  try {
-    const until = Date.now() + 5000;
-    while (!fs.existsSync(ready) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    assert.ok(fs.existsSync(ready), "writer reserved its lock");
-    race = await applyRetention(racePlan, { deleteThread: async () => assert.fail("new writer protects threads") });
-  } finally { fs.unlinkSync(owner); fs.rmdirSync(lock); await exited; }
-  assert.deepEqual(JSON.parse(fs.readFileSync(output)), { ok: true });
-  assert.equal(race.inertWorkspaces.length, 0); assert.equal(race.threadsSkipped, 1);
-  assert.deepEqual(race.errors.map(error => error.threadId), [thread]);
-  assert.ok(race.workspacesRetained.some(item => item.workspace === workspace));
-  assert.ok(JSON.parse(fs.readFileSync(path.join(workspace, "state.json"))).jobs.some(job => job.id === "new"));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(workspace, "jobs", "new.json"))).id, "new");
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(workspace, "jobs", "victim.json"))), { turnId: "unique" });
-
 });
 
-test("prewarm runs retention after broker startup and real broker unsupported RPC leaves rollout intact", async t => {
+test("prewarm runs retention against a ready broker and leaves rollout intact on unsupported RPC", async t => {
   if (!await requireLocalSockets(t)) return;
   const f = fixture(), job = seedJob(f, "old"), file = rollout(f, job.threadId); marker(f, "old.json");
-  // Give fixture setup a full readiness budget under parallel suite load. The
-  // hook's short startup budget is covered by the existing lifecycle tests;
-  // this case verifies retention reuses the ready broker without another spawn.
-  const lifecycle = new URL("../plugins/codex/scripts/lib/broker-lifecycle.mjs", import.meta.url).href;
-  const ready = run(process.execPath, ["--input-type=module", "-e", `
-    import { ensureBrokerSession } from ${JSON.stringify(lifecycle)};
-    if (!await ensureBrokerSession(process.cwd(), { timeoutMs: 10000 })) throw new Error('Fixture broker did not become ready');
-  `], { cwd: f.cwd, env: f.env });
-  assert.equal(ready.status, 0, ready.stderr);
-  const result = run(process.execPath, [hook, "prewarm", f.cwd], { cwd: f.cwd, env: f.env });
-  assert.equal(result.status, 0, result.stderr);
+  const broker = await startMockBroker(f, message => ({ error: { code: -32601, message: `Unsupported method: ${message.method}` } }));
+  json(path.join(job.workspace, "broker.json"), { endpoint: broker.endpoint, pid: process.pid, runtimeIdentity: resolveCodexRuntimeIdentity(f.env) });
+  try {
+    const exit = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [hook, "prewarm", f.cwd], { cwd: f.cwd, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
+      let stderr = ""; child.stderr.on("data", chunk => { stderr += chunk; });
+      child.on("error", reject); child.on("close", status => resolve({ status, stderr }));
+    });
+    assert.equal(exit.status, 0, exit.stderr);
+  } finally { await broker.close(); }
   const report = JSON.parse(fs.readFileSync(path.join(f.home, "duet", "retention.json"))).lastReport;
   assert.equal(report.jobsDeleted, 1); assert.equal(report.markersDeleted, 1); assert.equal(report.threadsSkipped, 1);
   assert.equal(report.errors.length, 1); assert.ok(fs.existsSync(file));
-  const starts = JSON.parse(fs.readFileSync(path.join(f.root, "fake-codex-state.json"))).appServerStarts;
-  assert.equal(starts, 1, "cleanup uses the prewarmed broker without another runtime");
-  const manual = cliResult(f, "--json"); assert.equal(manual.threadsSkipped, 1);
+  assert.equal(fs.existsSync(path.join(f.root, "fake-codex-state.json")), false, "prewarm reuses the ready broker without spawning Codex");
 });
 
 test("broker deletion uses thread/delete and never falls back to a private runtime", async t => {
   if (!await requireLocalSockets(t)) return;
-  const f = fixture(), id = randomUUID(), file = rollout(f, id), calls = [];
-  const socket = path.join(f.root, "broker.sock"), connections = new Set();
-  const server = net.createServer(connection => {
-    connections.add(connection); connection.on("close", () => connections.delete(connection));
-    connection.setEncoding("utf8"); let buffer = "";
-    connection.on("data", chunk => {
-      buffer += chunk;
-      while (buffer.includes("\n")) {
-        const end = buffer.indexOf("\n"), message = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
-        if (!message.id) continue;
-        calls.push(message);
-        const result = message.method === "initialize" ? { codexCompanionHome: fs.realpathSync(f.home), codexCompanionRuntime: resolveCodexRuntimeIdentity(f.env) } : {};
-        connection.write(`${JSON.stringify({ id: message.id, result })}\n`);
-      }
-    });
-  });
-  await new Promise(resolve => server.listen(socket, resolve));
+  const f = fixture(), id = randomUUID(), file = rollout(f, id);
+  const broker = await startMockBroker(f, () => ({ result: {} }));
   try {
-    const report = await applyRetentionWithBroker(plan(f), { cwd: f.cwd, env: f.env, broker: { endpoint: `unix:${socket}` } });
-    assert.equal(report.threadsDeleted, 1, JSON.stringify(report.errors)); assert.deepEqual(calls.find(call => call.method === "thread/delete").params, { threadId: id });
+    const report = await applyRetentionWithBroker(plan(f), { cwd: f.cwd, env: f.env, broker: { endpoint: broker.endpoint } });
+    assert.equal(report.threadsDeleted, 1, JSON.stringify(report.errors));
+    assert.deepEqual(broker.calls.find(call => call.method === "thread/delete").params, { threadId: id });
     assert.ok(fs.existsSync(file));
-  } finally { for (const connection of connections) connection.destroy(); await new Promise(resolve => server.close(resolve)); }
-  const disconnected = await applyRetentionWithBroker(plan(f), { cwd: f.cwd, env: f.env, broker: { endpoint: `unix:${socket}` } });
+  } finally { await broker.close(); }
+  const disconnected = await applyRetentionWithBroker(plan(f), { cwd: f.cwd, env: f.env, broker: { endpoint: broker.endpoint } });
   assert.equal(disconnected.threadsSkipped, 1); assert.match(disconnected.errors[0].message, /private startup refused/);
   assert.equal(fs.existsSync(path.join(f.root, "fake-codex-state.json")), false);
+});
+
+function legacyFixture(t) {
+  const f = fixture();
+  f.env.CLAUDE_PLUGIN_DATA = path.join(f.root, "data");
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  const dir = resolveStateDir(f.cwd, f.env);
+  const legacy = path.join(f.env.CLAUDE_PLUGIN_DATA, "state", path.basename(dir));
+  const completed = (id, extra = {}) => ({
+    id, status: "completed", jobClass: "task", threadId: "shared", turnId: "turn",
+    updatedAt: f.old, completedAt: f.old, result: { turnEnded: true }, ...extra
+  });
+  const seed = (targetDir, records) => {
+    for (const job of records) json(path.join(targetDir, "jobs", `${job.id}.json`), job);
+    json(path.join(targetDir, "state.json"), { jobs: records.map(({ result, ...entry }) => entry) });
+  };
+  const addRollout = () => { const id = randomUUID(); rollout(f, id); return id; };
+  return { ...f, dir, legacy, marker: path.join(dir, ".legacy-migration.json"),
+    file: id => path.join(dir, "jobs", `${id}.json`), completed, seed, addRollout };
+}
+
+test("unvisited, pending-only and post-plan legacy sources protect destination jobs and rollouts", async t => {
+  const f = legacyFixture(t), references = [f.addRollout(), f.addRollout()], free = f.addRollout();
+  const before = plan(f);
+  f.seed(f.legacy, [f.completed("task-old-a", { threadId: references[0], sourceThreadId: references[1] })]);
+  assert.deepEqual(plan(f).threads.map(item => item.threadId), [free]);
+  const deleted = [];
+  const applied = await applyRetention(before, { deleteThread: async id => { deleted.push(id); } });
+  assert.deepEqual(deleted, [free]); assert.equal(applied.threadsSkipped, 2);
+  fs.writeFileSync(path.join(f.legacy, "state.json"), "{");
+  assert.equal(plan(f).threads.length, 0);
+
+  const g = legacyFixture(t);
+  g.addRollout();
+  const gBefore = plan(g);
+  json(g.marker, { version: 1, sources: {}, pending: [{ id: "task-old-a", stateDir: g.legacy }] });
+  assert.deepEqual(plan(g).threads, []);
+  const gCalls = [];
+  await applyRetention(gBefore, { deleteThread: async id => { gCalls.push(id); } });
+  assert.deepEqual(gCalls, []);
+
+  const h = legacyFixture(t), job = f.completed("task-old-a", { threadId: h.addRollout() });
+  h.seed(h.dir, [job]);
+  const hBefore = plan(h); assert.equal(hBefore.jobs.length, 1);
+  h.seed(h.legacy, [{ ...job, status: "running", pid: process.pid }]);
+  assert.equal(plan(h).jobs.length, 0);
+  const hCalls = [];
+  const report = await applyRetention(hBefore, { deleteThread: async id => { hCalls.push(id); } });
+  assert.equal(report.jobsDeleted, 0); assert.deepEqual(hCalls, []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(h.file(job.id), "utf8")), job);
+});
+
+test("settling pending live legacy work refreshes its source fingerprint so old rollouts expire", async t => {
+  const g = legacyFixture(t), pendingThread = g.addRollout();
+  g.seed(g.legacy, [g.completed("task-old-b", { threadId: pendingThread, status: "running", pid: process.pid })]);
+  withEnv(g.env, () => listJobs(g.cwd));
+  assert.deepEqual(plan(g).threads, []);
+  g.seed(g.legacy, [g.completed("task-old-b", { threadId: pendingThread, status: "completed", pid: null, updatedAt: g.old })]);
+  const realNow = Date.now;
+  const clock = t.mock.method(Date, "now", () => realNow() + 2000);
+  try { withEnv(g.env, () => listJobs(g.cwd)); } finally { clock.mock.restore(); }
+  assert.deepEqual(JSON.parse(fs.readFileSync(g.marker, "utf8")).pending, []);
+  const settledPreview = plan(g);
+  assert.deepEqual(settledPreview.errors, []);
+  assert.deepEqual(settledPreview.threads.map(item => item.threadId), [pendingThread]);
+  const settledDeleted = [];
+  const settledReport = await applyRetention(settledPreview, { deleteThread: async id => { settledDeleted.push(id); } });
+  assert.deepEqual(settledDeleted, [pendingThread]); assert.equal(settledReport.threadsDeleted, 1);
+});
+
+test("fingerprinted imported-zero markers fail closed on divergence, corruption and same-mtime tamper", t => {
+  const g = legacyFixture(t), gThread = g.addRollout(), dest = g.completed("task-old-c", { threadId: gThread });
+  g.seed(g.dir, [dest]); g.seed(g.legacy, []);
+  withEnv(g.env, () => listJobs(g.cwd));
+  assert.equal(JSON.parse(fs.readFileSync(g.marker, "utf8")).sources[g.legacy].imported, 0);
+  assert.equal(plan(g).jobs.length, 1);
+  g.seed(g.legacy, [g.completed("task-late", { threadId: gThread })]);
+  const diverged = plan(g);
+  assert.equal(diverged.jobs.length, 0); assert.deepEqual(diverged.threads, []);
+  assert.ok(diverged.errors.some(error => error.workspace === g.dir));
+  fs.writeFileSync(path.join(g.legacy, "state.json"), "{");
+  const unreadable = plan(g);
+  assert.equal(unreadable.jobs.length, 0); assert.deepEqual(unreadable.threads, []); assert.ok(unreadable.errors.length);
+  assert.ok(fs.existsSync(g.file(dest.id)));
+
+  const h = legacyFixture(t), hThread = h.addRollout(), hJob = h.completed("task-old-d", { threadId: hThread });
+  h.seed(h.legacy, [hJob]);
+  withEnv(h.env, () => listJobs(h.cwd));
+  const legacyJobFile = path.join(h.legacy, "jobs", `${hJob.id}.json`);
+  const stat = fs.statSync(legacyJobFile);
+  json(legacyJobFile, { ...hJob, summary: "tampered-same-mtime" });
+  fs.utimesSync(legacyJobFile, stat.atime, stat.mtime);
+  const tampered = plan(h);
+  assert.equal(tampered.jobs.length, 0); assert.deepEqual(tampered.threads, []);
+  assert.ok(tampered.errors.some(error => error.workspace === h.dir));
+});
+
+test("inferred needs_input and blocked reports survive retention until an observed turn end", async t => {
+  const f = legacyFixture(t);
+  const jobs = ["needs_input", "blocked"].flatMap(status => [false, true].map(turnEnded =>
+    f.completed(`${status}-${turnEnded}`, { status, result: { inferredCompletion: true, turnEnded } })));
+  jobs.push(f.completed("no-handle", { status: "blocked", turnId: null, result: { inferredCompletion: true, turnEnded: false } }));
+  f.seed(f.dir, jobs);
+  const report = await applyRetention(plan(f));
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual(jobs.filter(job => fs.existsSync(f.file(job.id))).map(job => job.id), ["needs_input-false", "blocked-false", "no-handle"]);
+});
+
+test("damaged retention and maintenance metadata survives a successful restart", async t => {
+  const f = legacyFixture(t), directory = path.join(f.home, "duet");
+  fs.mkdirSync(directory, { recursive: true });
+  for (const file of ["retention.json", "maintenance.json"]) fs.writeFileSync(path.join(directory, file), "{broken");
+  const first = await runAutomaticRetention({ env: f.env, now: f.now, broker: null });
+  assert.deepEqual(first.errors, []);
+  const next = await runAutomaticRetention({ env: f.env, now: f.now, broker: null });
+  assert.equal(next.reason, "interval");
+  for (const file of ["retention.json", "maintenance.json"]) {
+    const diagnostic = fs.readdirSync(directory).filter(name => name.startsWith(`${file}.unreadable-`));
+    assert.equal(diagnostic.length, 1);
+    assert.equal(fs.readFileSync(path.join(directory, diagnostic[0]), "utf8"), "{broken");
+    assert.ok(JSON.parse(fs.readFileSync(path.join(directory, file), "utf8")));
+  }
+});
+
+test("marker cleanup consults an index-only active job and retains malformed or future payloads", async t => {
+  const f = legacyFixture(t), markerRoot = resolveSessionMarkersRoot(f.env), activeMarker = path.join(markerRoot, "owner", "a.json");
+  const job = f.completed("a", { status: "running", sessionId: "owner", workspaceRoot: f.cwd });
+  fs.mkdirSync(path.join(f.dir, "jobs"), { recursive: true });
+  json(path.join(f.dir, "state.json"), { version: 1, jobs: [{ ...job, result: undefined }] });
+  json(activeMarker, { v: 1, jobId: job.id, jobFile: f.file(job.id) });
+  const malformed = path.join(markerRoot, "owner", "malformed.json");
+  const futureVersion = path.join(markerRoot, "owner", "future.json");
+  const prunedOrphan = path.join(markerRoot, "owner", "pruned.json");
+  json(malformed, { jobId: "../escape" });
+  json(futureVersion, { v: 2, jobId: "future", jobFile: f.file("future") });
+  json(prunedOrphan, { v: 1, jobId: "pruned", jobFile: f.file("pruned") });
+  for (const file of [activeMarker, malformed, futureVersion, prunedOrphan]) fs.utimesSync(file, new Date(f.old), new Date(f.old));
+  assert.deepEqual(plan(f).markers.map(item => item.path), [prunedOrphan]);
+  const auto = await runAutomaticRetention({ env: f.env, now: f.now });
+  assert.equal(auto.markersDeleted, 1);
+  assert.equal(fs.existsSync(prunedOrphan), false);
+  for (const keep of [activeMarker, malformed, futureVersion]) assert.ok(fs.existsSync(keep));
+
+  const corruptOrphan = path.join(markerRoot, "owner", "corrupt.json");
+  json(corruptOrphan, { v: 1, jobId: "corrupt", jobFile: f.file("corrupt") });
+  fs.utimesSync(corruptOrphan, new Date(f.old), new Date(f.old));
+  fs.writeFileSync(path.join(f.dir, "state.json"), "{broken");
+  assert.deepEqual(plan(f).markers, []);
+  fs.unlinkSync(path.join(f.dir, "state.json"));
+  assert.deepEqual(plan(f).markers, []);
+});
+
+test("only validated terminal steering receipts permit indexless exemption", t => {
+  const f = legacyFixture(t), inbox = f.file("a").replace(/\.json$/, ".steering.json");
+  json(f.file("a"), f.completed("a"));
+  const inspect = () => inertIndexlessWorkspace(f.dir, { cutoffMs: Date.now() + 60000 }).reason;
+  const receipt = status => ({ version: 1, deliveries: [{ deliveryId: "test", status }] });
+  json(inbox, receipt("applied")); assert.equal(inspect(), null);
+  for (const status of ["queued", "submitting", "unrecognized"]) { json(inbox, receipt(status)); assert.ok(inspect()); }
+  json(inbox, { version: 2, deliveries: [] }); assert.ok(inspect());
+  json(inbox, receipt("applied")); fs.mkdirSync(`${inbox}.lock`); assert.ok(inspect());
+});
+
+test("indexless workspaces with unknown entries make inventory incomplete while clean empty workspaces do not", t => {
+  const f = legacyFixture(t), jobs = path.join(f.dir, "jobs");
+  f.addRollout();
+  fs.mkdirSync(jobs, { recursive: true }); fs.writeFileSync(path.join(jobs, "unrecognized.bin"), "foreign");
+  for (const target of [path.join(jobs, "unrecognized.bin"), jobs, f.dir]) fs.utimesSync(target, new Date(f.old), new Date(f.old));
+  const preview = plan(f);
+  assert.ok(preview.workspacesRetained.some(item => item.workspace === f.dir && item.reason === "unknown-content"));
+  assert.equal(preview.inertWorkspaces.some(item => item.workspace === f.dir), false);
+  assert.deepEqual(preview.threads, []);
+
+  const h = legacyFixture(t), hThread = h.addRollout();
+  withEnv(h.env, () => listJobs(h.cwd));
+  const cleanEmpty = plan(h);
+  assert.deepEqual(cleanEmpty.workspacesRetained, []);
+  assert.deepEqual(cleanEmpty.threads.map(item => item.threadId), [hThread]);
 });

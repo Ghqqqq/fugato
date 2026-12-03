@@ -60,7 +60,7 @@ export function ensureAntigravityAvailable(cwd) {
   return executable;
 }
 
-function launchExecutable(cwd, options) {
+export function launchExecutable(cwd, options) {
   if (options.executable == null) return ensureAntigravityAvailable(options.requestCwd ?? cwd);
   if (!path.isAbsolute(options.executable)) throw notStarted(new Error("The supplied Antigravity executable must be an absolute path."));
   return options.executable;
@@ -78,7 +78,7 @@ function authenticationError(error) {
   return error;
 }
 
-async function initialize(client, signal = null) {
+export async function initialize(client, signal = null) {
   const result = await client.request("initialize", {
     protocolVersion: 1,
     // agy owns its tools. An empty capability set does not restrict its file or
@@ -93,7 +93,7 @@ async function initialize(client, signal = null) {
   return result;
 }
 
-function supportsOrderedReplay(version) {
+export function supportsOrderedReplay(version) {
   const match = typeof version === "string" && /^(\d+)\.(\d+)\.(\d+)(-[\w.-]+)?(?:\+[\w.-]+)?$/.exec(version);
   if (!match) return false;
   const [, major, minor, patch, prerelease] = match;
@@ -104,7 +104,7 @@ function supportsOrderedReplay(version) {
 
 const isGemini = model => typeof model === "string" && model.startsWith("gemini-");
 
-function geminiModelOption(option) {
+export function geminiModelOption(option) {
   const options = (Array.isArray(option?.options) ? option.options : []).flatMap(choice => {
     if (!Array.isArray(choice?.options)) return isGemini(choice?.value) ? [choice] : [];
     const models = choice.options.filter(value => isGemini(value?.value));
@@ -122,9 +122,9 @@ function configOption(configOptions, kind) {
   return options.find(option => option.category === kind) ?? options.find(option =>
     kind === "model" ? option.id === "model" : ["thought_level", "thinking_level", "thinkingLevel", "reasoning_effort"].includes(option.id));
 }
-function configSelection(configOptions, kind) { return configOption(configOptions, kind)?.currentValue ?? null; }
+export function configSelection(configOptions, kind) { return configOption(configOptions, kind)?.currentValue ?? null; }
 
-function sessionConfiguration(sessionId = null) {
+export function sessionConfiguration(sessionId = null) {
   const pending = new Map();
   return {
     sessionId, options: [],
@@ -152,7 +152,7 @@ function sessionConfiguration(sessionId = null) {
   };
 }
 
-async function setSelection(client, sessionId, configuration, kind, requested, isDefault, signal) {
+export async function setSelection(client, sessionId, configuration, kind, requested, isDefault, signal) {
   const selector = configOption(configuration.options, kind);
   const model = kind === "model";
   if (model && requested && !isGemini(requested)) throw new Error(`Antigravity supports only Gemini models (gemini-*). Cannot select '${requested}'.`);
@@ -438,7 +438,7 @@ export function editAmbiguityWarning(tool, executionCwd) {
   return null;
 }
 
-function promptContent(options) {
+export function promptContent(options) {
   const prompt = options.prompt?.trim() || options.defaultPrompt?.trim();
   if (!prompt) throw new Error("A prompt is required for an Antigravity run.");
   const content = [];
@@ -468,7 +468,7 @@ const POLICY_GUIDANCE = {
   invalid_path: "Use an existing path inside the job execution directory."
 };
 /** @param {any} blocker */
-function resumableDenial(blocker) {
+export function resumableDenial(blocker) {
   if (blocker?.kind === "acp-policy") return RESUMABLE_POLICY_CODES.has(blocker.code);
   return blocker?.kind === "acp-permission" && blocker.code === "approval_denied" && typeof blocker.guidance === "string" && Boolean(blocker.guidance);
 }
@@ -493,7 +493,7 @@ function escapeApprovalControls(json) {
     char.split("").map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
 }
 
-function inputCommand(input) {
+export function inputCommand(input) {
   return [input?.CommandLine, input?.command, input].find(value => typeof value === "string" && value.trim());
 }
 
@@ -581,7 +581,7 @@ function buildStagedApprovalCard(tool, artifact) {
   return Buffer.byteLength(card, "utf8") < MAX_STAGED_CARD_BYTES ? card : null;
 }
 
-function permissionReview(tool, staging = null) {
+export function permissionReview(tool, staging = null) {
   if (typeof tool?.toolCallId !== "string" || !tool.toolCallId.trim()) return null;
   const input = tool.rawInput;
   const fields = [["Tool call ID", tool.toolCallId], ["Name", tool.name], ["Kind", tool.kind],
@@ -628,7 +628,7 @@ const RUN_COMMAND_GRANT_KEYS = new Set([
   "CommandLine", "command", "Cwd", "cwd", "WaitMsBeforeAsync", "NotificationTimeoutSeconds", "toolSummary"
 ]);
 
-function runCommandPrefix(call, executionCwd) {
+export function runCommandPrefix(call, executionCwd) {
   if (!call?.tool || !executionCwd) return null;
   const tool = call.tool;
   if (typeof tool.toolCallId !== "string" || !tool.toolCallId.trim()) return null;
@@ -809,7 +809,7 @@ async function permissionDecision(options, params, binding, turnSignal, requestS
   }
 }
 
-function observeTool(tools, update) {
+export function observeTool(tools, update) {
   const call = tools.get(update.toolCallId) ?? { tool: {}, diffs: [], permission: null };
   const tool = { ...call.tool, ...update };
   // agy sends args as a copy of rawInput. Either field in this frame takes
@@ -830,7 +830,7 @@ function observeTool(tools, update) {
   return call;
 }
 
-function commandResult(tool) {
+export function commandResult(tool) {
   const raw = tool.rawOutput;
   const output = typeof raw === "string" ? raw : raw?.stdout ?? raw?.text ?? null;
   const exitCode = raw?.exitCode ?? raw?.exit_code ?? null;
@@ -841,14 +841,14 @@ function commandResult(tool) {
     exitCode: Number.isInteger(exitCode) ? exitCode : null, aggregatedOutput: output, durationMs: null };
 }
 
-function failedPermissionCheck(tool) {
+export function failedPermissionCheck(tool) {
   if (tool.status !== "failed") return false;
   const content = Array.isArray(tool.content) ? tool.content.map(block => block?.content?.text) : [];
   return [tool.rawOutput, ...content].some(text => typeof text === "string" &&
     /^(?:permission check failed\b[\s\S]*?:\s*)?user denied permission to run command\b/i.test(text));
 }
 
-function promptUsage(raw) {
+export function promptUsage(raw) {
   const fields = { inputTokens: raw?.inputTokens, cachedInputTokens: raw?.cachedReadTokens,
     outputTokens: raw?.outputTokens, reasoningOutputTokens: raw?.thoughtTokens, totalTokens: raw?.totalTokens };
   const validCount = count => Number.isSafeInteger(count) && count >= 0;
@@ -881,14 +881,14 @@ const fileChangeKinds = new Set(["edit", "delete", "move"]);
 function toolDiffs(tool) {
   return Array.isArray(tool.content) ? tool.content.filter(value => value?.type === "diff" && typeof value.path === "string" && value.path) : [];
 }
-function changedPaths(tool, diffs = toolDiffs(tool)) {
+export function changedPaths(tool, diffs = toolDiffs(tool)) {
   // Locations can include read dependencies. A diff identifies the changed
   // paths directly. Without one, only a file-changing kind attests to edits.
   const locations = fileChangeKinds.has(tool.kind) && Array.isArray(tool.locations) ? tool.locations : [];
   return [...new Set((diffs.length ? diffs : locations).map(value => value?.path).filter(value => typeof value === "string" && value))];
 }
 
-function toolActivityItem(tool, diffs) {
+export function toolActivityItem(tool, diffs) {
   const status = tool.status === "in_progress" || tool.status === "pending" ? "inProgress" : tool.status;
   if (tool.kind === "execute") {
     const command = commandResult(tool);

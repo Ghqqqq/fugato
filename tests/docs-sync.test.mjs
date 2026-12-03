@@ -4,9 +4,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_ROLES, ROLE_IDS, HIGH_STAKES, backendForModel } from "../plugins/codex/scripts/lib/roles.mjs";
-import { BUILTIN_WORKER_DEFAULTS, MODE_NAMES } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
+import { BUILTIN_WORKER_DEFAULTS, MODE_NAMES, PROTOCOL_PARTS } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "../plugins/codex/scripts/lib/antigravity.mjs";
 import { normalizeRequestedModel } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { run } from "./helpers.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = rel => fs.readFileSync(path.join(ROOT, rel), "utf8");
@@ -182,16 +183,12 @@ test("no doc, command, skill, prompt or agent references removed protocol path o
   assert.deepEqual(brokenLinks, [], `Broken protocol links: ${brokenLinks.join(", ")}`);
 });
 
-test("documented Gemini capabilities stay aligned in native-agent, protocol core, agents and package.json", () => {
+test("documented Gemini capabilities stay aligned in native-agent, agents and package.json", () => {
   const nativeAgent = read("plugins/codex/hooks/native-agent.mjs");
   const ready = nativeAgent.match(/^const READY = (.+);$/m)?.[1] ?? "";
   const guide = nativeAgent.match(/^const NATIVE_GUIDE = (.+);$/m)?.[1] ?? "";
   assert.ok(ready.includes("fugato:gemini-native"), "READY must mention fugato:gemini-native");
   assert.ok(guide.includes("fugato:gemini-native"), "NATIVE_GUIDE must mention fugato:gemini-native");
-
-  const core = read("plugins/codex/prompts/protocol/core.md");
-  assert.equal(core.includes("persistent Codex personas"), false, "Roundtable line must cover Codex or Gemini personas");
-  assert.ok(core.includes("acp-permission") && core.includes("Answer <questionId>") && core.includes("Allow once"));
 
   const agentFiles = walkFiles("plugins/codex/agents", [".md"]);
   assert.ok(agentFiles.includes("plugins/codex/agents/gemini-native.md"), "agents scan must include gemini-native.md");
@@ -212,11 +209,15 @@ test("documented Gemini capabilities stay aligned in native-agent, protocol core
   assert.deepEqual(staleAgents, [], `Stale 16 KiB denial text in agent docs: ${staleAgents.join(", ")}`);
   assert.deepEqual(brokenAgentLinks, [], `Broken relative doc links in agent docs: ${brokenAgentLinks.join(", ")}`);
 
-  const geminiAgent = read("plugins/codex/agents/gemini-native.md");
-  assert.ok(geminiAgent.includes("16 KiB") && geminiAgent.includes("staged") && geminiAgent.includes("Exact operation") && geminiAgent.includes("operation-too-large-to-display-exactly"),
-    "gemini-native.md must describe staged >16 KiB approvals");
-
   const pkg = JSON.parse(read("package.json"));
   assert.match(pkg.description, /Codex/i);
   assert.match(pkg.description, /Gemini/i);
+});
+
+test("Git forces LF for every protocol Markdown file", () => {
+  for (const part of PROTOCOL_PARTS) {
+    const res = run("git", ["check-attr", "eol", "--", `plugins/codex/prompts/protocol/${part}.md`], { cwd: ROOT });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /: eol: lf\n$/);
+  }
 });

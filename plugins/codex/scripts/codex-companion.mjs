@@ -1128,7 +1128,7 @@ function taskApprovalPolicy(backend, detached, permissionPolicy) {
     : permissionPolicy ? (detached ? permissionPolicy.approvalPolicy : "never") : detached ? FORWARDED_APPROVALS_LABEL : "never";
 }
 
-function turnSettings(sandbox, permissionPolicy, turnSandbox) {
+export function turnSettings(sandbox, permissionPolicy, turnSandbox) {
   if (turnSandbox !== undefined && !SANDBOX_MODES.includes(turnSandbox)) {
     throw new Error("--turn-sandbox must be read-only, workspace-write, or danger-full-access.");
   }

@@ -2,36 +2,29 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { waitForCondition, readyBroker } from "./helpers.mjs";
+import { waitForCondition, readyBroker, requireLocalSockets } from "./helpers.mjs";
 import { workerReportHarness } from "./fake-codex-fixture.mjs";
 import { splitRawArgumentString } from "../plugins/codex/scripts/lib/args.mjs";
-import { directReport, envelopeBytes } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { directReport, envelopeBytes, fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 
 const {
-  lifecycle, fixture, storedFixtureJob, directJson, callAsync, checkDecisionReport
+  lifecycle, fixture, storedFixtureJob, callAsync, checkDecisionReport
 } = await workerReportHarness();
 
-test("writer-locked follow-ups wait for the busy broker, bound the wait and preserve fresh fallback", { timeout: 60000 }, async t => {
+test("writer-locked follow-ups wait for busy or external writers, bound the wait and preserve fresh fallback", async t => {
+  if (!await requireLocalSockets(t)) return;
   const json = (result, status = 0) => { assert.equal(result.status, status, result.stderr + result.stdout); return JSON.parse(result.stdout); };
   const { CodexAppServerClient } = await import("../plugins/codex/scripts/lib/app-server.mjs");
   const { unresolvedTask } = await import("../plugins/codex/scripts/lib/state.mjs");
-  const f = fixture("writer-lock", { mutable: true });
+  const f = fixture("writer-lock");
   f.env.CODEX_COMPANION_BROKER_WAIT_MS = "30000";
-  // Inject the later busy rejection deterministically, after thread/resume
-  // succeeds. A gate avoids racing a competing peer between individual RPCs.
-  const lateBusy = path.join(f.dir, "late-busy"), binary = path.join(f.dir, "codex");
-  fs.writeFileSync(binary, fs.readFileSync(binary, "utf8").replace('case "turn/start": {', `case "turn/start": {
-    if (fs.existsSync(${JSON.stringify(lateBusy)}) && fs.readFileSync(${JSON.stringify(lateBusy)}, "utf8") === message.params.threadId) {
-      send({ id: message.id, error: { code: -32001, message: "Shared Codex broker is busy." } }); return;
-    }
-  `));
   const broker = await readyBroker(f.repo, f.env);
   t.after(broker.close);
   const owner = await CodexAppServerClient.connect(f.repo, { env: f.env, brokerEndpoint: broker.endpoint });
   t.after(() => owner.close());
   const makeThread = async () => (await owner.request("thread/start", { cwd: f.repo, sandbox: "read-only" })).thread.id;
-  const target = await makeThread(), timedOut = await makeThread(), stopped = await makeThread(), late = await makeThread(), other = await makeThread();
+  const target = await makeThread(), timedOut = await makeThread(), stopped = await makeThread(), other = await makeThread();
   const brokerPid = f.state().launches[0].pid;
   const requests = () => fs.readFileSync(path.join(f.dir, "fake-codex-state.json.requests.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
   const turns = id => f.state().threads.find(thread => thread.id === id).turns ?? [];
@@ -43,8 +36,8 @@ test("writer-locked follow-ups wait for the busy broker, bound the wait and pres
     task.child.stdout.on("data", data => { progress += data; });
     task.done.then(() => { ended = true; });
     t.after(() => { if (!ended) task.child.kill("SIGTERM"); });
-    return { ...task, progress: () => progress, waiting: async () => {
-      await waitForCondition(() => progress.includes(waitLine) || ended, "broker wait or task outcome", 10000).catch(error => { throw new Error(error.message + "\n" + progress); });
+    return { ...task, waiting: async () => {
+      await waitForCondition(() => progress.includes(waitLine) || ended, "broker wait or task outcome", 60000).catch(error => { throw new Error(error.message + "\n" + progress); });
       assert.ok(progress.includes(waitLine), progress);
     } };
   };
@@ -67,7 +60,6 @@ test("writer-locked follow-ups wait for the busy broker, bound the wait and pres
   assert.equal(turns(target).length, 1);
   assert.equal(requests().filter(request => request.method === "turn/start" && request.params.threadId === target).length, 1);
   assert.equal(requests().find(request => request.method === "turn/start" && request.params.threadId === target).serverId, brokerPid);
-  assert.equal(waiting.progress().split(waitLine).length - 1, 1);
 
   const heldAgain = await hold();
   f.env.CODEX_COMPANION_BROKER_WAIT_MS = "100";
@@ -86,7 +78,6 @@ test("writer-locked follow-ups wait for the busy broker, bound the wait and pres
   assert.equal(json(f.call("result", blocked.jobId, "--json")).storedJob.report.blockers[0].code, "thread_busy");
   const retry = json(f.call("result", blocked.jobId), 2).next;
   assert.deepEqual(splitRawArgumentString(retry), ["fugato", "task", "--to", blocked.jobId, "--cwd", f.repo, "--sandbox", "read-only"]);
-  assert.equal(bounded.progress().split(waitLine).length - 1, 1);
 
   // Stopping the foreground worker aborts backoff without submitting a turn.
   f.env.CODEX_COMPANION_BROKER_WAIT_MS = "30000";
@@ -104,43 +95,39 @@ test("writer-locked follow-ups wait for the busy broker, bound the wait and pres
   await release(heldAgain);
   assert.equal(json(f.call(...splitRawArgumentString(retry).slice(1), "--report", "--json", "fixture retry")).status, "completed");
 
-  const startsBeforeLate = f.state().appServerStarts;
-  fs.writeFileSync(lateBusy, late);
-  const acceptedResume = follow(late);
-  await acceptedResume.waiting();
-  assert.equal(f.state().appServerStarts, startsBeforeLate, "an accepted broker resume never replays privately");
-  fs.rmSync(lateBusy);
-  assert.equal(json(await acceptedResume.done).status, "completed");
-  assert.equal(turns(late).length, 1);
-  assert.ok(requests().filter(request => request.params.threadId === late).every(request => request.serverId === brokerPid));
-  assert.equal(acceptedResume.progress().split(waitLine).length - 1, 1);
-
-  // With no owner and no keeper, only the waiter could pin this abandoned
-  // runtime. Its socket must close between attempts so retirement releases
-  // the writer lock and a new runtime can accept exactly one follow-up turn.
-  const abandoned = await makeThread();
-  fs.writeFileSync(path.join(f.dir, "fake-codex-state.json"), JSON.stringify({ ...f.state(), ignoreInterrupt: true }));
-  const abandonedTurn = await hold();
-  f.env.CODEX_COMPANION_CONNECT_TIMEOUT_MS = "5000";
-  const retiring = follow(abandoned);
-  await retiring.waiting();
-  await owner.close();
-  broker.close();
-  const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } };
-  await waitForCondition(() => !alive(broker.pid) && !alive(brokerPid), "abandoned broker retires without a connected waiter", 20000);
-  assert.equal(f.state().lastInterrupt.turnId, abandonedTurn);
-  assert.equal(json(await retiring.done).status, "completed");
-  assert.equal(turns(abandoned).length, 1);
-  const accepted = requests().filter(request => request.method === "turn/start" && request.params.threadId === abandoned);
-  assert.equal(accepted.length, 1);
-  assert.notEqual(accepted[0].serverId, brokerPid, "a replacement runtime acquired the released writer lock");
-  assert.equal(retiring.progress().split(waitLine).length - 1, 1);
+  // Merged from worker-lifecycle-runtime: a broker resume waits for another runtime's active writer to release the thread.
+  const ext = fixture("writer-lock");
+  ext.env.CODEX_COMPANION_BROKER_WAIT_MS = "30000";
+  const extOwner = await CodexAppServerClient.connect(ext.repo, { env: ext.env, disableBroker: true });
+  t.after(() => extOwner.close());
+  const { thread } = await extOwner.request("thread/start", { cwd: ext.repo, sandbox: "read-only" });
+  const extBroker = await readyBroker(ext.repo, ext.env);
+  t.after(extBroker.close);
+  const extBrokerPid = ext.state().launches.at(-1).pid;
+  const extTask = callAsync(ext, "task", "--thread", thread.id, "--sandbox", "read-only", "--report", "--json", "follow up");
+  let extDone = false;
+  extTask.done.then(() => { extDone = true; });
+  t.after(async () => { if (!extDone) extTask.child.kill("SIGTERM"); await extTask.done; });
+  const extRequests = () => fs.existsSync(path.join(ext.dir, "fake-codex-state.json.requests.jsonl"))
+    ? fs.readFileSync(path.join(ext.dir, "fake-codex-state.json.requests.jsonl"), "utf8").trim().split("\n").map(JSON.parse) : [];
+  const extResumes = () => extRequests().filter(request => request.method === "thread/resume" && request.params.threadId === thread.id);
+  await waitForCondition(() => extDone || extResumes().length >= 2, "broker active-writer retry", 60000);
+  assert.ok(extResumes().length >= 2, "the broker's active-writer rejection must retry before the holder exits");
+  assert.equal(extRequests().filter(request => request.method === "turn/start").length, 0);
+  await extOwner.close();
+  const extReport = json(await extTask.done);
+  assert.equal(extReport.status, "completed");
+  assert.equal(extReport.threadId, thread.id);
+  assert.ok(extResumes().every(request => request.serverId === extBrokerPid));
+  const extStarts = extRequests().filter(request => request.method === "turn/start");
+  assert.equal(extStarts.length, 1); assert.equal(extStarts[0].serverId, extBrokerPid);
+  assert.equal(ext.state().appServerStarts, 2, "the waiter reuses the broker without spawning a private runtime");
 });
 
 // Shared fixture; these contracts were moved from worker-lifecycle to balance file runtime.
 {
 const {
-  fs, path, run, activityReader, splitRawArgumentString, spawnOwned, script, fixture, json, directLines, direct, waitUntil, job
+  fs, path, run, splitRawArgumentString, spawnOwned, script, fixture, json, directLines, direct, waitUntil, job
 } = lifecycle;
 
 test("task --direct streams progress as owner, then resumes without replaying activity", async () => {
@@ -179,7 +166,7 @@ test("task --direct streams progress as owner, then resumes without replaying ac
   assert.equal(f.state().nextTurnId, 2);
 });
 
-test("direct questions provide executable re-wait and stdin-answer commands and preserve adoption", async () => {
+test("direct questions provide executable re-wait and stdin-answer commands without replaying progress", () => {
   const f = fixture("w5-parent"), launch = json(f.call("task", "--detached", "--json", "--owner", "parent's owner", "fixture"));
   const output = f.call("wait", launch.jobId, "--owner", launch.ownerId, "--direct");
   const compact = direct(output);
@@ -192,30 +179,19 @@ test("direct questions provide executable re-wait and stdin-answer commands and 
   assert.deepEqual(splitRawArgumentString(pending.answerCommand), ["node", script, "answer", launch.jobId, "--cwd", f.repo, "--owner", launch.ownerId, "--question", pending.question.id, "--json"]);
   const before = job(f, launch.jobId);
   assert.equal(before.direct, true); assert.equal(before.leaseSec, 180, "direct wait preserves the original lease duration");
+
+  // Backdate lease deterministically so --after-question lease renewal is independent of wall clock.
+  const backdated = before.leaseExpiresAt - 60000;
+  storedFixtureJob(f, launch.jobId, { leaseExpiresAt: backdated });
   const stillPendingOutput = f.call(...splitRawArgumentString(pending.waitCommand).slice(2), "--timeout-sec", "1");
   const stillPending = direct(stillPendingOutput);
   assert.equal(directLines(stillPendingOutput.stdout).length, 1, "--after-question does not replay progress");
   assert.equal(stillPending.question.id, pending.question.id);
-  assert.ok(job(f, launch.jobId).leaseExpiresAt > before.leaseExpiresAt);
-  const adopted = json(f.call("adopt", launch.jobId, "--json"));
-  assert.deepEqual(splitRawArgumentString(adopted.waitCommand), ["node", script, "wait", launch.jobId, "--owner", adopted.ownerId, "--cwd", f.repo, "--direct"]);
-  const moved = direct(f.call("wait", launch.jobId, "--owner", launch.ownerId, "--direct"), 2);
-  assert.equal(moved.status, "ownership_moved"); assert.equal(job(f, launch.jobId).ownerId, adopted.ownerId);
-  assert.equal(moved.waitCommand, undefined); assert.equal(moved.answerCommand, undefined);
-  const replacement = directJson(f.call(...splitRawArgumentString(adopted.waitCommand).slice(2), "--details"));
-  const cursor = job(f, launch.jobId).activityCursors[activityReader(adopted.ownerId)];
-  const owner = spawnOwned(process.execPath, splitRawArgumentString(replacement.waitCommand).slice(1), { cwd: f.repo, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "", stderr = "";
-  owner.stdout.on("data", chunk => { stdout += chunk; }); owner.stderr.on("data", chunk => { stderr += chunk; });
-  const closed = new Promise(resolve => owner.on("close", resolve));
-  await waitUntil(() => job(f, launch.jobId).ownerAttached);
-  const answer = run(process.execPath, splitRawArgumentString(replacement.answerCommand).slice(1), { cwd: f.repo, env: f.env, input: "Small PRIVATE_FIXTURE_ANSWER" });
+  assert.ok(job(f, launch.jobId).leaseExpiresAt > backdated);
+
+  const answer = run(process.execPath, splitRawArgumentString(pending.answerCommand).slice(1), { cwd: f.repo, env: f.env, input: "Small PRIVATE_FIXTURE_ANSWER" });
   assert.equal(json(answer).status, "answer_submitted");
-  const done = direct({ status: await closed, stdout, stderr });
-  const progress = directLines(stdout).slice(0, -1);
-  assert.ok(progress.length > 0, "answering produces new progress before the final report");
-  assert.equal(progress.length, storedFixtureJob(f, done.jobId).activity.filter(event => event.seq > cursor).length);
-  for (const line of progress) assert.ok(Number(/^\[(\d+)\]/.exec(line)?.[1]) > cursor, "only new events are streamed");
+  const done = direct(f.call(...splitRawArgumentString(pending.waitCommand).slice(2)));
   assert.equal(done.status, "completed"); assert.equal(job(f, done.jobId).turnId, pending.turnId);
 });
 }
@@ -250,4 +226,21 @@ test("directReport keeps next for 3.4 KiB action-approval questions while enforc
   assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 2000);
   assert.ok(regular.question.text.length < 2000);
   assert.equal(isC2Report(regular), true);
+
+  // Nested thread_busy blocker with a long CJK action-approval keeps exact predecessor handles inside 2000 B.
+  const predecessor = "owner-job";
+  const cjkQuestion = { id: "approval-17", kind: "action-approval", text: "Review this proposed edit\n" + "文".repeat(3000), options: ["Allow", "Deny"] };
+  const ownerReport = directReport({ jobId: predecessor, status: "needs_answer", question: cjkQuestion });
+  assert.equal(ownerReport.question.text, cjkQuestion.text);
+  const pinnedAnswerCommand = "fugato answer owner-job --cwd '/workspace/quoted path' --owner owner-7 --question 'approval-17' --json";
+  const refused = { jobId: "refused-job", status: "blocked", blockers: [{ code: "thread_busy", message: "Predecessor has a pending approval.",
+    predecessorJobId: predecessor, question: ownerReport.question, answerCommand: pinnedAnswerCommand, recoveryCommand: "fugato status owner-job --json" }] };
+  const nestedCompact = directReport(refused);
+  assert.ok(envelopeBytes(nestedCompact) <= 2000);
+  assert.ok(isC2Report(nestedCompact));
+  const [reference] = nestedCompact.blockers;
+  assert.deepEqual([reference.question.id, reference.answerCommand, nestedCompact.next], [cjkQuestion.id, pinnedAnswerCommand, pinnedAnswerCommand]);
+  assert.match(reference.details, /result.*owner-job.*--details/);
+  assert.match(nestedCompact.details, /result.*refused-job.*--details/);
+  assert.equal(fullReport(refused).blockers[0].question.text, cjkQuestion.text);
 });

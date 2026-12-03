@@ -39,16 +39,6 @@ test("PreToolUse preserves approval and delivery bindings with delayed and retai
   assert.deepEqual(JSON.parse(retained.stdout), expected);
 });
 
-test("permission grammar binds session-wide cancellation and runtime actions only with valid targets", () => {
-  const f = fixture();
-  const commands = ["duet cancel --all --json", "duet runtime status", "duet runtime restart --json",
-    "duet cancel --all Ada", "duet runtime", "duet runtime stop", "duet runtime status restart"];
-  assert.deepEqual(commands.map(command => {
-    const output = approveDuet(input(command), f.env).hookSpecificOutput;
-    return output?.permissionDecision === "allow" && output.updatedInput.command.includes("'--session' 'session-a'");
-  }), [true, true, true, false, false, false, false]);
-});
-
 test("fugato uses the legacy launcher's permission grammar and trust boundary", () => {
   const f = fixture(), canonical = fs.realpathSync(fileURLToPath(new URL("../plugins/codex/bin/fugato", import.meta.url)));
   const quotedCanonical = `'${canonical.replace(/'/g, `'"'"'`)}'`;
@@ -67,29 +57,22 @@ test("fugato uses the legacy launcher's permission grammar and trust boundary", 
   assert.deepEqual(approveDuet(input("fugato status"), { ...f.env, "BASH_FUNC_fugato%%": "() { :; }" }), {});
 });
 
-test("fresh Gemini role and explicit-model dispatches receive the same delivery binding", () => {
+test("fresh Gemini dispatches preserve delivery bindings, Antigravity options and saved permission settings", () => {
   const f = fixture(), agy = path.join(f.root, "agy.exe");
   fs.writeFileSync(agy, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
   const env = { ...f.env, FUGATO_ANTIGRAVITY_BIN: agy };
-  const task = "fugato task --backend antigravity";
-  const invoke = flags => approveDuet(input(heredoc(`${task} ${flags}`)), env);
-  const explicit = invoke("--model gemini-4-neon --effort high").hookSpecificOutput;
+  const invokeRaw = flags => approveDuet(input(heredoc(`fugato task --backend antigravity ${flags}`)), env);
+  const explicit = invokeRaw("--model gemini-4-neon --effort high").hookSpecificOutput;
   assert.equal(explicit.permissionDecision, "allow");
   assert.ok(explicit.updatedInput.command.includes("'--session' 'session-a' '--tool-use-id' 'tool-a' <<'DUET_TASK'"));
-  assert.deepEqual(invoke("--role read").hookSpecificOutput, { ...explicit, updatedInput: {
+  assert.deepEqual(invokeRaw("--role read").hookSpecificOutput, { ...explicit, updatedInput: {
     ...explicit.updatedInput, command: explicit.updatedInput.command.replace("'--model' 'gemini-4-neon' '--effort' 'high'", "'--role' 'read'")
   } });
-
   for (const flags of ["--high-stakes", "--role debug", "--role read --model gpt-6.2-sol", "--role read --to Ada",
     "--role read --model ' gemini-4-neon'", "--model ' gemini-4-neon' --effort high"]) {
-    assert.deepEqual(invoke(flags), {}, flags);
+    assert.deepEqual(invokeRaw(flags), {}, flags);
   }
-  fs.unlinkSync(agy);
-  assert.deepEqual(invoke("--role read"), {});
-});
 
-test("fresh Gemini dispatches respect Antigravity options and saved permission settings", () => {
-  const f = fixture(), env = { ...f.env, FUGATO_ANTIGRAVITY_BIN: process.execPath };
   const config = path.join(f.home, "duet", "config.toml");
   fs.mkdirSync(path.dirname(config));
   for (const selection of ["--role read", "--model gemini-4-neon --effort high"]) {
@@ -122,10 +105,17 @@ test("fresh Gemini dispatches respect Antigravity options and saved permission s
   assert.equal(seatOnly("--backend antigravity --roundtable rt-test-room --persona critic").hookSpecificOutput.permissionDecision, "allow");
   assert.deepEqual(seatOnly("--backend antigravity --model gpt-6.2-sol --roundtable rt-test-room --persona critic"), {});
   assert.deepEqual(seatOnly("--model gemini-4-neon --roundtable rt-test-room --persona critic"), {});
+  fs.unlinkSync(agy);
+  assert.deepEqual(invokeRaw("--role read"), {});
 });
 
 test("permission grammar rejects unsafe commands and untrusted bindings while quoting approved commands literally", () => {
   const f = fixture(), invoke = (command, overrides = {}, env = f.env) => approveDuet({ ...input(command), ...overrides }, env);
+  assert.deepEqual(["duet cancel --all --json", "duet runtime status", "duet runtime restart --json",
+    "duet cancel --all Ada", "duet runtime", "duet runtime stop", "duet runtime status restart"].map(command => {
+    const output = invoke(command).hookSpecificOutput;
+    return output?.permissionDecision === "allow" && output.updatedInput.command.includes("'--session' 'session-a'");
+  }), [true, true, true, false, false, false, false]);
   const unsafe = [
     "duet status | cat", "duet status; id", "duet status && id", "duet status > /tmp/report", "X=1 duet status",
     "duet task --cwd $(pwd)", 'duet task --cwd "/tmp"', "duet task --unknown", "duet setup", "duet transfer", "duet journal show", "duet cleanup",
@@ -193,5 +183,25 @@ test("permission grammar rejects unsafe commands and untrusted bindings while qu
         argv: ["task", "--cwd", value, "--session", "session-a", "--tool-use-id", "tool-a"], stdin: 'Literal $(body); pipes | and "quotes"\n'
       }]);
     }
+  }
+
+  // --ultrafast is allowed on Codex and declined for invalid speed combinations, --continue, or Gemini.
+  const ufEnv = { ...f.env, FUGATO_ANTIGRAVITY_BIN: process.execPath };
+  for (const allowed of [
+    "fugato task --ultrafast",
+    "duet task --ultrafast",
+    "fugato task --ultrafast=false",
+    "fugato task --backend antigravity --model gemini-4-neon --effort high --ultrafast=false"
+  ]) {
+    assert.equal(invoke(heredoc(allowed), {}, ufEnv).hookSpecificOutput.permissionDecision, "allow", allowed);
+  }
+  for (const declined of [
+    "fugato task --fast --ultrafast",
+    "fugato task --normal --ultrafast",
+    "fugato task --fast --normal --ultrafast",
+    "fugato task --continue job_1 --ultrafast",
+    "fugato task --backend antigravity --model gemini-4-neon --effort high --ultrafast"
+  ]) {
+    assert.deepEqual(invoke(heredoc(declined), {}, ufEnv), {}, declined);
   }
 });

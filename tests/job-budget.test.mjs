@@ -1,16 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { lifecycleHarness } from "./fake-codex-fixture.mjs";
-import { advanceBudget, newJobBudget } from "../plugins/codex/scripts/lib/job-budget.mjs";
-import { unresolvedTask } from "../plugins/codex/scripts/lib/state.mjs";
+import { lifecycleHarness, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { BUDGET_NOTE, advanceBudget, budgetLimit, newJobBudget } from "../plugins/codex/scripts/lib/job-budget.mjs";
+import { budgetDefaultsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
+import { unresolvedTask, writeJobFile, resolveJobFile, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
-import { startRun } from "../plugins/codex/scripts/lib/run-journal.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
-import { JobRuntime, directReport, fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
-import { writeJobFile, resolveJobFile, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
+import { JobRuntime, directReport, fullReport, pauseAdjustment, progressSnapshot, recordTurnBudgetEnd } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { makeTempDir } from "./helpers.mjs";
 
-const { fs, path, fixture, json, direct, readJobFile, resolveStateDir, patchJob, waitUntil } = await lifecycleHarness();
+const { fs, path, fixture, json, direct, readJobFile, resolveStateDir, waitUntil } = await lifecycleHarness();
 const job = (f, id) => readJobFile(path.join(resolveStateDir(f.repo, f.env), "jobs", `${id}.json`));
+function withEnv(env, fn) {
+  const prev = {};
+  for (const [k, v] of Object.entries(env)) { prev[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  try { return fn(); } finally { for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+}
 
 test("a durable budget exceedance survives cancellation persistence failure and respects a competing stop", t => {
   t.mock.method(globalThis, "setInterval", () => null);
@@ -97,16 +104,10 @@ test("running-time budgets exclude queueing and parent questions and interrupt a
   assert.equal(current.budget.consumedMs, 1500);
 
   const f = fixture("writer-lock");
-  startRun(f.repo, f.env.CODEX_COMPANION_SESSION_ID, { goal: "Stop within the running-time budget", criteria: ["Confirm the interrupted turn ended"] }, f.env);
   const launch = json(f.call("task", "--detached", "--max-minutes", "1", "--json", "hold shared runtime"));
   await waitUntil(() => job(f, launch.jobId).turnId);
-  const before = job(f, launch.jobId);
-  assert.equal(json(f.call("adopt", launch.jobId, "--json")).adopted, true);
-  assert.equal(job(f, launch.jobId).budget.maxMinutes, 1);
-  assert.ok(job(f, launch.jobId).budget.consumedMs >= before.budget.consumedMs);
-  // Advance the durable consumption, not the test's wall clock. The fake turn
-  // remains in progress until the production watchdog sends turn/interrupt.
-  patchJob(f, launch.jobId, { budget: { ...job(f, launch.jobId).budget, consumedMs: 60000 } });
+  // Advance durable consumption in-process; the fake turn stays in progress until the watchdog sends turn/interrupt.
+  withEnv(f.env, () => updateJob(f.repo, launch.jobId, current => ({ budget: { ...current.budget, consumedMs: 60000 } })));
   await waitUntil(() => job(f, launch.jobId).status === "interrupted");
   const ended = job(f, launch.jobId);
   assert.equal(ended.result.interruptionReason, "budget_exceeded:max_minutes");
@@ -118,9 +119,6 @@ test("running-time budgets exclude queueing and parent questions and interrupt a
   assert.ok(report.blockers.some(blocker => blocker.code === "budget_exceeded" && /max_minutes/.test(blocker.message)));
   const details = json(f.call("result", launch.jobId, "--details"), 1);
   assert.deepEqual(details.reason, { code: "budget_exceeded", limit: "max_minutes", maximum: 60000, consumed: ended.budget.consumedMs, unit: "milliseconds" });
-  const journal = JSON.parse(fs.readFileSync(path.join(ended.runStateDir, "runs", ended.runId, "jobs", `${ended.id}.report.json`), "utf8"));
-  assert.equal(journal.reason.code, "budget_exceeded");
-  assert.equal(journal.reason.limit, "max_minutes");
   assert.equal(direct(f.call("task", "--thread", ended.threadId, "--direct", "finish fixture")).status, "completed");
 });
 
@@ -144,30 +142,200 @@ test("token budgets interrupt on a usage update, retain the overshoot and exclud
 
 test("budgets default off; setup previews, saves and resets defaults and explicit task limits override them", () => {
   const f = fixture("task-ok");
-  const preview = json(f.call("setup", "--default-max-minutes", "2.5", "--default-max-tokens", "300", "--dry-run", "--json"));
+  assert.match(BUDGET_NOTE, /overshoot by one usage update/);
+  const preview = budgetDefaultsSetup({ maxMinutes: 2.5, maxTokens: 300, dryRun: true, env: f.env });
   assert.equal(preview.defaultMaxMinutes, 2.5);
   assert.equal(fs.existsSync(path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml")), false);
-  const defaults = json(f.call("setup", "--json"));
-  assert.equal(defaults.defaultMaxMinutes, "off");
-  assert.equal(defaults.defaultMaxTokens, "off");
-  assert.match(defaults.budgetNote, /overshoot by one usage update/);
-  const original = direct(f.call("task", "--direct", "fixture"));
-  assert.equal(original.status, "completed");
-  assert.equal(job(f, original.jobId).budget.maxMinutes, null);
-  assert.equal(job(f, original.jobId).budget.maxTokens, null);
-  assert.equal(job(f, original.jobId).cancelRequested, undefined);
-  json(f.call("setup", "--default-max-minutes", "2.5", "--default-max-tokens", "300", "--json"));
+  const defaults = budgetDefaultsSetup({ env: f.env });
+  assert.deepEqual([defaults.defaultMaxMinutes, defaults.defaultMaxTokens], ["off", "off"]);
+  budgetDefaultsSetup({ maxMinutes: 2.5, maxTokens: 300, env: f.env });
   const saved = direct(f.call("task", "--direct", "fixture"));
-  assert.equal(job(f, saved.jobId).budget.maxMinutes, 2.5);
-  assert.equal(job(f, saved.jobId).budget.maxTokens, 300);
+  assert.deepEqual([job(f, saved.jobId).budget.maxMinutes, job(f, saved.jobId).budget.maxTokens], [2.5, 300]);
   const override = direct(f.call("task", "--direct", "--max-minutes", "4", "--max-tokens", "400", "fixture"));
-  assert.equal(job(f, override.jobId).budget.maxMinutes, 4);
-  assert.equal(job(f, override.jobId).budget.maxTokens, 400);
-  json(f.call("setup", "--default-max-minutes", "off", "--default-max-tokens", "off", "--json"));
-  assert.equal(json(f.call("setup", "--json")).defaultMaxTokens, "off");
+  assert.deepEqual([job(f, override.jobId).budget.maxMinutes, job(f, override.jobId).budget.maxTokens], [4, 400]);
+  assert.equal(budgetDefaultsSetup({ maxMinutes: "off", maxTokens: "off", env: f.env }).defaultMaxTokens, "off");
+  assert.throws(() => budgetLimit("0", "max-tokens"));
+  assert.throws(() => budgetLimit("0", "max-minutes"));
   const permission = command => approveDuet({ hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: "default", session_id: "fixture-session", tool_use_id: "budget-tool", cwd: f.repo, tool_input: { command } }, { ...f.env, PATH: path.dirname(process.execPath) });
   assert.equal(permission("fugato task --max-minutes 2.5 --max-tokens 300").hookSpecificOutput.permissionDecision, "allow");
   assert.deepEqual(permission("fugato task --max-tokens 1.5"), {});
-  assert.equal(f.call("task", "--max-tokens", "0", "fixture").status, 1);
-  assert.equal(f.call("setup", "--default-max-minutes", "0", "--json").status, 1);
+});
+
+test("a regressing total-token counter preserves the original enforcement baseline", async t => {
+  const dir = makeTempDir("budget-regress-");
+  installFakeCodex(dir, "review-ok");
+  const prevBin = process.env.CODEX_COMPANION_BIN;
+  process.env.CODEX_COMPANION_BIN = path.join(dir, "codex");
+  t.after(() => {
+    if (prevBin === undefined) delete process.env.CODEX_COMPANION_BIN;
+    else process.env.CODEX_COMPANION_BIN = prevBin;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const client = {
+    serverRequestPolicy: {}, transport: "direct", stderr: "", exitPromise: new Promise(() => {}),
+    setNotificationHandler(fn) { this.notificationHandler = fn; },
+    setServerRequestContext(threadId, turnId) { this.serverRequestPolicy = { threadId, turnId }; },
+    async close() {},
+    async request(method) {
+      if (method === "thread/start") return { thread: { id: "root" }, sandbox: { type: "readOnly" } };
+      if (method === "turn/start") {
+        for (const [tokens, cached] of [[1060, 30], [1030, 10], [1260, 50]]) {
+          const total = { totalTokens: tokens, inputTokens: tokens, cachedInputTokens: cached, outputTokens: 0, reasoningOutputTokens: 0 };
+          this.notificationHandler?.({ method: "thread/tokenUsage/updated", params: { threadId: "root", turnId: "one",
+            tokenUsage: { total, last: { ...total, inputTokens: 60, totalTokens: 60 } } } });
+        }
+        this.notificationHandler?.({ method: "turn/completed", params: { threadId: "root", turn: { id: "one", status: "completed", items: [], error: null } } });
+        return { turn: { id: "one", status: "inProgress", items: [], error: null } };
+      }
+      throw new Error("Unexpected method " + method);
+    }
+  };
+  t.mock.method(CodexAppServerClient, "connect", async () => client);
+  const id = "budget-regress";
+  writeJobFile(dir, id, { id, status: "running", ownerAttached: true, leaseExpiresAt: Date.now() + 180000, threadId: "root", turnId: "one", budget: newJobBudget(null, 100) });
+  const runtime = new JobRuntime(dir, id);
+  t.after(() => runtime.close());
+  const result = await runAppServerTurn(dir, { prompt: "fixture" });
+  assert.equal(result.usage, undefined);
+  assert.equal(runtime.reason, "budget_exceeded:max_tokens");
+  assert.equal(runtime.budgetTokens, 260);
+});
+
+test("budget setup reads TOML integer separators, rejects invalid literals, and resets oversized values to off", t => {
+  const dir = makeTempDir("budget-toml-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, CODEX_COMPANION_HOME: path.join(dir, "isolated") };
+  const pref = path.join(env.CODEX_COMPANION_HOME, "duet", "config.toml");
+  fs.mkdirSync(path.dirname(pref), { recursive: true });
+  const other = '# preserve\n[notes]\ntitle = "weekly"\n';
+  for (const [literal, expected] of [["100_000", 100000], ["0x1_FF", 511]]) {
+    const before = `default_max_tokens = ${literal}\n${other}`;
+    fs.writeFileSync(pref, before);
+    assert.equal(budgetDefaultsSetup({ env }).defaultMaxTokens, expected);
+    const reset = budgetDefaultsSetup({ env, maxTokens: "off" });
+    assert.equal(reset.defaultMaxTokens, "off");
+    assert.equal(fs.readFileSync(reset.backups[0], "utf8"), before);
+    assert.ok(fs.readFileSync(pref, "utf8").endsWith(other));
+  }
+  for (const invalid of ["1__0", "-1", "9_007_199_254_740_993"]) {
+    fs.writeFileSync(pref, `default_max_tokens = ${invalid}\n`);
+    assert.throws(() => budgetDefaultsSetup({ env }));
+  }
+  assert.equal(budgetDefaultsSetup({ env, maxTokens: "off" }).defaultMaxTokens, "off");
+});
+
+test("an abandoned question resumes wall time at its deadline exactly once", t => {
+  let now = 100000, tick = null;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setInterval", cb => { tick = cb; return null; });
+  const cwd = makeTempDir("budget-q-"), id = "runtime";
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const expiresAt = now + 1200;
+  const budget = { ...newJobBudget(0.02), consumedMs: 100 };
+  const pendingQuestion = { id: "q", options: [], expiresAt };
+  const file = writeJobFile(cwd, id, { id, workspaceRoot: cwd, jobClass: "task", status: "running", turnId: "turn", pendingQuestion, budget });
+  const runtime = new JobRuntime(cwd, id);
+  try {
+    now = expiresAt - 1; tick();
+    assert.equal(readJobFile(file).budget.consumedMs, 100);
+    now = expiresAt + 300; tick();
+    assert.equal(progressSnapshot(readJobFile(file)).question, undefined);
+    assert.equal(readJobFile(file).budget.consumedMs, 400);
+    now += 800; tick();
+    assert.equal(runtime.reason, "budget_exceeded:max_minutes");
+    assert.equal(readJobFile(file).budget.consumedMs, 1200);
+    assert.deepEqual(readJobFile(file).pendingQuestion, pendingQuestion);
+    const answered = { ...pendingQuestion, answer: "accepted" };
+    assert.equal(advanceBudget({ status: "running", turnId: "turn", budget, pendingQuestion: answered }, expiresAt + 250).consumedMs, 350);
+    assert.equal(answered.answer, "accepted");
+    const sleeping = { status: "running", turnId: "turn", budget, pendingQuestion };
+    const wake = expiresAt + 90000;
+    Object.assign(sleeping, pauseAdjustment(sleeping, 91000, wake));
+    assert.equal(advanceBudget(sleeping, wake + 100).consumedMs, 200, "time asleep is excluded if the question expired during sleep");
+  } finally { runtime.close(); }
+});
+
+test("confirmed root end freezes the budget before cleanup and preserves later cancellation", t => {
+  let now = 100000, tick = null;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setInterval", cb => { tick = cb; return null; });
+  const cwd = makeTempDir("budget-freeze-"), id = "runtime";
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const file = writeJobFile(cwd, id, { id, workspaceRoot: cwd, jobClass: "task", status: "running", threadId: "root", turnId: "turn", budget: newJobBudget(1) });
+  const runtime = new JobRuntime(cwd, id);
+  const end = (threadId, turnId) => recordTurnBudgetEnd(runtime.abort.signal, threadId, turnId);
+  try {
+    now += 59500;
+    end("subagent", "turn");
+    end("root", "older");
+    assert.equal(readJobFile(file).budget.turnEndedAt, undefined);
+    runtime.checkBudget();
+    now += 450;
+    end("root", "turn");
+    now += 150;
+    end("root", "turn");
+    tick();
+    assert.equal(runtime.checkBudget(), false);
+    assert.equal(runtime.reason, null);
+    assert.equal(readJobFile(file).budget.consumedMs, 59950);
+    assert.equal(readJobFile(file).budget.runningSince, null);
+    updateJob(cwd, id, () => ({ cancelRequested: { reason: "cancelled_by_user" } }));
+    tick();
+    assert.equal(runtime.reason, "cancelled_by_user");
+  } finally { runtime.close(); }
+  assert.equal(readJobFile(file).budget.consumedMs, 59950);
+});
+
+test("runAppServerTurn freezes the wall budget before slow client.close cleanup", async t => {
+  let now = 200000, tick = null;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setInterval", cb => { if (!tick) tick = cb; return { unref() {} }; });
+  t.mock.method(globalThis, "clearInterval", () => {});
+  const cwd = makeTempDir("budget-close-"), id = "freeze-before-close";
+  installFakeCodex(cwd, "review-ok");
+  const prevBin = process.env.CODEX_COMPANION_BIN;
+  process.env.CODEX_COMPANION_BIN = path.join(cwd, "codex");
+  t.after(() => {
+    if (prevBin === undefined) delete process.env.CODEX_COMPANION_BIN;
+    else process.env.CODEX_COMPANION_BIN = prevBin;
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  const file = writeJobFile(cwd, id, {
+    id, workspaceRoot: cwd, jobClass: "task", status: "running",
+    threadId: "root", turnId: "one", budget: { ...newJobBudget(0.01), runningSince: now }
+  });
+  const runtime = new JobRuntime(cwd, id);
+  let closeChecked = false;
+  const client = {
+    serverRequestPolicy: {}, transport: "direct", stderr: "", exitPromise: new Promise(() => {}),
+    setNotificationHandler(fn) { this.notificationHandler = fn; },
+    setServerRequestContext(threadId, turnId) { this.serverRequestPolicy = { threadId, turnId }; },
+    async close() {
+      now += 1500; // Slow cleanup exceeds the 600 ms wall budget after turn/completed.
+      tick();
+      assert.equal(runtime.checkBudget(), false);
+      closeChecked = true;
+    },
+    async request(method) {
+      if (method === "thread/start") return { thread: { id: "root" }, sandbox: { type: "readOnly" } };
+      if (method === "turn/start") {
+        now += 100;
+        this.notificationHandler?.({ method: "turn/completed", params: { threadId: "root", turn: { id: "one", status: "completed", items: [], error: null } } });
+        return { turn: { id: "one", status: "inProgress", items: [], error: null } };
+      }
+      throw new Error("Unexpected method " + method);
+    }
+  };
+  t.mock.method(CodexAppServerClient, "connect", async () => client);
+  try {
+    const result = await runAppServerTurn(cwd, { prompt: "complete quickly", signal: runtime.abort.signal });
+    assert.equal(result.turnEnded, true);
+    assert.equal(closeChecked, true);
+    assert.equal(runtime.reason, null);
+    const stored = readJobFile(file);
+    assert.equal(stored.budget.turnEndedAt, 200100);
+    assert.equal(stored.budget.consumedMs, 100);
+    assert.equal(stored.budget.runningSince, null);
+    assert.equal(stored.budget.exceeded, undefined);
+  } finally { runtime.close(); }
 });

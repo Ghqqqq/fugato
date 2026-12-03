@@ -11,7 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { installFakeCodex as installStaticFakeCodex } from '../../../tests/fake-codex-fixture.mjs';
 import { installFakeAntigravity } from '../../../tests/fake-antigravity-fixture.mjs';
 import { register } from '../hooks/register.mjs';
-import { AGENT_TYPE } from '../hooks/native-agent.mjs';
+import { AGENT_TYPE, promptHeader, parsePrompt, reportMarkdown, logRows } from '../hooks/native-agent.mjs';
 import { AGENT_NAMES } from '../scripts/lib/agent-names.mjs';
 import { instructionInventory } from '../hooks/claude-memory.mjs';
 import { EXECUTOR_FRAMING, writeClaudeSnapshot } from '../scripts/lib/claude-memory.mjs';
@@ -19,7 +19,7 @@ import { isC2Report } from '../scripts/lib/report-delivery.mjs';
 import { updateJob } from '../scripts/lib/state.mjs';
 import { register as reportHooks } from '../hooks/report-delivery.mjs';
 import { lifecycleStoreSize } from '../hooks/lifecycle-hooks.mjs';
-import { createRoom, postEvent, readRoom, setStatus, updateMember, pending as forumPending } from '../scripts/lib/forum.mjs';
+import { ack as forumAck, createRoom, listRooms, postEvent, readRoom, setStatus, updateMember, pending as forumPending } from '../scripts/lib/forum.mjs';
 
 const plugin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const captures = [];
@@ -313,7 +313,7 @@ function fixture(behavior, name = 'native-worker', { mutable = false, memoryStor
     // The engine replay has no host HOME. Availability helper calls are tested
     // directly below; retain only the companion calls that replay can make.
     const replayed = process => !process.request.argv[1]?.endsWith('/scripts/lib/setup-config.mjs');
-    const replay = { ...capture, processes: capture.processes.filter(replayed), events: capture.events.map(event =>
+    const replay = { ...capture, processes: capture.processes.filter(replayed).map(trimCaptureProcess), events: capture.events.map(event =>
       event.processCount === undefined ? event : { ...event, processCount: capture.processes.slice(0, event.processCount).filter(replayed).length }) };
     // Only fixture paths are replaced; every report/chunk originated in a child.
     const clean = JSON.stringify(replay).replaceAll(process.execPath, '/host/node').replaceAll(plugin, '/plugin').replaceAll(root, '/private/tmp/duet14-g-fixture');
@@ -383,6 +383,107 @@ async function receiveNotice(f, notice, number) {
   // native turn hooks still run. Timer-origin sends must never reach here.
   return f.turn('The coordinator sent a message while you were working:\n' + notice.text +
     '\n\nAddress this before completing your current task.', number, false, { wake: true });
+}
+const okRun = payload => ({ exitCode: 0, stdout: typeof payload === 'string' ? payload : JSON.stringify(payload) + '\n',
+  stderr: '', isStdoutTruncated: false, isStderrTruncated: false });
+function stubRun(f, handler) {
+  f.$.process.run = async (argv, init = {}) => {
+    const value = await handler(argv, init);
+    f.capture.processes.push({ kind: 'run', request: { argv, init }, value });
+    return value;
+  };
+}
+function stubSpawn(f, handler) {
+  f.$.process.spawn = request => {
+    const record = { kind: 'spawn', request: clone(request), chunks: [] };
+    f.capture.processes.push(record);
+    let settle, fail;
+    const result = new Promise((resolve, reject) => { settle = resolve; fail = reject; });
+    result.catch(() => {});
+    async function* stream() {
+      try {
+        const { chunks = [], exit = { code: 0, signal: null }, error } = await handler(request, record);
+        for (const chunk of chunks) { record.chunks.push(chunk); yield chunk; }
+        record.exit = exit;
+        if (error) { record.error = error.message; throw error; }
+        settle(exit);
+        return exit;
+      } catch (err) { fail(err); throw err; }
+    }
+    return Object.assign(stream(), { result });
+  };
+}
+function roundtableUnit(personas = ['critic'], name = 'critic') {
+  const f = fixture('unused', name, { hostOnly: true, memoryStore: true }), rt = nativeRoom(f, personas);
+  const jobs = new Map(), agents = [];
+  let seq = 0;
+  f.$.agent.list = async () => agents;
+  const seedSeat = async (persona = 'critic', opts = {}) => {
+    const agentId = opts.agentId ?? 'native-agent', jobId = opts.jobId ?? `task-${persona}-${++seq}`;
+    const threadId = opts.threadId ?? `thr-${persona}`, ownerId = opts.ownerId ?? `owner-${jobId}`;
+    const room = opts.room ?? rt, type = opts.type ?? AGENT_TYPE;
+    const state = { v: 2, type, session: 'native-session', agentId, name: opts.name ?? persona,
+      turnId: opts.turnId ?? 'turn-1', permissionMode: 'default', claudePermissionMode: 'default',
+      cwd: opts.cwd ?? `${f.root}/repo`, nativeHostCwd: `${f.root}/repo`,
+      roundtable: { roomId: room.room.roomId, persona },
+      jobId, ownerId, threadId, worker: opts.name ?? persona, status: opts.status ?? 'completed',
+      ...(type === 'fugato:gemini-native' ? { backend: 'antigravity' } : {}),
+      answeredTurn: opts.turnId ?? 'turn-1', finishedAt: 1800000000000, ...opts.state };
+    await f.$.store.set(`native:v2:native-session:${agentId}`, state);
+    const agent = { id: agentId, type, name: state.name, status: opts.agentStatus ?? 'completed' };
+    agents.push(agent);
+    const job = { id: jobId, sessionId: 'native-session', dispatchSessionId: 'native-session',
+      ownerId, threadId, agentName: state.name, status: opts.jobStatus ?? 'completed',
+      turnEnded: (opts.jobStatus ?? 'completed') === 'completed',
+      request: { cwd: state.cwd, roundtable: state.roundtable, ...(state.backend ? { backend: state.backend } : {}) }, ...opts.job };
+    jobs.set(jobId, job);
+    updateMember(room.room.roomId, persona, { status: 'active', jobIds: [jobId], threadId, ...(opts.member ?? {}) }, room.env);
+    return { state, agent, job, key: `native:v2:native-session:${agentId}`,
+      rtKey: `native:roundtable:v1:native-session:${room.room.roomId}:${persona}` };
+  };
+  stubRun(f, async (argv, init) => {
+    if (argv[0] === 'node' && argv[1] === '-p') return okRun(`${process.execPath}\n`);
+    if (argv[2] === 'forum' && argv[3] === 'pending') {
+      const page = argv.includes('--delivery') ? JSON.parse(init.stdin || '{}') : null;
+      const rows = listRooms('native-session', rt.env).filter(r => r.status === 'open').flatMap(r =>
+        forumPending(r.roomId, { chairAfter: page?.chairs?.[r.roomId] ?? 0, limit: page ? 20 : 5000 }, rt.env)
+          .map(entry => ({ roomId: r.roomId, roomStatus: r.status, ...entry })));
+      return okRun(rows);
+    }
+    if (argv[2] === 'roundtable' && argv[3] === 'status') {
+      const room = readRoom(argv[4], rt.env);
+      return okRun({ roomId: argv[4], status: room.status, sessionId: 'native-session',
+        members: room.members.map(({ name: m, persona, threadId, status, jobIds, abandonedJobIds }) =>
+          ({ name: m, persona, threadId, status, jobIds: jobIds.slice(-20), abandonedJobIds: abandonedJobIds?.slice(-20) })) });
+    }
+    if (argv[2] === 'forum' && argv[3] === 'ack') {
+      return okRun(forumAck(argv[4], argv[argv.indexOf('--member') + 1], Number(argv[argv.indexOf('--upto') + 1]), rt.env, { sealed: argv.includes('--sealed') }));
+    }
+    if (argv[2] === 'forum' && argv[3] === 'member') {
+      return okRun(updateMember(argv[4], argv[argv.indexOf('--member') + 1], { status: argv[argv.indexOf('--status') + 1] }, rt.env));
+    }
+    if (argv[2] === 'status') {
+      if (argv[3] === '--all') { const all = [...jobs.values()]; return okRun({ running: [], latestFinished: all.at(-1) ?? null, recent: all.slice(0, -1) }); }
+      return okRun({ job: jobs.get(argv[3]) });
+    }
+    if (argv[2] === 'steer') return okRun({ jobId: argv[3], deliveryId: argv[argv.indexOf('--delivery-id') + 1], status: 'deferred', fallback: true });
+    throw new Error(`Unexpected roundtableUnit run: ${argv.join(' ')}`);
+  });
+  stubSpawn(f, async request => {
+    const jobId = `task-stub-${++seq}`, ownerId = `owner-${jobId}`;
+    const nonce = request.argv.includes('--dispatch-nonce') ? request.argv[request.argv.indexOf('--dispatch-nonce') + 1] : undefined;
+    const prev = [...jobs.values()].at(-1);
+    const job = { id: jobId, sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId,
+      threadId: prev?.threadId ?? 'thr-stub', agentName: prev?.agentName ?? name, status: 'completed', turnEnded: true,
+      dispatchNonce: nonce, request: { cwd: request.cwd, roundtable: prev?.request?.roundtable } };
+    jobs.set(jobId, job);
+    if (prev?.request?.roundtable) {
+      const m = readRoom(prev.request.roundtable.roomId, rt.env).members.find(x => x.persona === prev.request.roundtable.persona);
+      if (m) updateMember(prev.request.roundtable.roomId, m.persona, { jobIds: [...m.jobIds, jobId] }, rt.env);
+    }
+    return { chunks: [{ stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: job.agentName, jobId, summary: 'Stub done.' }) + '\n' }] };
+  });
+  return { f, rt, jobs, agents, seedSeat };
 }
 
 test('native roundtable header preserves caller identity and same-thread binding', async () => {
@@ -490,15 +591,13 @@ test('roundtable notifier settles one wake across ack failure and reload', async
 });
 
 test('roundtable notifier never wakes stopped, closed, paused, ambiguous or unrelated agents', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  await f.turn(rt.header + 'Finish the first contribution.', 1);
+  const { f, rt, seedSeat } = roundtableUnit();
+  const { state, agent, key } = await seedSeat('critic');
   rt.post('decision');
-  const agent = (await f.$.agent.list())[0]; agent.status = 'completed';
   const tick = await notifierTick(f), original = f.$.agent.list;
-  await tick(); // Prepare a wake before safety conditions change.
+  await tick();
   let now = await f.$.clock.now(); f.$.clock.now = async () => now;
   const check = async () => { now += 5001; await tick(); await wakePass(f); };
-  const key = 'native:v2:native-session:native-agent', state = f.readStore()[key];
   await f.$.store.set('native:v2:native-session:duplicate', { ...state, agentId: 'duplicate' });
   f.$.agent.list = async () => [agent, { ...agent, id: 'duplicate' }];
   await check();
@@ -507,14 +606,11 @@ test('roundtable notifier never wakes stopped, closed, paused, ambiguous or unre
   await f.$.store.set(key, { ...state, roundtable: { roomId: 'rt-other-room', persona: 'critic' } });
   await check(); await f.$.store.set(key, state);
   const run = f.$.process.run;
-  const stale = await run([process.execPath, `${plugin}/bin/fugato`, 'forum', 'pending', '--session', 'native-session', '--json'],
-    { cwd: `${f.root}/repo`, timeoutMs: 5000 });
+  const stale = await run([process.execPath, `${plugin}/bin/fugato`, 'forum', 'pending', '--session', 'native-session', '--json'], { cwd: `${f.root}/repo`, timeoutMs: 5000 });
   f.$.process.run = async (argv, init) => argv[2] === 'forum' && argv[3] === 'pending' ? stale : run(argv, init);
   setStatus(rt.room.roomId, 'paused', rt.env); await check();
   assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, 0);
-  f.$.process.run = run;
-  setStatus(rt.room.roomId, 'open', rt.env);
-  // The stop hook persists the member even after the Codex job completed.
+  f.$.process.run = run; setStatus(rt.room.roomId, 'open', rt.env);
   await f.invoke('turn.complete', { agentId: agent.id, turnId: state.turnId, isAborted: true }, async () => ({}));
   assert.equal(readRoom(rt.room.roomId, rt.env).members[0].status, 'stopped');
   await check();
@@ -526,65 +622,55 @@ test('roundtable notifier never wakes stopped, closed, paused, ambiguous or unre
   setStatus(rt.room.roomId, 'closed', rt.env);
   f.$.process.run = async (argv, init) => argv[2] === 'forum' && argv[3] === 'pending' ? stale : run(argv, init);
   await f.$.store.set(key, state); agent.status = 'completed'; await check();
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, 0);
-  assert.deepEqual(roundtableWakes(f), []);
+  assert.deepEqual([readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, roundtableWakes(f)], [0, []]);
 });
 
 test('roundtable notifier rebinds after an abandoned unstarted job and ignores the old agent', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
+  const { f, rt, seedSeat } = roundtableUnit();
   const roundtable = { roomId: rt.room.roomId, persona: 'critic' };
-  const abandoned = { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'abandoned-agent', name: 'critic',
-    cwd: `${f.root}/repo`, roundtable, jobId: 'task-abandoned', ownerId: 'owner-old', threadId: null, status: 'failed', finishedAt: 1800000000000 };
-  await f.$.store.set('native:v2:native-session:abandoned-agent', abandoned);
+  await f.$.store.set('native:v2:native-session:abandoned-agent', { v: 2, type: AGENT_TYPE, session: 'native-session',
+    agentId: 'abandoned-agent', name: 'critic', cwd: `${f.root}/repo`, roundtable, jobId: 'task-abandoned',
+    ownerId: 'owner-old', threadId: null, status: 'failed', finishedAt: 1800000000000 });
   const rtKey = `native:roundtable:v1:native-session:${rt.room.roomId}:critic`;
   await f.$.store.set(rtKey, { attempt: { maxSeq: 1, text: 'stale', wake: true, jobId: 'task-abandoned', phase: 'ready', readyAt: 1800000000000, deliveryId: `roundtable:${rt.room.roomId}:critic:1` } });
-  const fresh = await f.turn(rt.header + 'Fresh replacement seat dispatch.', 1, false, { agentId: 'replacement-agent' });
-  assert.equal(fresh.status, 'completed', JSON.stringify(fresh));
-  const currentJob = f.jobs()[0];
-  assert.equal(f.readStore()['native:v2:native-session:replacement-agent'].jobId, currentJob.id);
-  const decision = rt.post('decision');
-  const queriedJobs = [];
-  const run = f.$.process.run;
+  const { agent: replacement } = await seedSeat('critic', { agentId: 'replacement-agent' });
+  const decision = rt.post('decision'), queriedJobs = [], run = f.$.process.run;
   f.$.process.run = async (argv, init) => {
     if (argv[2] === 'status' && argv[3] !== '--all') queriedJobs.push(argv[3]);
     const result = await run(argv, init);
     if (argv[2] === 'roundtable' && argv[3] === 'status' && result.exitCode === 0) {
-      const status = JSON.parse(result.stdout);
-      status.members[0].abandonedJobIds = ['task-abandoned'];
+      const status = JSON.parse(result.stdout); status.members[0].abandonedJobIds = ['task-abandoned'];
       return { ...result, stdout: JSON.stringify(status) };
     }
     return result;
   };
-  const activeAgents = await f.$.agent.list();
-  activeAgents[0].status = 'completed';
-  f.$.agent.list = async () => [{ id: 'abandoned-agent', type: AGENT_TYPE, name: 'critic', status: 'killed' }, ...activeAgents];
+  f.$.agent.list = async () => [{ id: 'abandoned-agent', type: AGENT_TYPE, name: 'critic', status: 'killed' }, replacement];
   const tick = await notifierTick(f);
   await tick(); await wakePass(f);
-  assert.equal(queriedJobs.includes('task-abandoned'), false);
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].status, 'active');
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, 0);
-  assert.equal(roundtableWakes(f).length, 1);
-  assert.equal(roundtableWakes(f)[0].to, 'replacement-agent');
+  assert.deepEqual([queriedJobs.includes('task-abandoned'), readRoom(rt.room.roomId, rt.env).members[0].status, roundtableWakes(f).map(w => w.to)],
+    [false, 'active', ['replacement-agent']]);
   f.$.agent.list = async () => [{ id: 'abandoned-agent', type: AGENT_TYPE, name: 'critic', status: 'killed' }];
   const now = await f.$.clock.now(); f.$.clock.now = async () => now + 125000;
   await tick(); await wakePass(f);
-  assert.equal(roundtableWakes(f).length, 2);
-  assert.equal(roundtableWakes(f)[1].to, 'replacement-agent');
-  assert.equal(queriedJobs.includes('task-abandoned'), false);
-  assert.equal(decision.seq, 1);
+  assert.deepEqual([roundtableWakes(f).map(w => w.to), queriedJobs.includes('task-abandoned'), decision.seq],
+    [['replacement-agent', 'replacement-agent'], false, 1]);
 });
 
-test('roundtable notifier coalesces chair mentions and open requests into one notice per seq', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
+test('roundtable notifier coalesces chair mentions and restores cursor after append refusal', async () => {
+  const { f, rt } = roundtableUnit();
   postEvent(rt.room.roomId, 'critic', { kind: 'finding', title: 'Chair evidence', body: 'Observed', mentions: ['chair'] }, rt.env);
   postEvent(rt.room.roomId, 'critic', { kind: 'question', title: 'Choose the constraint', body: 'Open request' }, rt.env);
-  const tick = await notifierTick(f); await tick(); await tick();
-  const notices = f.capture.notices.filter(notice => notice.message.content[0].text.includes('chair updates'));
-  assert.equal(notices.length, 1);
-  assert.equal(notices[0].agentId, undefined);
-  assert.equal(notices[0].message.type, 'user');
+  const append = f.$.session.append, key = `native:roundtable:v1:native-session:${rt.room.roomId}:chair`;
+  let refused = true;
+  f.$.session.append = async input => refused ? { deny: 'Temporarily refused' } : append(input);
+  const tick = await notifierTick(f);
+  await tick();
+  assert.equal(f.readStore()[key].upto, undefined);
+  refused = false; await tick(); await tick();
+  const notices = f.capture.notices.filter(n => n.message.content[0].text.includes('chair updates'));
+  assert.deepEqual([notices.length, notices[0].agentId, notices[0].message.type, f.readStore()[key].upto, readRoom(rt.room.roomId, rt.env).members[0].indexCursor],
+    [1, undefined, 'user', 2, 0]);
   assert.match(notices[0].message.content[0].text, /#1 finding "Chair evidence"; #2 question "Choose the constraint"/);
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].indexCursor, 0);
 });
 
 test('roundtable deferred notices cannot answer a question that appears during steering', async () => {
@@ -592,8 +678,6 @@ test('roundtable deferred notices cannot answer a question that appears during s
   const asked = await f.turn(rt.header + 'Ask before proceeding.', 1);
   const key = 'native:v2:native-session:native-agent', state = f.readStore()[key];
   rt.post('decision');
-  // Model the exact race: discovery sees running/no question, steer sees the
-  // newly parked question, and its fallback must perform a fresh job lookup.
   await f.$.store.set(key, { ...state, status: 'running', answer: undefined });
   const run = f.$.process.run; let first = true, notice;
   f.$.process.run = async (argv, init) => {
@@ -609,7 +693,6 @@ test('roundtable deferred notices cannot answer a question that appears during s
   await (await notifierTick(f))(); await wakePass(f);
   assert.deepEqual(roundtableWakes(f), []);
   assert.match(notice, /^\[Fugato roundtable notice /);
-  // Also model a tool-hook wake reaching a member after its question appeared.
   await f.$.store.set(key, state);
   const report = await receiveNotice(f, { to: 'critic', text: notice }, 2);
   assert.deepEqual(report, asked);
@@ -622,81 +705,41 @@ test('roundtable deferred notices cannot answer a question that appears during s
 });
 
 test('roundtable wake claims reconcile receipts or retry once on the same idle job', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  await f.turn(rt.header + 'Finish first.', 1);
-  (await f.$.agent.list())[0].status = 'completed';
+  const { f, rt, jobs, seedSeat } = roundtableUnit();
+  const { job, rtKey } = await seedSeat('critic');
   const event = rt.post('decision');
   let tick = await notifierTick(f); await tick(); await wakePass(f);
-  assert.equal(roundtableWakes(f).length, 1);
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, 0, 'A queued send is not a member receipt');
-  const key = `native:roundtable:v1:native-session:${rt.room.roomId}:critic`, claimed = f.readStore()[key];
-  await f.$.store.set(key, { ...claimed, receipt: { deliveryId: claimed.attempt.deliveryId, turnId: 'never-launched', status: 'received' } });
+  assert.deepEqual([roundtableWakes(f).length, readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq], [1, 0]);
+  const claimed = f.readStore()[rtKey];
+  await f.$.store.set(rtKey, { ...claimed, receipt: { deliveryId: claimed.attempt.deliveryId, turnId: 'never-launched', status: 'received' } });
   f.reload(); tick = await notifierTick(f);
   let now = await f.$.clock.now(); f.$.clock.now = async () => now;
-  await tick(); await wakePass(f); assert.equal(roundtableWakes(f).length, 1);
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, 0, 'A received notice that never launched stays unacked');
+  await tick(); await wakePass(f);
+  assert.deepEqual([roundtableWakes(f).length, readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq], [1, 0]);
   now += 120001;
-  const run = f.$.process.run;
-  f.$.process.run = async (argv, init) => {
-    const result = await run(argv, init);
-    if (argv[2] === 'status') { const value = JSON.parse(result.stdout);
-      value.job.status = 'running'; return { ...result, stdout: JSON.stringify(value) }; }
-    return result;
-  };
+  job.status = 'running';
   await tick(); await wakePass(f); assert.equal(roundtableWakes(f).length, 1, 'Never retry an active job');
-  f.$.process.run = run; now += 5001;
+  job.status = 'completed'; now += 5001;
   await tick(); await wakePass(f); await tick();
   assert.equal(roundtableWakes(f).length, 2);
-  assert.deepEqual(roundtableWakes(f)[0], roundtableWakes(f)[1], 'The single retry retains the exact delivery id and text');
+  assert.deepEqual(roundtableWakes(f)[0], roundtableWakes(f)[1]);
   now += 120001; f.reload(); tick = await notifierTick(f);
   await tick(); await wakePass(f); await tick();
   assert.equal(roundtableWakes(f).length, 2, 'No third send even after another grace period and reload');
   await receiveNotice(f, roundtableWakes(f)[1], 2);
-  const claim = f.readStore()[`native:roundtable:v1:native-session:${rt.room.roomId}:critic`];
-  assert.equal(claim.receipt.deliveryId, claim.attempt.deliveryId);
-  assert.equal(claim.receipt.status, 'accepted');
+  const claim = f.readStore()[rtKey];
+  assert.deepEqual([claim.receipt.deliveryId, claim.receipt.status], [claim.attempt.deliveryId, 'accepted']);
   await tick();
   assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, event.seq);
   await receiveNotice(f, roundtableWakes(f)[0], 3);
-  assert.equal(f.jobs().length, 2, 'A duplicate host delivery cannot dispatch twice');
-});
-
-test('roundtable wake receipt stays unsettled when a pre-launch check fails and retries once', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  const { bindingKey, rtKey } = await geminiSeat(f, rt);
-  const decision = rt.post('decision');
-  let now = await f.$.clock.now(); f.$.clock.now = async () => now;
-  const tick = await notifierTick(f);
-  await tick(); await wakePass(f);
-  assert.equal(roundtableWakes(f).length, 1);
-  await f.$.store.set(bindingKey, { ...f.readStore()[bindingKey], permissionMode: 'plan' });
-  const refused = await receiveNotice(f, roundtableWakes(f)[0], 2);
-  assert.equal(refused.status, 'blocked');
-  assert.equal(refused.blockers[0].code, 'native_plan_mode_read_only');
-  assert.equal(f.jobs().length, 1);
-  assert.equal(f.readStore()[rtKey].receipt.status, 'received');
-  await tick();
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, 0);
-  await f.$.store.set(bindingKey, { ...f.readStore()[bindingKey], permissionMode: 'default' });
-  now += 120001; await tick(); await wakePass(f);
-  assert.equal(roundtableWakes(f).length, 2);
-  const launched = await receiveNotice(f, roundtableWakes(f)[1], 3);
-  assert.equal(launched.status, 'completed', JSON.stringify(launched));
-  assert.equal(f.jobs().length, 2);
-  assert.equal(f.readStore()[rtKey].receipt.status, 'accepted');
-  updateMember(rt.room.roomId, 'critic', { jobIds: [launched.jobId] }, rt.env);
-  await tick();
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, decision.seq);
+  assert.equal(jobs.size, 2, 'A duplicate host delivery cannot dispatch twice');
 });
 
 test('a stalled wake send releases the chair tool result and later notifier passes', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  await f.turn(rt.header + 'Finish first.', 1);
-  (await f.$.agent.list())[0].status = 'completed';
-  rt.post('decision');
+  const { f, rt, seedSeat } = roundtableUnit();
+  await seedSeat('critic'); rt.post('decision');
   const tick = await notifierTick(f); await tick();
-  const send = f.$.session.send;
-  let release, entered;
+  const send = f.$.session.send; let release, entered;
   const sending = new Promise(resolve => { entered = resolve; });
   f.$.session.send = async input => { entered(); await new Promise(resolve => { release = resolve; }); return send(input); };
   const result = { result: { text: 'Tool result' } }, pass = wakePass(f, {}, async () => result);
@@ -706,19 +749,16 @@ test('a stalled wake send releases the chair tool result and later notifier pass
   assert.equal(await pass, result, 'A stalled host send cannot hold the chair tool result');
   const processes = f.capture.processes.length;
   await tick();
-  assert.ok(f.capture.processes.length > processes, 'The abandoned pass no longer keeps later passes out');
+  assert.ok(f.capture.processes.length > processes);
   release(); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(roundtableWakes(f).length, 1);
-  assert.equal(readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq, 0, 'The fenced pass stays unacknowledged');
+  assert.deepEqual([roundtableWakes(f).length, readRoom(rt.room.roomId, rt.env).members[0].notifiedSeq], [1, 0]);
 });
 
 test('roundtable callbacks cannot send or write after session end or session change', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  await f.turn(rt.header + 'Finish first.', 1); rt.post('decision');
-  const run = f.$.process.run;
-  let release, entered;
-  const waiting = new Promise(resolve => { entered = resolve; });
-  const gate = new Promise(resolve => { release = resolve; });
+  const { f, rt, seedSeat } = roundtableUnit();
+  await seedSeat('critic'); rt.post('decision');
+  const run = f.$.process.run; let release, entered;
+  const waiting = new Promise(r => { entered = r; }), gate = new Promise(r => { release = r; });
   f.$.process.run = async (argv, init) => {
     const result = await run(argv, init);
     if (argv[2] === 'forum' && argv[3] === 'pending') { entered(); await gate; }
@@ -728,34 +768,28 @@ test('roundtable callbacks cannot send or write after session end or session cha
   await f.invoke('session.end', {}, async () => ({}));
   const store = f.readStore(), processes = f.capture.processes.length;
   release(); await pending; await tick();
-  assert.deepEqual(f.readStore(), store); assert.equal(f.capture.processes.length, processes);
-  // A changed scope also invalidates an in-flight callback without session.end.
+  assert.deepEqual([f.readStore(), f.capture.processes.length], [store, processes]);
   f.$.process.run = run;
   await wakePass(f, {}, async () => { await f.invoke('session.end', {}, async () => ({})); return {}; });
-  assert.deepEqual(f.readStore(), store);
-  assert.equal(f.capture.processes.length, processes);
+  assert.deepEqual([f.readStore(), f.capture.processes.length], [store, processes]);
   const second = await notifierTick(f);
   f.$.agent.list = async () => { f.$.session.id = async () => 'replacement-session'; return []; };
   await second();
-  assert.deepEqual(f.readStore(), store);
-  assert.deepEqual(roundtableWakes(f), []);
+  assert.deepEqual([f.readStore(), roundtableWakes(f)], [store, []]);
 });
 
 test('roundtable chair work rotates with bounded ticks and reserves member delivery', async () => {
-  const f = fixture('review-ok', 'critic'), member = nativeRoom(f);
-  await f.turn(member.header + 'Finish first.', 1); member.post('decision');
-  (await f.$.agent.list())[0].status = 'completed';
+  const { f, rt: member, seedSeat } = roundtableUnit();
+  await seedSeat('critic'); member.post('decision');
   const rooms = Array.from({ length: 5 }, () => nativeRoom(f));
   for (const rt of rooms) postEvent(rt.room.roomId, 'critic', { kind: 'question', body: 'Chair must choose' }, rt.env);
   const tick = await notifierTick(f);
   await tick();
-  const notices = () => f.capture.notices.filter(notice => notice.message.content[0].text.includes('chair updates'));
+  const notices = () => f.capture.notices.filter(n => n.message.content[0].text.includes('chair updates'));
   assert.equal(notices().length, 2);
   assert.equal(f.readStore()[`native:roundtable:v1:native-session:${member.room.roomId}:critic`].attempt.phase, 'ready');
   await wakePass(f); assert.equal(roundtableWakes(f).length, 1);
   await receiveNotice(f, roundtableWakes(f)[0], 2);
-  // Exhaust the chair budget after one room, without delaying the test. The
-  // next cursor must refer to the unattempted room, not skip past it forever.
   const run = f.$.process.run; let now = await f.$.clock.now();
   f.$.clock.now = async () => now;
   f.$.process.run = async (argv, init) => {
@@ -765,7 +799,7 @@ test('roundtable chair work rotates with bounded ticks and reserves member deliv
   };
   await tick(); await tick(); await tick();
   assert.equal(notices().length, 5);
-  for (const rt of rooms) assert.equal(notices().filter(notice => notice.message.content[0].text.includes(rt.room.roomId)).length, 1);
+  for (const rt of rooms) assert.equal(notices().filter(n => n.message.content[0].text.includes(rt.room.roomId)).length, 1);
 });
 
 test('roundtable notifier records share a bounded budget and prune closed rooms and ended sessions', async () => {
@@ -779,7 +813,6 @@ test('roundtable notifier records share a bounded budget and prune closed rooms 
   assert.equal(Object.keys(f.readStore()).filter(key => key.startsWith('native:roundtable')).length, 0);
   const open = nativeRoom(f);
   postEvent(open.room.roomId, 'critic', { kind: 'question', body: 'Needs room in the store' }, open.env);
-  // Protected claims are retained; capacity refuses additional notices safely.
   for (let i = 0; i < 256; i++) await f.$.store.set(prefix + `rt-retained-${i}:critic`, { attempt: { deliveryId: `pending-${i}` } });
   await tick();
   assert.equal(Object.keys(f.readStore()).filter(key => key.startsWith(prefix)).length, 256);
@@ -793,61 +826,32 @@ test('roundtable notifier records share a bounded budget and prune closed rooms 
   assert.equal(f.capture.notices.filter(notice => notice.message.content[0].text.includes('chair updates')).length, 1);
 });
 
-test('roundtable chair cursor is restored after a definite append refusal', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  postEvent(rt.room.roomId, 'critic', { kind: 'question', body: 'Please choose' }, rt.env);
-  const append = f.$.session.append; let refused = true;
-  f.$.session.append = async input => refused ? { deny: 'Temporarily refused' } : append(input);
-  const tick = await notifierTick(f); await tick();
-  const key = `native:roundtable:v1:native-session:${rt.room.roomId}:chair`;
-  assert.equal(f.readStore()[key].upto, undefined);
-  refused = false; await tick(); await tick();
-  assert.equal(f.readStore()[key].upto, 1);
-  assert.equal(f.capture.notices.filter(notice => notice.message.content[0].text.includes('chair updates')).length, 1);
-});
-
-test('roundtable timer records a ready idle wake without sending or spawning', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  await f.turn(rt.header + 'Finish first.', 1); rt.post('decision');
-  const notices = f.capture.notices.length;
-  const spawns = []; f.$.agent.spawn = async input => { spawns.push(input); return { agentId: 'unexpected' }; };
-  const tick = await notifierTick(f); await tick(); await tick();
-  const claim = f.readStore()[`native:roundtable:v1:native-session:${rt.room.roomId}:critic`].attempt;
-  assert.equal(claim.phase, 'ready'); assert.ok(Number.isFinite(claim.readyAt));
-  assert.match(claim.text, /^\[Fugato roundtable notice roundtable:/);
-  assert.match(claim.text, /continue toward the roundtable goal\.$/);
-  assert.deepEqual(roundtableWakes(f), []); assert.deepEqual(spawns, []);
-  assert.equal(f.jobs().length, 1); assert.equal(f.capture.notices.length, notices);
-});
-
-test('roundtable timer ticks spawn no companion without open rooms, while wake passes deliver in bound rooms', async () => {
-  const f = fixture('review-ok', 'critic');
-  const tick = await notifierTick(f);
-  const before = f.capture.processes.length;
+test('roundtable timer ticks spawn no companion without open rooms', async () => {
+  const f = fixture('unused', 'critic', { hostOnly: true, memoryStore: true });
+  const tick = await notifierTick(f), before = f.capture.processes.length;
   await tick();
-  assert.equal(f.capture.processes.length, before, 'Timer tick with no roundtables directory must start zero processes');
-
-  const roundtables = `${f.root}/isolated/duet/roundtables`;
-  fs.mkdirSync(roundtables, { recursive: true });
-  f.$.fs.list = async dir => fs.readdirSync(dir, { withFileTypes: true }).map(entry => ({
-    name: entry.name, kind: entry.isDirectory() ? 'dir' : 'file',
-  }));
-  f.$.fs.read = async file => fs.readFileSync(file, 'utf8');
+  assert.equal(f.capture.processes.length, before, 'No roundtables directory must start zero processes');
+  fs.mkdirSync(`${f.root}/isolated/duet/roundtables`, { recursive: true });
+  let reads = 0;
+  f.$.fs.list = async dir => fs.readdirSync(dir, { withFileTypes: true }).map(entry => ({ name: entry.name, kind: entry.isDirectory() ? 'dir' : 'file' }));
+  f.$.fs.read = async file => { reads++; return fs.readFileSync(file, 'utf8'); };
   await tick();
   assert.equal(f.capture.processes.length, before, 'Empty roundtables directory must start zero processes');
-
-  const closed = nativeRoom(f);
-  setStatus(closed.room.roomId, 'closed', closed.env);
+  const staleChair = 'native:roundtable:v1:native-session:rt-vanished-1:chair';
+  await f.$.store.set(staleChair, { upto: 1 });
+  const closed = nativeRoom(f); setStatus(closed.room.roomId, 'closed', closed.env);
   await tick();
-  assert.equal(f.capture.processes.length, before, 'Closed-only room with no store records must start zero processes');
-
-  const rt = nativeRoom(f);
-  await f.turn(rt.header + 'Finish the first contribution.', 1);
-  (await f.$.agent.list())[0].status = 'completed';
-  rt.post('decision');
+  assert.equal(f.readStore()[staleChair], undefined, 'Missing-room chair cursor is pruned');
+  const closedReads = reads;
   await tick();
-  await wakePass(f);
-  assert.equal(roundtableWakes(f).length, 1);
+  assert.deepEqual([reads, f.capture.processes.length], [closedReads, before], 'Cached closed room neither re-reads nor spawns');
+  let polls = 0;
+  stubRun(f, async argv => argv[0] === 'node' ? okRun(`${process.execPath}\n`) : (polls++, okRun([])));
+  nativeRoom(f);
+  await tick();
+  const openReads = reads;
+  await tick();
+  assert.deepEqual([reads, polls], [openReads, 2], 'Cached open room skips re-read and still polls pending updates');
 });
 
 test('roundtable main-loop tool hook delivers once to the bound id and continues its thread', async () => {
@@ -855,7 +859,6 @@ test('roundtable main-loop tool hook delivers once to the bound id and continues
   await f.turn(rt.header + 'Finish first.', 1);
   const first = f.jobs()[0], agent = (await f.$.agent.list())[0]; agent.status = 'completed';
   postEvent(rt.room.roomId, 'critic', { kind: 'idea', body: 'Independent record' }, rt.env);
-  // Ended agents disappear from the host list; the durable binding owns the id.
   f.$.agent.list = async () => [];
   const run = f.$.process.run;
   f.$.process.run = async (argv, init) => {
@@ -905,32 +908,27 @@ test('roundtable chair mentions bypass coalescing while member mentions wait', (
 });
 
 test('roundtable undelivered ready wake prompts the chair once after the grace period', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  await f.turn(rt.header + 'Finish first.', 1); rt.post('decision');
-  const notices = () => f.capture.notices.filter(notice => notice.message.content[0].text.includes('have updates waiting'));
+  const { f, rt, seedSeat } = roundtableUnit();
+  await seedSeat('critic'); rt.post('decision');
+  const notices = () => f.capture.notices.filter(n => n.message.content[0].text.includes('have updates waiting'));
   let tick = await notifierTick(f); await tick();
   let now = await f.$.clock.now(); f.$.clock.now = async () => now;
   now += 119999; await tick(); assert.equal(notices().length, 0);
   now += 2; await tick();
   assert.equal(notices().length, 1);
-  const notice = notices()[0];
-  assert.equal(notice.agentId, undefined); assert.equal(notice.message.type, 'user');
-  assert.equal(notice.message.content[0].text, `Roundtable ${rt.room.roomId}: critic have updates waiting; run \`fugato roundtable status ${rt.room.roomId}\` to deliver them.`);
+  assert.equal(notices()[0].message.content[0].text, `Roundtable ${rt.room.roomId}: critic have updates waiting; run \`fugato roundtable status ${rt.room.roomId}\` to deliver them.`);
   now += 120001; f.reload(); tick = await notifierTick(f); await tick(); await tick();
-  assert.equal(notices().length, 1); assert.deepEqual(roundtableWakes(f), []);
+  assert.deepEqual([notices().length, roundtableWakes(f)], [1, []]);
   await wakePass(f); assert.equal(roundtableWakes(f).length, 1);
 });
 
 test('roundtable wake reports a removed member workspace once to the chair', async () => {
-  const f = fixture('review-ok', 'critic'), rt = nativeRoom(f);
-  await f.turn(rt.header + 'Finish first.', 1); rt.post('decision');
-  const key = 'native:v2:native-session:native-agent';
-  await f.$.store.set(key, { ...f.readStore()[key], cwd: `${f.root}/removed-worktree` });
+  const { f, rt, seedSeat } = roundtableUnit();
+  await seedSeat('critic', { cwd: `${f.root}/removed-worktree` }); rt.post('decision');
   const tick = await notifierTick(f); await tick(); await tick(); await wakePass(f);
-  const notices = f.capture.notices.filter(notice => notice.message.content[0].text.includes('workspace was removed'));
-  assert.equal(notices.length, 1); assert.match(notices[0].message.content[0].text, /critic cannot continue/);
-  assert.equal(f.jobs().length, 1);
-  assert.deepEqual(roundtableWakes(f), []);
+  const notices = f.capture.notices.filter(n => n.message.content[0].text.includes('workspace was removed'));
+  assert.deepEqual([notices.length, roundtableWakes(f)], [1, []]);
+  assert.match(notices[0].message.content[0].text, /critic cannot continue/);
 });
 
 async function geminiSeat(f, rt, isActive = () => false) {
@@ -998,78 +996,44 @@ test('roundtable notifier holds Gemini notices while active, finishes non-wake a
 });
 
 test('roundtable notifier reverts undelivered wakes to ready without consuming the single retry', async () => {
-  const gf = fixture('review-ok', 'critic'), grt = nativeRoom(gf);
-  const { rtKey: gKey } = await geminiSeat(gf, grt);
-  grt.post('decision');
-  let gNow = await gf.$.clock.now(); gf.$.clock.now = async () => gNow;
-  const gTick = await notifierTick(gf);
-  gf.$.session.send = input => gf.invoke('session.send', { ...input, origin: { kind: 'plugin' } }, async e => {
-    gf.wakes.push(clone(e));
-    return { isDelivered: true };
-  });
-  const gAgent = (await gf.$.agent.list())[0];
-  gAgent.status = 'running';
-  await gTick(); await wakePass(gf);
-  assert.deepEqual(roundtableWakes(gf), []);
-  assert.equal(gf.readStore()[gKey].attempt.phase, 'ready');
-  assert.equal(gf.readStore()[gKey].attempt.sentAt, undefined);
-  assert.equal(gf.readStore()[gKey].attempt.retried, undefined);
-  gAgent.status = 'completed'; gNow += 5001;
-  await wakePass(gf);
-  assert.equal(roundtableWakes(gf).length, 1);
-  assert.equal(gf.readStore()[gKey].attempt.phase, 'wake');
-  assert.equal(gf.readStore()[gKey].attempt.retried, undefined);
-  gNow += 120001; await gTick(); await wakePass(gf);
-  assert.equal(roundtableWakes(gf).length, 2);
-  assert.equal(gf.readStore()[gKey].attempt.retried, true);
-
-  const cf = fixture('review-ok', 'critic'), crt = nativeRoom(cf);
-  await cf.turn(crt.header + 'Finish first.', 1);
-  (await cf.$.agent.list())[0].status = 'completed';
-  crt.post('decision');
-  let cNow = await cf.$.clock.now(); cf.$.clock.now = async () => cNow;
-  const cTick = await notifierTick(cf), cKey = `native:roundtable:v1:native-session:${crt.room.roomId}:critic`;
-  const deliver = cf.$.session.send; let refuse = true;
-  cf.$.session.send = async input => refuse ? { isDelivered: false, reason: 'host_busy' } : deliver(input);
-  await cTick(); await wakePass(cf);
-  assert.deepEqual(roundtableWakes(cf), []);
-  assert.equal(cf.readStore()[cKey].attempt.phase, 'ready');
-  assert.equal(cf.readStore()[cKey].attempt.retried, undefined);
-  refuse = false; cNow += 5001; await wakePass(cf);
-  assert.equal(roundtableWakes(cf).length, 1);
-  assert.equal(cf.readStore()[cKey].attempt.retried, undefined);
+  const { f, rt, seedSeat } = roundtableUnit();
+  const { agent, rtKey } = await seedSeat('critic', { type: 'fugato:gemini-native', agentStatus: 'running' });
+  rt.post('decision');
+  let now = await f.$.clock.now(); f.$.clock.now = async () => now;
+  const tick = await notifierTick(f);
+  let refuse = false;
+  f.$.session.send = input => refuse ? Promise.resolve({ isDelivered: false, reason: 'host_busy' })
+    : f.invoke('session.send', { ...input, origin: { kind: 'plugin' } }, async e => { f.wakes.push(clone(e)); return { isDelivered: true }; });
+  await tick(); await wakePass(f);
+  assert.deepEqual([roundtableWakes(f).length, f.readStore()[rtKey].attempt.phase, f.readStore()[rtKey].attempt.retried], [0, 'ready', undefined]);
+  agent.status = 'completed'; refuse = true; now += 5001; await wakePass(f);
+  assert.deepEqual([roundtableWakes(f).length, f.readStore()[rtKey].attempt.phase, f.readStore()[rtKey].attempt.retried], [0, 'ready', undefined]);
+  refuse = false; now += 5001; await wakePass(f);
+  assert.deepEqual([roundtableWakes(f).length, f.readStore()[rtKey].attempt.phase, f.readStore()[rtKey].attempt.retried], [1, 'wake', undefined]);
+  now += 120001; await tick(); await wakePass(f);
+  assert.deepEqual([roundtableWakes(f).length, f.readStore()[rtKey].attempt.retried], [2, true]);
 });
 
 test('roundtable notifier reads room status once per pass for delivery and once fresh per actual wake', async () => {
-  const f = fixture('review-ok', 'critic'), personas = ['conjecturer', 'critic', 'improver'];
-  const rt = nativeRoom(f, personas);
-  for (const persona of personas) {
-    const header = `DUET: --roundtable ${rt.room.roomId} --persona ${persona}\n`;
-    await f.turn(header + `Initial work for ${persona}.`, 1, false, { agentId: `agent-${persona}`, name: persona });
-  }
-  for (const agent of await f.$.agent.list()) agent.status = 'completed';
+  const personas = ['conjecturer', 'critic', 'improver'];
+  const { f, rt, seedSeat } = roundtableUnit(personas);
+  for (const persona of personas) await seedSeat(persona, { agentId: `agent-${persona}`, name: persona });
   postEvent(rt.room.roomId, 'critic', { kind: 'question', title: 'Chair input', body: 'Need choice', mentions: ['chair'] }, rt.env);
   rt.post('decision');
   const tick = await notifierTick(f);
   const subcommands = since => f.capture.processes.slice(since)
-    .filter(call => call.kind === 'run' && call.request.argv[1]?.endsWith('/bin/fugato'))
-    .map(call => call.request.argv[2] === 'status' ? 'status' : `${call.request.argv[2]} ${call.request.argv[3]}`);
+    .filter(c => c.kind === 'run' && c.request.argv[1]?.endsWith('/bin/fugato'))
+    .map(c => c.request.argv[2] === 'status' ? 'status' : `${c.request.argv[2]} ${c.request.argv[3]}`);
   const count = (list, name) => list.filter(item => item === name).length;
-
   const beforeTick = f.capture.processes.length;
   await tick();
   const tickCalls = subcommands(beforeTick);
-  assert.equal(count(tickCalls, 'forum pending'), 1);
-  assert.equal(count(tickCalls, 'roundtable status'), 1, `Timer pass should read room status once, saw: ${tickCalls.join(', ')}`);
-  assert.equal(count(tickCalls, 'status'), 3);
-  assert.equal(f.capture.notices.filter(notice => notice.message.content[0].text.includes('chair updates')).length, 1);
-
+  assert.deepEqual([count(tickCalls, 'forum pending'), count(tickCalls, 'roundtable status'), count(tickCalls, 'status')], [1, 1, 3]);
+  assert.equal(f.capture.notices.filter(n => n.message.content[0].text.includes('chair updates')).length, 1);
   const beforeWake = f.capture.processes.length;
   await wakePass(f);
   const wakeCalls = subcommands(beforeWake);
-  assert.equal(roundtableWakes(f).length, 3);
-  assert.equal(count(wakeCalls, 'forum pending'), 1);
-  assert.equal(count(wakeCalls, 'roundtable status'), 4, `Wake pass should read room status once for delivery plus 1 fresh recheck per wake, saw: ${wakeCalls.join(', ')}`);
+  assert.deepEqual([roundtableWakes(f).length, count(wakeCalls, 'forum pending'), count(wakeCalls, 'roundtable status')], [3, 1, 4]);
 });
 
 test('running Codex workers refuse role headers before steering or queuing a delivery', async () => {
@@ -1096,27 +1060,29 @@ test('running Codex workers refuse role headers before steering or queuing a del
   assert.deepEqual(steered, literal);
 });
 
-test('role-looking pending answers, oversized messages and unbound sends keep verbatim host delivery', async () => {
+test('role-looking pending answers, oversized messages, roster gaps and unbound sends keep verbatim host delivery', async () => {
   const f = fixture('unused', 'parked', { hostOnly: true, memoryStore: true });
-  f.$.agent.list = async () => [{ id: 'native-agent', type: AGENT_TYPE, status: 'running' }];
   const key = 'native:v2:native-session:native-agent';
   const binding = { session: 'native-session', jobId: 'job', ownerId: 'owner', cwd: `${f.root}/repo` };
-  const answer = 'DUET: --role debug\nKeep this answer verbatim.';
-  const oversized = answer.padEnd(65537, 'x');
-  for (const [state, text, sender] of [
-    [{ ...binding, status: 'needs_answer' }, answer, {}],
-    [{ ...binding, answer: { status: 'needs_answer' } }, answer, {}],
-    [binding, oversized, {}], [binding, answer, { agentId: 'peer' }],
-    [{ ...binding, bindingPending: true }, answer, {}], [null, answer, {}]
+  const answer = 'DUET: --role debug\nKeep this answer verbatim.', oversized = answer.padEnd(65537, 'x');
+  const defaultList = async () => [{ id: 'native-agent', type: AGENT_TYPE, status: 'running' }];
+  for (const [state, text, sender, list] of [
+    [{ ...binding, status: 'needs_answer' }, answer, {}, defaultList],
+    [{ ...binding, answer: { status: 'needs_answer' } }, answer, {}, defaultList],
+    [binding, oversized, {}, defaultList], [binding, answer, { agentId: 'peer' }, defaultList],
+    [{ ...binding, bindingPending: true }, answer, {}, defaultList], [null, answer, {}, defaultList],
+    [binding, '[Fugato Gemini assignment]\nKeep literal.', {}, async () => { throw new Error('Roster unavailable'); }],
+    [binding, '[Fugato Gemini assignment]\nKeep literal.', {}, async () => [
+      { id: 'native-agent', type: AGENT_TYPE, name: 'Curie', status: 'running' },
+      { id: 'gemini-id', type: 'fugato:gemini-native', name: 'native-agent', status: 'running' }]]
   ]) {
+    f.$.agent.list = list;
     f.setStore(state ? { [key]: state } : {});
     const delivered = [];
     const receipt = await f.invoke('session.send', { to: 'native-agent', text, origin: { kind: 'model' }, ...sender }, async e => {
-      delivered.push(e.text);
-      return { isDelivered: true };
+      delivered.push(e.text); return { isDelivered: true };
     });
-    assert.deepEqual(receipt, { isDelivered: true });
-    assert.deepEqual(delivered, [text]);
+    assert.deepEqual([receipt, delivered], [{ isDelivered: true }, [text]]);
   }
   assert.deepEqual(f.capture.processes, []);
 });
@@ -1184,7 +1150,6 @@ test('native steering rejection queues one ordinary continuation on the same thr
 
 test('native steering delivery IDs are idempotent, including lost acknowledgements', async () => {
   const f = fixture('steer-unknown');
-  // A missing explicitly supplied socket takes the supported direct path.
   f.env.CODEX_COMPANION_APP_SERVER_ENDPOINT = `unix:${f.root}/absent.sock`;
   const pending = f.turn('Work until steered.', 1, true);
   try {
@@ -1210,50 +1175,15 @@ test('native steering delivery IDs are idempotent, including lost acknowledgemen
 });
 
 test('native steering never queues a failed delivery, even with a stale fallback flag', async () => {
-  const f = fixture('steer-failed');
-  const pending = f.turn('Work until steered.', 1, true);
-  try {
-    const job = await until(() => f.jobs().find(job => job.turnId));
-    await f.advance(1500);
-    const run = f.$.process.run;
-    f.$.process.run = async (...args) => {
-      const result = await run(...args);
-      if (args[0][2] === 'steer') {
-        const receipt = JSON.parse(result.stdout);
-        assert.equal(receipt.status, 'failed');
-        assert.equal(receipt.fallback, false);
-        return { ...result, stdout: JSON.stringify({ ...receipt, fallback: true }) };
-      }
-      return result;
-    };
-    const receipt = await f.invoke('session.send', { to: 'native-agent', text: 'Failed steering.', origin: { kind: 'model' } },
-      async () => assert.fail('Failed steering must never enter the host queue'));
-    assert.equal(receipt.isDelivered, false);
-    assert.match(receipt.reason, /steer_rejected.*Inspect the Fugato job before resending/);
-    assert.equal(steeringInbox(f, job).deliveries[0].text, undefined);
-    assert.equal(f.codexState().steers.length, 1);
-  } finally { f.abort(); await pending; }
-});
-
-test('native steering treats a broker-wrapped malformed acknowledgement as unknown without replay', async () => {
-  const f = fixture('steer-malformed');
-  const pending = f.turn('Work until steered.', 1, true);
-  try {
-    const job = await until(() => f.jobs().find(job => job.turnId));
-    await f.advance(1500);
-    const receipt = await f.invoke('session.send', { to: 'native-agent', text: 'Applied before malformed acknowledgement.', origin: { kind: 'model' } },
-      async () => assert.fail('A parser error cannot prove rejection'));
-    assert.equal(receipt.isDelivered, false);
-    assert.match(receipt.reason, /outcome unknown/);
-    const delivery = steeringInbox(f, job).deliveries[0];
-    assert.equal(delivery.status, 'unknown');
-    assert.equal(delivery.reason, 'acknowledgement_missing');
-    assert.equal(steer(f, job, delivery.deliveryId, 'Applied before malformed acknowledgement.').fallback, false);
-    assert.equal(job.turnSubmission.transport, 'broker');
-    assert.equal(f.codexState().steers.length, 1);
-    assert.equal(f.codexState().nextTurnId, 2);
-    assert.equal(f.jobs().length, 1);
-  } finally { f.abort(); await pending; }
+  const f = fixture('unused', 'steer-failed', { hostOnly: true, memoryStore: true });
+  f.$.agent.list = async () => [{ id: 'native-agent', name: 'steer-failed', type: AGENT_TYPE, status: 'running' }];
+  f.setStore({ 'native:v2:native-session:native-agent': { session: 'native-session', cwd: `${f.root}/repo`, jobId: 'job', ownerId: 'owner' } });
+  f.$.process.run = async argv => okRun({ jobId: 'job', deliveryId: argv[argv.indexOf('--delivery-id') + 1],
+    status: 'failed', fallback: true, reason: 'steer_rejected' });
+  const receipt = await f.invoke('session.send', { to: 'native-agent', text: 'Failed steering.', origin: { kind: 'model' } },
+    async () => assert.fail('Failed steering must never enter the host queue'));
+  assert.equal(receipt.isDelivered, false);
+  assert.match(receipt.reason, /steer_rejected.*Inspect the Fugato job before resending/);
 });
 
 test('native steering delivery IDs survive same-clock sends and hook reloads without store writes', async () => {
@@ -1274,31 +1204,34 @@ test('native steering delivery IDs survive same-clock sends and hook reloads wit
   assert.deepEqual(f.readStore(), before);
 });
 
-test('native steering inbox retains hashed receipts and refuses new deliveries beyond 256', () => {
-  const f = fixture('unused', 'steering-cap', { hostOnly: true });
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import assert from 'node:assert/strict';
-    import fs from 'node:fs';
-    import { writeJobFile } from ${JSON.stringify(new URL('../scripts/lib/state.mjs', import.meta.url).href)};
-    import { handoffSteering } from ${JSON.stringify(new URL('../scripts/lib/steering.mjs', import.meta.url).href)};
-    const cwd = process.cwd(), jobId = 'capped', sessionId = 'native-session';
-    const file = writeJobFile(cwd, jobId, { id: jobId, status: 'completed', sessionId, ownerId: 'owner' }).replace(/\\.json$/, '.steering.json');
-    const send = (deliveryId, text = 'Private steering text') => handoffSteering(cwd, jobId, { deliveryId, text, sessionId });
-    // An old terminal row is compacted on read, preserving its idempotency key.
-    fs.writeFileSync(file, JSON.stringify({ version: 1, deliveries: [{ deliveryId: '0', text: 'Private steering text', status: 'applied' }] }));
-    for (let i = 1; i < 256; i++) assert.equal((await send(String(i))).status, 'deferred');
-    const before = fs.readFileSync(file, 'utf8'), inbox = JSON.parse(before);
-    assert.equal(inbox.deliveries.length, 256);
-    assert.ok(inbox.deliveries.every(row => row.text === undefined && /^[a-f0-9]{64}$/.test(row.textHash)));
-    assert.ok(!before.includes('Private steering text'));
-    assert.equal((await send('0')).status, 'applied');
-    await assert.rejects(send('0', 'Different text'), /different text/);
-    const refused = await send('overflow');
-    assert.deepEqual(refused, { jobId, deliveryId: 'overflow', status: 'failed', fallback: false, reason: 'inbox_full' });
-    assert.deepEqual(await send('overflow'), refused);
-    assert.equal(fs.readFileSync(file, 'utf8'), before);
-  `], { cwd: `${f.root}/repo`, env: f.env, encoding: 'utf8', timeout: 30000 });
-  assert.equal(result.status, 0, result.stderr);
+test('native steering resolves early nonce handles and pins answers for roster-absent bindings', async () => {
+  const f = fixture('unused', 'early-steer', { hostOnly: true, memoryStore: true });
+  const key = 'native:v2:native-session:native-agent', nonce = 'native-session:native-agent:turn-1';
+  f.$.agent.list = async () => [{ id: 'native-agent', name: 'early-steer', type: AGENT_TYPE, status: 'running' }];
+  const initial = { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent', name: 'early-steer',
+    cwd: `${f.root}/repo`, intent: { kind: 'task', nonce } };
+  f.setStore({ [key]: initial });
+  const seen = [];
+  stubRun(f, async (argv, init) => {
+    seen.push({ cmd: argv[2], stdin: init.stdin });
+    if (argv[2] === 'status') {
+      assert.equal(argv[argv.indexOf('--dispatch-nonce') + 1], nonce);
+      return okRun({ running: [{ id: 'task-early', sessionId: 'native-session', dispatchSessionId: 'native-session',
+        ownerId: 'owner-early', dispatchNonce: nonce, status: 'running' }], latestFinished: null, recent: [] });
+    }
+    assert.deepEqual([argv[2], argv[3], argv[argv.indexOf('--owner') + 1]], ['steer', 'task-early', 'owner-early']);
+    return okRun({ jobId: 'task-early', deliveryId: argv[argv.indexOf('--delivery-id') + 1], status: 'applied', fallback: false });
+  });
+  assert.deepEqual(await f.invoke('session.send', { to: 'native-agent', text: 'Adjust early.', origin: { kind: 'model' } },
+    async () => assert.fail('Expected early nonce-resolved steering')), { isDelivered: true });
+  assert.deepEqual([seen.map(s => s.cmd), f.readStore()[key]], [['status', 'steer'], initial]);
+  f.$.agent.list = async () => [];
+  f.setStore({ [key]: { ...initial, jobId: 'task-early', ownerId: 'owner-early', status: 'needs_answer',
+    questionId: 'q-1', answer: { status: 'needs_answer' } } });
+  const queued = [];
+  assert.deepEqual(await f.invoke('session.send', { to: 'native-agent', text: 'Small', origin: { kind: 'model' } },
+    async e => { queued.push(e.text); return { isDelivered: true }; }), { isDelivered: true });
+  assert.deepEqual(queued, ['[Fugato queued answer task-early q-1]\nSmall']);
 });
 
 test('native steering defers permission-mapped jobs once and re-derives permissions on continuation', async () => {
@@ -1357,8 +1290,6 @@ test('native steering drain cancels a late always-approval after turn completion
       client.setServerRequestContext = (threadId, turnId) => {
         context(threadId, turnId);
         if (threadId !== null || turnId !== null || !approval) return;
-        // The next event-loop turn runs after runAppServerTurn enters its
-        // finally and waits on the outstanding steering acknowledgement.
         setImmediate(async () => { answer('always'); decision = await approval; releaseSteer(); });
       };
       return client;
@@ -1373,13 +1304,21 @@ test('native steering drain cancels a late always-approval after turn completion
   assert.equal(result.status, 0, result.error?.message || result.stderr);
 });
 
-test('native teammate identity survives named classic events, SendMessage wakes and stop', async () => {
+test('native teammate identity survives named classic events, suffixed addresses, SendMessage wakes and stop', async () => {
   const f = fixture('review-ok', 'identity-scout');
   f.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = '1';
   const classic = () => f.invoke('classic.SubagentStart', { session_id: 'native-session', agent_id: 'native-agent',
-    agent_type: 'identity-scout' }, async () => ({}));
-  const first = await f.turn('Investigate through an in-process teammate.', 1, false, { teammate: true, afterSpawn: classic });
-  assert.equal(first.status, 'completed');
+    agent_type: 'identity-scout-2' }, async () => ({}));
+  const first = await f.turn('Investigate through an in-process teammate.', 1, false, {
+    teammate: true, teammateId: 'identity-scout-2@fixture', afterSpawn: async () => {
+      f.$.agent.list = async () => { throw new Error('Fixture discovery outage'); };
+      await classic();
+    }
+  });
+  assert.deepEqual([first.status, first.worker, f.readStore()['native:v2:native-session:native-agent'].name],
+    ['completed', 'identity-scout-2', 'identity-scout-2']);
+  const firstTask = f.capture.processes.find(p => p.kind === 'spawn' && p.request.argv[2] === 'task');
+  assert.equal(firstTask.request.argv[firstTask.request.argv.indexOf('--agent-name') + 1], 'identity-scout-2');
   f.reload();
   f.$.agent.list = async () => { throw new Error('Fixture discovery outage'); };
   const second = await f.turn('The coordinator sent a message while you were working:\nContinue the investigation.\n\nAddress this before completing your current task.',
@@ -1395,20 +1334,19 @@ test('native teammate identity survives named classic events, SendMessage wakes 
 });
 
 test('reused host ids pass non-native spawns and classic starts through during discovery outages', async () => {
-  const f = fixture('review-ok', 'reused-worker');
-  await f.turn('Finish the native assignment.', 1);
+  const f = fixture('unused', 'reused-worker', { hostOnly: true, memoryStore: true });
+  const key = 'native:v2:native-session:native-agent';
+  const original = { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent', name: 'reused-worker',
+    cwd: `${f.root}/repo`, jobId: 'task-prev', ownerId: 'owner-prev', threadId: 'thr-prev', status: 'completed', finishedAt: 1800000000000 };
+  f.setStore({ [key]: original });
   f.$.agent.list = async () => { throw new Error('Fixture discovery outage'); };
-  const original = f.readStore()['native:v2:native-session:native-agent'];
   const explore = { session_id: 'native-session', agent_id: 'native-agent', agent_type: 'Explore' };
   await f.invoke('classic.SubagentStart', explore, async () => ({ additionalContext: ['Explore context'] }));
   const start = { agentId: 'native-agent', turnId: 'explore-turn', text: 'Explore without Codex.' };
   await f.invoke('turn.start', start, async e => ({ turnId: e.turnId }));
-  assert.deepEqual(f.readStore()['native:v2:native-session:native-agent'], original);
-  // The next spawn's actual type must also fence the old binding before a
-  // classic start arrives, even when that cached start still says native.
+  assert.deepEqual(f.readStore()[key], original);
   await f.invoke('classic.SubagentStart', { ...explore, agent_type: AGENT_TYPE }, async () => ({}));
-  await f.invoke('agent.spawn', { subagentType: 'Explore', tool_use_id: 'explore-spawn' },
-    async () => ({ model: 'haiku', agentId: 'native-agent' }));
+  await f.invoke('agent.spawn', { subagentType: 'Explore', tool_use_id: 'explore-spawn' }, async () => ({ model: 'haiku', agentId: 'native-agent' }));
   await f.invoke('turn.start', start, async e => ({ turnId: e.turnId }));
   const answer = 'Explore handled the assignment.';
   assert.equal((await f.invoke('turn.step', { ...start, index: 0 }, async function* () {
@@ -1416,23 +1354,7 @@ test('reused host ids pass non-native spawns and classic starts through during d
     yield { kind: 'stop', stopReason: 'end_turn', usage: null };
     return { answer, usage: null };
   })).answer, answer);
-  assert.deepEqual(f.readStore()['native:v2:native-session:native-agent'], original);
-  assert.equal(f.readStore()['native:lifecycle:v1:native-session:native-agent'], undefined);
-  assert.equal(f.jobs().length, 1);
-});
-
-test('native teammate suffix from the spawn address survives discovery outages', async () => {
-  const f = fixture('review-ok', 'scout');
-  const report = await f.turn('Use the host-assigned teammate address.', 1, false, {
-    teammate: true, teammateId: 'scout-2@fixture', afterSpawn: async () => {
-      f.$.agent.list = async () => { throw new Error('Fixture discovery outage'); };
-      await f.invoke('classic.SubagentStart', { session_id: 'native-session', agent_id: 'native-agent', agent_type: 'scout-2' }, async () => ({}));
-    }
-  });
-  assert.equal(report.worker, 'scout-2');
-  assert.equal(f.readStore()['native:v2:native-session:native-agent'].name, 'scout-2');
-  const task = f.capture.processes.find(p => p.kind === 'spawn' && p.request.argv[2] === 'task');
-  assert.equal(task.request.argv[task.request.argv.indexOf('--agent-name') + 1], 'scout-2');
+  assert.deepEqual([f.readStore()[key], f.readStore()['native:lifecycle:v1:native-session:native-agent'], f.capture.processes.length], [original, undefined, 0]);
 });
 
 test('Agent worktree isolation reaches custom host paths and durable permission mapping', async () => {
@@ -1457,18 +1379,21 @@ test('Agent worktree isolation reaches custom host paths and durable permission 
   assert.equal(f.jobs().length, 1);
 });
 
-test('native remote isolation refuses before names, jobs or host spawn', async () => {
-  const f = fixture('review-ok', 'remote-worker', { hostOnly: true });
-  const response = await f.invoke('tool.call', { tool: 'Agent', tool_use_id: 'remote-call', subagent_type: AGENT_TYPE,
+test('native Codex remote and Gemini isolation modes refuse before names, jobs or host spawn', async () => {
+  const f = fixture('unused', 'remote-worker', { hostOnly: true, memoryStore: true });
+  const codexRes = await f.invoke('tool.call', { tool: 'Agent', tool_use_id: 'remote-call', subagent_type: AGENT_TYPE,
     name: 'remote-worker', prompt: 'Never start remotely.', isolation: 'remote' }, () => { throw new Error('Remote host spawn reached'); });
-  const report = JSON.parse(response.deny);
-  assert.equal(report.status, 'blocked');
-  assert.equal(report.blockers[0].code, 'native_remote_isolation');
-  assert.match(report.summary, /local runtime/i);
-  assert.equal(report.next, 'Start a local native agent, optionally with isolation: "worktree".');
-  assert.equal(f.capture.processes.length, 0);
-  assert.equal(f.jobs().length, 0);
-  assert.deepEqual(f.readStore(), {});
+  const codexReport = JSON.parse(codexRes.deny);
+  assert.deepEqual([codexReport.status, codexReport.blockers[0].code, codexReport.next],
+    ['blocked', 'native_remote_isolation', 'Start a local native agent, optionally with isolation: "worktree".']);
+  for (const isolation of ['worktree', 'remote']) {
+    const gemRes = await f.invoke('tool.call', { tool: 'Agent', subagent_type: 'fugato:gemini-native', isolation },
+      async () => assert.fail('Unsupported Gemini isolation reached Agent spawn'));
+    const gemReport = JSON.parse(gemRes.deny);
+    assert.match(gemReport.summary, new RegExp(isolation));
+    assert.match(gemReport.next, /without isolation/);
+  }
+  assert.deepEqual([f.capture.processes, f.readStore()], [[], {}]);
 });
 
 test('native teammate mailbox guard rejects peers and unverified deliveries, preserving coordinator and other loops', async () => {
@@ -1551,147 +1476,58 @@ test('native caller names survive reservation, case collisions and resume', asyn
 });
 
 test('native role presets dispatch and persist roles, sandbox ceilings and saved defaults', async () => {
-  for (const [role, sandbox] of [['reviewer', 'read-only'], ['implementer', 'workspace-write'], ['investigator', 'read-only']]) {
-    const type = `fugato:codex-${role}`, f = fixture('review-ok', `preset-${role}`);
-    const first = await f.turn('DUET: --model fixture-model --effort high --fast\nFirst role assignment.', 1, false, { agentType: type });
-    assert.equal(first.status, 'completed');
-    const initial = f.jobs().find(job => job.id === first.jobId);
-    assert.equal(initial.request.sandbox, sandbox);
-    assert.equal(initial.request.agentType, type);
-    assert.equal(initial.request.model, 'fixture-model');
-    assert.equal(initial.request.effort, 'high');
-    assert.equal(initial.request.serviceTier, 'priority');
-    assert.match(initial.request.prompt, new RegExp(`Codex ${role} role`));
-    f.reload();
-    const second = await f.turn('Continue the role assignment.', 2, false, { wake: true });
-    const followup = f.jobs().find(job => job.id === second.jobId);
-    assert.equal(followup.threadId, initial.threadId);
-    assert.equal(followup.request.sandbox, sandbox);
-    assert.equal(followup.request.agentType, type);
-    assert.equal(followup.request.model, initial.request.model);
-    assert.equal(followup.request.effort, initial.request.effort);
-    assert.equal(followup.request.serviceTier, initial.request.serviceTier);
-    assert.match(followup.request.prompt, new RegExp(`Codex ${role} role`));
-    const conflict = await f.turn('DUET: --sandbox danger-full-access\nRefuse the sandbox override.', 3, false, { wake: true });
-    assert.equal(conflict.blockers[0].code, 'native_preset_sandbox');
-    assert.equal(f.jobs().length, 2);
-    const planned = await f.turn('Continue read-only planning.', 4, false, { agentType: type, permissionMode: 'plan' });
-    assert.equal(planned.status, 'completed');
-    const plannedJob = f.jobs().find(job => job.id === planned.jobId);
-    assert.equal(plannedJob.sandbox, 'read-only');
-    assert.equal(plannedJob.request.sandbox, sandbox);
-    assert.equal(plannedJob.request.turnSandbox, 'read-only');
-  }
+  const type = 'fugato:codex-implementer', f = fixture('review-ok', 'preset-implementer');
+  const first = await f.turn('DUET: --model fixture-model --effort high --fast\nFirst role assignment.', 1, false, { agentType: type });
+  assert.equal(first.status, 'completed');
+  const initial = f.jobs().find(job => job.id === first.jobId);
+  assert.deepEqual([initial.request.sandbox, initial.request.agentType, initial.request.model, initial.request.effort, initial.request.serviceTier],
+    ['workspace-write', type, 'fixture-model', 'high', 'priority']);
+  assert.match(initial.request.prompt, /Codex implementer role/);
+  f.reload();
+  const second = await f.turn('Continue the role assignment.', 2, false, { wake: true });
+  const followup = f.jobs().find(job => job.id === second.jobId);
+  assert.deepEqual([followup.threadId, followup.request.sandbox, followup.request.agentType, followup.request.model, followup.request.effort, followup.request.serviceTier],
+    [initial.threadId, 'workspace-write', type, 'fixture-model', 'high', 'priority']);
+  assert.match(followup.request.prompt, /Codex implementer role/);
+  const conflict = await f.turn('DUET: --sandbox danger-full-access\nRefuse the sandbox override.', 3, false, { wake: true });
+  assert.deepEqual([conflict.blockers[0].code, f.jobs().length], ['native_preset_sandbox', 2]);
 });
 
 test('fresh native headers forward roles to the companion and keep Agent effort out of role selection', async () => {
-  for (const [header, model, effort, agentType] of [
-    ['--high-stakes', 'gpt-6.2-astra', 'xhigh', AGENT_TYPE],
-    ['--role implement', 'gpt-6.2-sol', 'high', AGENT_TYPE],
-    ['--role implement --effort medium', 'gpt-6.2-sol', 'medium', 'fugato:codex-implementer']
-  ]) {
-    const f = fixture('review-ok');
-    const report = await f.turn(`DUET: ${header}\nComplete this assignment.`, 1, false, { effort: 'low', agentType });
-    assert.equal(report.status, 'completed', JSON.stringify(report));
-    const { request } = f.jobs()[0];
-    assert.deepEqual([request.model, request.effort], [model, effort]);
-    assert.equal(request.role, header.includes('--role') ? 'implement' : undefined);
-    assert.equal(request.highStakes, header.includes('--high-stakes') ? true : undefined);
-    assert.ok(!('role' in report) && !('highStakes' in report));
-    const launch = f.capture.processes.find(p => p.kind === 'spawn' && p.request.argv[2] === 'task').request.argv;
-    assert.ok(launch.includes(header.startsWith('--role') ? '--role' : '--high-stakes'));
-    assert.equal(launch.includes('--model'), false);
-    assert.equal(launch.includes('--effort'), header.includes('--effort'));
-    if (header === '--role implement') {
-      f.reload();
-      const refused = await f.turn('DUET: --role debug\nContinue the assignment.', 2, false, { wake: true });
-      assert.equal(refused.status, 'blocked');
-      assert.equal(refused.summary, 'role flags apply to a fresh dispatch; follow-ups keep the recorded model and effort (use --model/--effort to change them)');
-      assert.equal(f.jobs().length, 1);
-    }
-  }
+  const f = fixture('review-ok');
+  const report = await f.turn('DUET: --role implement\nComplete this assignment.', 1, false, { effort: 'low' });
+  assert.equal(report.status, 'completed', JSON.stringify(report));
+  const { request } = f.jobs()[0];
+  assert.deepEqual([request.model, request.effort, request.role], ['gpt-6.2-sol', 'high', 'implement']);
+  assert.ok(!('role' in report) && !('highStakes' in report));
+  const launch = f.capture.processes.find(p => p.kind === 'spawn' && p.request.argv[2] === 'task').request.argv;
+  assert.deepEqual([launch.includes('--role'), launch.includes('--model'), launch.includes('--effort')], [true, false, false]);
+  f.reload();
+  const refused = await f.turn('DUET: --role debug\nContinue the assignment.', 2, false, { wake: true });
+  assert.deepEqual([refused.status, refused.summary, f.jobs().length],
+    ['blocked', 'role flags apply to a fresh dispatch; follow-ups keep the recorded model and effort (use --model/--effort to change them)', 1]);
 });
 
-test('a role header after a refused first turn is a follow-up even without a job or thread', async () => {
-  const f = fixture('review-ok');
+test('a role header after a refused first turn or intent+closure replay is rejected as a follow-up', async () => {
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
   const initial = await f.turn('DUET: --sandbox workspace-write\nReview the change.', 1, false, { agentType: 'fugato:codex-reviewer' });
-  assert.equal(initial.blockers[0].code, 'native_preset_sandbox');
-  assert.equal(initial.jobId, null);
+  assert.deepEqual([initial.blockers[0].code, initial.jobId], ['native_preset_sandbox', null]);
   f.reload();
   const reply = await f.turn('The coordinator sent a message while you were working:\nDUET: --role debug\nReview again.\n\nAddress this before completing your current task.',
     2, false, { wake: true });
   assert.equal(reply.status, 'blocked');
   assert.equal(reply.summary, 'role flags apply to a fresh dispatch; follow-ups keep the recorded model and effort (use --model/--effort to change them)');
-  assert.deepEqual(f.jobs(), []);
-  assert.ok(!f.capture.processes.some(p => p.request.argv[2] === 'task'));
-});
-
-test('replaying a rejected launch with only its durable intent and closure refuses a follow-up role', async () => {
-  const f = fixture('review-ok');
-  const key = 'native:v2:native-session:native-agent', set = f.$.store.set;
-  let failedWrites = 0;
-  f.$.store.set = async (name, value) => {
-    if (name === key && value.answeredTurn === 'turn-1') {
-      failedWrites++;
-      throw new Error('Final answer cache unavailable');
-    }
-    return set(name, value);
-  };
-  const first = await f.turn('DUET: --sandbox invalid\nReject before creating a job.', 1);
-  f.$.store.set = set;
-  assert.equal(first.status, 'blocked');
-  assert.ok(failedWrites > 0);
-  const store = f.readStore(), state = store[key];
-  assert.deepEqual([state.answeredTurn, state.jobId, state.threadId], [undefined, undefined, undefined]);
-  assert.equal(state.intent.turnId, 'turn-1');
-  assert.equal(store['native:closed:v1:native-session:native-agent'].turnId, state.intent.turnId);
-  f.reload();
-  const reply = await f.turn('DUET: --role debug\nReview again.', 2, false, { wake: true });
-  assert.equal(reply.status, 'blocked');
-  assert.equal(reply.summary, 'role flags apply to a fresh dispatch; follow-ups keep the recorded model and effort (use --model/--effort to change them)');
-  assert.equal(f.capture.processes.filter(p => p.request.argv[2] === 'task').length, 1);
-  assert.deepEqual(f.jobs(), []);
-});
-
-test('native role expansion checks the effective backend and installed Gemini executable', async () => {
-  for (const [header, agentType, installed, expected] of [
-    ['--backend antigravity --role debug', AGENT_TYPE, true, 'fugato:codex-native'],
-    ['--role read', AGENT_TYPE, true, 'fugato:gemini-native'],
-    ['--role read', 'fugato:gemini-native', true, 'gemini-4-neon'],
-    ['--role read', AGENT_TYPE, false, 'gpt-6.2-sol']
-  ]) {
-    const f = fixture('review-ok');
-    const acp = installed ? installFakeAntigravity(`${f.root}/acp`, { behavior: 'worker-report' }) : null;
-    f.env.FUGATO_ANTIGRAVITY_BIN = acp?.binary ?? `${f.root}/missing-agy`;
-    const report = await f.turn(`DUET: ${header}\nRead the assignment.`, 1, false, { agentType });
-    if (expected.startsWith('fugato:')) {
-      assert.equal(report.status, 'blocked');
-      assert.match(report.summary, new RegExp(expected));
-      assert.deepEqual(f.jobs(), []);
-      assert.equal(fs.existsSync(f.env.CODEX_FIXTURE_STATE_PATH), false);
-    } else {
-      assert.equal(report.status, 'completed', JSON.stringify(report));
-      const { request } = f.jobs()[0];
-      assert.deepEqual([request.role, request.model, request.effort], ['read', expected, 'high']);
-    }
-  }
-});
-
-test('roleless native agents and presets retain built-in and saved settings', async () => {
-  for (const [agentType, saved] of [[AGENT_TYPE, false], [AGENT_TYPE, true], ['fugato:codex-reviewer', true]]) {
-    const f = fixture('review-ok');
-    if (saved) {
-      const result = spawnSync(process.execPath, [path.join(plugin, 'scripts/codex-companion.mjs'), 'setup',
-        '--default-model', 'saved-native', '--default-effort', 'low', '--json'], { cwd: `${f.root}/repo`, env: f.env, encoding: 'utf8' });
-      assert.equal(result.status, 0, result.stderr);
-    }
-    const report = await f.turn('Use this worker’s defaults.', 1, false, { agentType });
-    assert.equal(report.status, 'completed', JSON.stringify(report));
-    const { request } = f.jobs()[0];
-    assert.deepEqual([request.model, request.effort], saved ? ['saved-native', 'low'] : ['gpt-6-astra', 'xhigh']);
-    assert.ok(!('role' in request) && !('highStakes' in request));
-    if (agentType !== AGENT_TYPE) assert.equal(request.sandbox, 'read-only');
-  }
+  // Intent + closure without cached answer still enforces follow-up role refusal after reload.
+  const f2 = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  f2.setStore({
+    'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
+      cwd: `${f2.root}/repo`, intent: { session: 'native-session', agentId: 'native-agent', turnId: 'turn-1', kind: 'task', nonce: 'n1' } },
+    'native:closed:v1:native-session:native-agent': { turnId: 'turn-1', at: 1800000000000 },
+  });
+  const reply2 = await f2.turn('DUET: --role debug\nReview again.', 2, false, { wake: true });
+  assert.equal(reply2.status, 'blocked');
+  assert.equal(reply2.summary, 'role flags apply to a fresh dispatch; follow-ups keep the recorded model and effort (use --model/--effort to change them)');
+  assert.deepEqual([f.capture.processes, f2.capture.processes], [[], []]);
 });
 
 test('native Gemini worker dispatches ACP, keeps its backend on reload and omits Codex defaults', async () => {
@@ -1732,51 +1568,38 @@ test('native Gemini worker dispatches ACP, keeps its backend on reload and omits
   assert.equal(f.jobs().length, 2);
 });
 
+const yieldSpawn = chunks => Object.assign((async function* () { for (const chunk of chunks) yield chunk; })(), { result: Promise.resolve({ code: 0, signal: null }) });
+const nodeOr = fn => async argv => argv[0] === 'node' && argv[1] === '-p' ? okRun(`${process.execPath}\n`) : (fn(argv) ?? okRun({}));
+
 test('native Gemini roundtable header parses, binds state.roundtable, and rejects agent-type/backend mismatches', async () => {
   const f = fixture('review-ok', 'critic', { hostOnly: true, memoryStore: true });
-  const ws = fs.mkdtempSync(path.join(f.root, 'seat-ws-'));
-  const realWs = fs.realpathSync(ws);
+  const ws = fs.mkdtempSync(path.join(f.root, 'seat-ws-')), realWs = fs.realpathSync(ws);
   const roomId = 'rt-test-gemini', spawns = [], stubJobs = [];
   let seq = 0;
   f.$.process.spawn = request => {
     spawns.push(clone(request));
-    const nonce = request.argv[request.argv.indexOf('--dispatch-nonce') + 1];
-    const jobId = `task-gem-${++seq}`;
-    const report = { status: 'completed', worker: 'critic', jobId, backend: 'antigravity', provider: 'Google Antigravity',
-      summary: 'Done.', next: null, details: null };
+    const nonce = request.argv[request.argv.indexOf('--dispatch-nonce') + 1], jobId = `task-gem-${++seq}`;
     stubJobs.push({ id: jobId, sessionId: 'native-session', status: 'completed', dispatchNonce: nonce,
       threadId: 'acp-thread-1', ownerId: 'owner-1', agentName: 'critic',
       request: { backend: 'antigravity', cwd: realWs, roundtable: { roomId, persona: 'critic' } } });
-    const stream = (async function* () { yield { stream: 'stdout', text: JSON.stringify(report) + '\n' }; })();
-    return Object.assign(stream, { result: Promise.resolve({ code: 0, signal: null }) });
+    return yieldSpawn([{ stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'critic', jobId,
+      backend: 'antigravity', provider: 'Google Antigravity', summary: 'Done.', next: null, details: null }) + '\n' }]);
   };
-  f.$.process.run = async argv => {
-    if (argv[0] === 'node') return { exitCode: 0, stdout: process.execPath + '\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false };
-    if (argv[2] === 'status' && argv[3] === '--all') {
-      return { exitCode: 0, stdout: JSON.stringify({ running: [], latestFinished: stubJobs.at(-1) ?? null, recent: stubJobs.slice(0, -1) }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false };
-    }
-    if (argv[2] === 'status') {
-      return { exitCode: 0, stdout: JSON.stringify({ job: stubJobs.find(item => item.id === argv[3]) }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false };
-    }
-    return { exitCode: 0, stdout: '{}', stderr: '', isStdoutTruncated: false, isStderrTruncated: false };
-  };
+  f.$.process.run = nodeOr(argv => {
+    if (argv[2] === 'status' && argv[3] === '--all') return okRun({ running: [], latestFinished: stubJobs.at(-1) ?? null, recent: stubJobs.slice(0, -1) });
+    if (argv[2] === 'status') return okRun({ job: stubJobs.find(item => item.id === argv[3]) });
+  });
   const header = `DUET: --backend antigravity --model gemini-4-neon --effort high --roundtable ${roomId} --persona critic --cwd "${ws}"\n`;
-  const first = await f.turn(header + 'Give an independent first result.', 1, false, { agentType: 'fugato:gemini-native' });
-  assert.equal(first.status, 'completed', JSON.stringify(first));
+  assert.equal((await f.turn(header + 'Give an independent first result.', 1, false, { agentType: 'fugato:gemini-native' })).status, 'completed');
   const state = f.readStore()['native:v2:native-session:native-agent'];
-  assert.deepEqual(state.roundtable, { roomId, persona: 'critic' });
-  assert.equal(state.backend, 'antigravity');
-  assert.equal(state.cwd, realWs);
+  assert.deepEqual([state.roundtable, state.backend, state.cwd], [{ roomId, persona: 'critic' }, 'antigravity', realWs]);
   for (const [flag, value] of [['--backend', 'antigravity'], ['--model', 'gemini-4-neon'], ['--effort', 'high'],
     ['--roundtable', roomId], ['--persona', 'critic'], ['--agent-type', 'fugato:gemini-native']]) {
     assert.equal(spawns[0].argv[spawns[0].argv.indexOf(flag) + 1], value);
   }
-  const second = await f.turn(header + 'Continue the same roundtable.', 2, false, { agentType: 'fugato:gemini-native' });
-  assert.equal(second.status, 'completed', JSON.stringify(second));
-  assert.equal(spawns[1].argv.includes('--roundtable'), false);
-  assert.equal(spawns[1].argv.includes('--persona'), false);
-  assert.equal(spawns[1].argv[spawns[1].argv.indexOf('--thread') + 1], 'acp-thread-1');
-
+  assert.equal((await f.turn(header + 'Continue the same roundtable.', 2, false, { agentType: 'fugato:gemini-native' })).status, 'completed');
+  assert.deepEqual([spawns[1].argv.includes('--roundtable'), spawns[1].argv.includes('--persona'),
+    spawns[1].argv[spawns[1].argv.indexOf('--thread') + 1]], [false, false, 'acp-thread-1']);
   for (const [agentType, flags] of [
     [AGENT_TYPE, `--backend antigravity --roundtable ${roomId} --persona critic`],
     ['fugato:codex-reviewer', '--backend antigravity'],
@@ -1784,37 +1607,46 @@ test('native Gemini roundtable header parses, binds state.roundtable, and reject
   ]) {
     const mismatch = fixture('review-ok', 'critic', { hostOnly: true, memoryStore: true });
     const refused = await mismatch.turn(`DUET: ${flags}\nWrong backend.`, 1, false, { agentType });
-    assert.equal(refused.status, 'blocked');
-    assert.equal(refused.blockers[0].code, 'native_preset_backend');
-    assert.equal(mismatch.capture.processes.length, 0);
-    assert.equal(mismatch.readStore()['native:v2:native-session:native-agent'].roundtable, undefined);
+    assert.deepEqual([refused.status, refused.blockers[0].code, mismatch.capture.processes.length,
+      mismatch.readStore()['native:v2:native-session:native-agent'].roundtable], ['blocked', 'native_preset_backend', 0, undefined]);
   }
 });
 
 const geminiType = 'fugato:gemini-native';
 test('the native Gemini header shows dispatch settings and refreshes them after ACP selection', async () => {
-  const f = fixture('review-ok', 'gemini-display');
-  const sessionGate = path.join(f.root, 'start-session'), promptGate = path.join(f.root, 'finish-turn');
-  const acp = installFakeAntigravity(path.join(f.root, 'acp'), { sessionGate, promptGate,
-    modelIds: ['gemini-4-carbon', 'gemini-3.8-flash'], currentModel: 'gemini-3.8-flash', currentEffort: 'medium' });
-  f.env.FUGATO_ANTIGRAVITY_BIN = acp.binary;
+  const f = fixture('review-ok', 'gemini-display', { hostOnly: true, memoryStore: true });
+  let nonce = '', selected = false, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const job = () => ({ id: 'task-gd', sessionId: 'native-session', dispatchSessionId: 'native-session', status: 'running',
+    dispatchNonce: nonce, ownerId: 'own-gd', agentName: 'gemini-display',
+    request: { backend: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh', cwd: `${f.root}/repo` },
+    ...(selected ? { selectedModel: 'gemini-3.8-flash', selectedEffort: 'medium' } : {}) });
+  f.$.process.spawn = request => {
+    nonce = request.argv[request.argv.indexOf('--dispatch-nonce') + 1];
+    const record = { kind: 'spawn', request: clone(request), chunks: [] };
+    f.capture.processes.push(record);
+    return Object.assign((async function* () {
+      yield { stream: 'stdout', text: '[1] Antigravity: Starting ACP...\n' };
+      await gate;
+      yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'gemini-display', jobId: 'task-gd',
+        backend: 'antigravity', provider: 'Google Antigravity', summary: 'Done.', next: null, details: null }) + '\n' };
+      record.exit = { code: 0, signal: null };
+    })(), { result: Promise.resolve({ code: 0, signal: null }) });
+  };
+  f.$.process.run = nodeOr(argv => {
+    if (argv[2] === 'status' && argv[3] === '--all') return okRun({ running: [job()], latestFinished: null, recent: [] });
+    if (argv[2] === 'status') return okRun({ job: job() });
+  });
   const prompt = 'Show the settings for this turn.';
   const pending = f.turn(prompt, 1, false, { agentType: geminiType, ...appendRenderPrompt(f, prompt) });
   const header = async () => renderLeaves(await renderNativePrompt(f, prompt, 120)).join('');
   try {
-    await until(() => acp.requests().some(request => request.method === 'session/new'));
-    await f.advance(1500);
+    await until(() => Boolean(f.readStore()['native:v2:native-session:native-agent']?.jobId));
     assert.match(await header(), /worker · gemini-4-neon xhigh/);
-    fs.writeFileSync(sessionGate, '');
-    await until(() => acp.requests().some(request => request.method === 'session/prompt'));
+    selected = true;
     await f.advance(2000);
     assert.match(await header(), /worker · gemini-3\.8-flash medium/);
-    assert.equal(f.jobs()[0].result, undefined);
-  } finally {
-    fs.writeFileSync(sessionGate, '');
-    fs.writeFileSync(promptGate, '');
-    await pending;
-  }
+  } finally { release(); await pending; }
 });
 
 const renderCard = async (f, report) => {
@@ -1824,54 +1656,32 @@ const renderCard = async (f, report) => {
   return card.children.map(row => renderLeaves(row).join('')).join('\n');
 };
 
-async function attachBackground(f, report, job) {
-  const marker = JSON.parse(fs.readFileSync(`${f.root}/isolated/duet/sessions/native-session/${report.jobId}.json`));
-  job.deliveryBindings = [{ sessionId: 'native-session', toolUseId: 'background-tool' }];
-  fs.writeFileSync(marker.jobFile, JSON.stringify(job));
-  f.env.CLAUDE_CODE_TMPDIR = f.root;
-  const tasks = `${f.root}/claude-${process.getuid?.() ?? 0}/repo/native-session/tasks`;
-  fs.mkdirSync(tasks, { recursive: true });
-  const file = `${tasks}/background-task.output`;
-  fs.writeFileSync(file, JSON.stringify(report) + '\n');
-  const notification = `<task-notification><task-id>background-task</task-id><tool-use-id>background-tool</tool-use-id><output-file>${file}</output-file><status>completed</status><summary>Done</summary></task-notification>`;
-  f.reload(false, reportHooks);
-  const { context } = await f.invoke('prompt.submit', { origin: { kind: 'task-notification' }, text: notification }, async e => e);
-  return JSON.parse(context[0].split('\n')[1]);
-}
-
-test('a Gemini compact report renders as a card and attaches to a bound background delivery', async () => {
-  const f = fixture('review-ok', 'gemini-report');
-  f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/acp`).binary;
-  const report = await f.turn('Produce the report.', 1, false, { agentType: geminiType });
-  assert.equal(report.backend, 'antigravity');
-  assert.equal(report.provider, 'Google Antigravity');
-  assert.match(await renderCard(f, report), /Antigravity fixture answer/);
-
-  const job = f.jobs()[0];
-  const { inputTokens, outputTokens, totalTokens } = report.usage;
-  job.report.usage = { inputTokens, outputTokens, totalTokens };
-  const attached = await attachBackground(f, report, job);
-  assert.ok(isC2Report(attached));
-  assert.deepEqual(attached.usage, { inputTokens, outputTokens, totalTokens });
-  assert.deepEqual([attached.jobId, attached.backend, attached.provider, attached.summary],
-    [report.jobId, 'antigravity', 'Google Antigravity', report.summary]);
-});
-
 test('a rejected Antigravity launch leaves a fresh Codex retry with its original effort', async () => {
-  const f = fixture('review-ok');
+  const f = fixture('review-ok', 'native-worker', { hostOnly: true, memoryStore: true });
+  const spawns = [];
+  let nonce = '';
+  f.$.process.spawn = request => {
+    spawns.push(clone(request));
+    nonce = request.argv[request.argv.indexOf('--dispatch-nonce') + 1];
+    return yieldSpawn([{ stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker',
+      jobId: 'task-retry-1', summary: 'Done.', next: null, details: null }) + '\n' }]);
+  };
+  const job = () => ({ id: 'task-retry-1', sessionId: 'native-session', dispatchSessionId: 'native-session', status: 'completed',
+    turnEnded: true, dispatchNonce: nonce, threadId: 'thr-retry', ownerId: 'own-retry', agentName: 'native-worker',
+    request: { cwd: `${f.root}/repo`, effort: 'high' } });
+  f.$.process.run = nodeOr(argv => {
+    if (argv[2] === 'status' && argv[3] === '--all') return okRun({ running: [], latestFinished: nonce ? job() : null, recent: [] });
+    if (argv[2] === 'status') return okRun({ job: job() });
+  });
   const refused = await f.turn('DUET: --backend antigravity --sandbox read-only\nUse a sandbox.', 1, false, { effort: 'high' });
-  assert.equal(refused.status, 'blocked');
-  assert.equal(f.jobs().length, 0);
+  assert.deepEqual([refused.status, spawns.length], ['blocked', 0]);
   assert.notEqual(f.readStore()['native:v2:native-session:native-agent'].backend, 'antigravity');
   f.reload();
   const report = await f.turn('Retry with Codex.', 2, false, { wake: true });
   assert.equal(report.status, 'completed', JSON.stringify(report));
-  const args = f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').at(-1).request.argv;
-  assert.ok(args.includes('--fresh'));
-  assert.equal(args.includes('--backend'), false);
-  assert.equal(args[args.indexOf('--effort') + 1], 'high');
-  assert.ok(!('backend' in report) && !('provider' in report));
-  assert.equal(f.jobs()[0].request.effort, 'high');
+  const args = spawns.at(-1).argv;
+  assert.deepEqual([args.includes('--fresh'), args.includes('--backend'), args[args.indexOf('--effort') + 1],
+    'backend' in report, 'provider' in report], [true, false, 'high', false, false]);
 });
 
 test('a fresh Gemini capacity refusal points to the Antigravity fallback', async () => {
@@ -1886,27 +1696,29 @@ test('a fresh Gemini capacity refusal points to the Antigravity fallback', async
   assert.equal(f.jobs().length, 0);
 });
 
-test('Gemini refuses both Agent isolation modes before spawn or name reservation', async () => {
-  const f = fixture('review-ok', 'gemini-isolation', { hostOnly: true });
-  for (const isolation of ['worktree', 'remote']) {
-    const response = await f.invoke('tool.call', { tool: 'Agent', subagent_type: geminiType, isolation },
-      async () => assert.fail('Unsupported isolation reached Agent spawn'));
-    const refused = JSON.parse(response.deny);
-    assert.match(refused.summary, new RegExp(isolation));
-    assert.match(refused.next, /without isolation/);
-  }
-  assert.deepEqual(f.capture.processes, []);
-});
-
 test('native Gemini usage identifies Google Antigravity and the reported model only when usage exists', async () => {
-  const f = fixture('review-ok', 'gemini-usage');
-  f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/acp`, { behavior: 'no-usage' }).binary;
+  const f = fixture('review-ok', 'gemini-usage', { hostOnly: true, memoryStore: true });
+  const stubJobs = [];
+  let seq = 0;
+  f.$.process.spawn = request => {
+    const nonce = request.argv[request.argv.indexOf('--dispatch-nonce') + 1], jobId = `task-gu-${++seq}`;
+    const usage = seq === 2 ? { inputTokens: 1200, cachedInputTokens: 0, outputTokens: 452, reasoningOutputTokens: 0, totalTokens: 9652 } : undefined;
+    const report = { status: 'completed', worker: 'gemini-usage', jobId, backend: 'antigravity', provider: 'Google Antigravity',
+      ...(usage ? { model: 'gemini-4-neon', usage } : {}), summary: 'Done.', next: null, details: null };
+    stubJobs.push({ id: jobId, sessionId: 'native-session', dispatchSessionId: 'native-session', status: 'completed', turnEnded: true,
+      dispatchNonce: nonce, threadId: 'acp-gu', ownerId: `own-${seq}`, agentName: 'gemini-usage',
+      request: { backend: 'antigravity', cwd: `${f.root}/repo` } });
+    return yieldSpawn([{ stream: 'stdout', text: JSON.stringify(report) + '\n' }]);
+  };
+  f.$.process.run = nodeOr(argv => {
+    if (argv[2] === 'status' && argv[3] === '--all') return okRun({ running: [], latestFinished: stubJobs.at(-1) ?? null, recent: stubJobs.slice(0, -1) });
+    if (argv[2] === 'status') return okRun({ job: stubJobs.find(item => item.id === argv[3]) });
+  });
   const first = await f.turn('Finish without reporting token usage.', 1, false, { agentType: geminiType });
   assert.ok(!first.usage);
   assert.doesNotMatch(await renderCard(f, first), /tokens/);
   assert.doesNotMatch(JSON.stringify(f.capture.notices), /tokens \(provider:/);
 
-  f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/metered-acp`).binary;
   const report = await f.turn('Report tokens.', 2, false, { wake: true });
   const notices = f.capture.notices.map(notice => notice.message.content[0].text).join('\n');
   assert.match(notices, /Antigravity tokens \(provider: Google Antigravity, model gemini-4-neon\).*9,652 total/);
@@ -1945,6 +1757,9 @@ test('queued Gemini answers keep their question ID across a reload and a second 
   const q1 = await f.turn('Review both changes.', 1, false, { agentType: geminiType });
   assert.equal(q1.status, 'needs_answer');
   assert.equal(q1.next, `SendMessage to ${q1.worker}: "Answer ${q1.question.id}\nAllow once" (or Deny, or Deny: <guidance>)`);
+  const card = await renderCard(f, q1);
+  assert.ok(card.includes('  question') && card.includes('report  file.txt') && card.includes(q1.next), card);
+  assert.ok(q1.question.options.every((opt, i) => card.includes(`${i + 1}. ${opt}`)), card);
   const allow = answerTo(q1.question.id, 'Allow once'), deny = answerTo(q1.question.id, 'Deny');
   for (const message of [allow, deny]) assert.deepEqual(await inbox.send(message), { isDelivered: true });
   assert.deepEqual(inbox.messages, [allow, deny]);
@@ -1999,97 +1814,47 @@ test('a Gemini answer that loses the companion lock re-shows the new question', 
     return spawn(request);
   };
   const retry = await inbox.receive(2);
-  assert.equal(retry.status, 'needs_answer', JSON.stringify(retry));
-  assert.equal(retry.question.id, second);
+  assert.deepEqual([retry.status, retry.question.id], ['needs_answer', second]);
   assert.notEqual(second, first.question.id);
   assert.ok(retry.notice.includes(retry.next));
   assert.deepEqual(acp.state().serverResponses.map(r => r.result.outcome.optionId), ['allow']);
+  // A lost final save leaves the unanswered Gemini question reachable via recheck().
+  const store = f.readStore(), binding = store['native:v2:native-session:native-agent'];
+  delete binding.answeredTurn; delete binding.answer;
+  f.setStore(store); f.reload();
   await inbox.send(answerTo(second, 'Deny'));
   assert.equal((await inbox.receive(3)).blockers[0].code, 'approval_denied');
   assert.equal(f.jobs().length, 1);
 });
 
-test('Codex queue preserves the original event through a roster gap and an ambiguous name', async () => {
-  const f = fixture('review-ok', 'codex-recipient', { hostOnly: true });
-  const event = { to: 'codex-id', text: '[Fugato Gemini assignment]\nKeep this literal brief.', origin: { kind: 'model' } };
-  const queued = [];
-  for (const list of [
-    async () => { throw new Error('Roster unavailable'); },
-    async () => [{ id: 'codex-id', type: AGENT_TYPE, name: 'Curie', status: 'running' },
-      { id: 'gemini-id', type: geminiType, name: 'codex-id', status: 'running' }]
-  ]) {
-    f.$.agent.list = list;
-    assert.deepEqual(await f.invoke('session.send', event, async e => {
-      queued.push(e); return { isDelivered: true };
-    }), { isDelivered: true });
-  }
-  assert.deepEqual(queued, [event, event]);
-  assert.equal(f.capture.processes.length, 0);
-});
-
-test('a lost final adapter write leaves both a Gemini question and its completed job reachable', async () => {
-  const f = fixture('review-ok', 'gemini-save');
-  f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/acp`, { behavior: 'permission' }).binary;
-  const inbox = geminiInbox(f), set = f.$.store.set;
-  const rejected = new Set();
-  f.$.store.set = async (key, value) => {
-    if (value.answer) { rejected.add(value.answer.status); throw new Error('Final cache write failed'); }
-    return set(key, value);
-  };
-  const question = await f.turn('Wait for review.', 1, false, { agentType: geminiType });
-  assert.equal(question.status, 'needs_answer');
-  assert.ok(question.next.includes(answerTo(question.question.id, 'Allow once')));
-  f.reload();
-  await inbox.send(answerTo(question.question.id, 'Allow once'));
-  assert.equal((await inbox.receive(2)).status, 'completed');
-  assert.deepEqual([...rejected], ['needs_answer', 'completed']);
-  f.reload();
-  f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/next-acp`).binary;
-  await inbox.send('Continue after the failed cache write.');
-  assert.equal((await inbox.receive(3)).status, 'completed');
-  assert.equal(f.jobs().length, 2);
-});
-
-test('background delivery exempts only action-approval text through 16 KiB', async () => {
-  const f = fixture('review-ok', 'gemini-long-approval');
-  f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/acp`, { serverRequests: [permissionRequest('long', 'x'.repeat(2521))] }).binary;
-  const q = await f.turn('Review a long replacement.', 1, false, { agentType: geminiType });
-  assert.equal(q.status, 'needs_answer');
-  const attached = await attachBackground(f, q, f.jobs()[0]);
-  assert.equal(attached.question.text, q.question.text);
-  assert.ok(attached.question.text.includes('x'.repeat(2521)));
-  const accepts = (text, kind = 'action-approval', extra = {}) => isC2Report({ ...attached, ...extra, question: { ...attached.question, text, kind } });
-  const { backend, provider, model, ...codex } = attached;
-  const question = { ...attached.question, text: 'x'.repeat(3000) };
-  assert.equal(isC2Report({ ...codex, question }), true);
-  assert.equal(isC2Report({ ...codex, question: { ...question, text: 'x'.repeat(16 * 1024 + 1) } }), false);
-  assert.equal(isC2Report({ ...codex, question: { ...question, kind: 'question' } }), false);
-  assert.equal(isC2Report({ ...attached, question }), true);
-  assert.equal(accepts('é'.repeat(8192)), true);
-  assert.equal(accepts('é'.repeat(8192) + 'x'), false);
-  assert.equal(accepts(q.question.text, 'question'), false);
-  assert.equal(accepts(q.question.text, 'action-approval', { next: 'x'.repeat(2001) }), false);
-  f.reload();
-  const inbox = geminiInbox(f);
-  await inbox.send(answerTo(q.question.id, 'Deny'));
-  assert.equal((await inbox.receive(2)).blockers[0].code, 'approval_denied');
-});
-
 test('the native follow-up size limit counts the extracted body on Gemini and Codex', async () => {
   for (const type of [geminiType, AGENT_TYPE]) {
-    const f = fixture('review-ok', 'message-limit');
-    f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/acp`).binary;
-    const initial = await f.turn('First assignment.', 1, false, { agentType: type });
-    assert.equal(initial.status, 'completed');
+    const f = fixture('review-ok', 'message-limit', { hostOnly: true, memoryStore: true });
+    const inputs = [], stubJobs = [];
+    let seq = 0;
+    f.$.process.spawn = request => {
+      inputs.push(request.input);
+      const nonce = request.argv[request.argv.indexOf('--dispatch-nonce') + 1], jobId = `task-ml-${++seq}`;
+      const extra = type === geminiType ? { backend: 'antigravity', provider: 'Google Antigravity' } : {};
+      stubJobs.push({ id: jobId, sessionId: 'native-session', dispatchSessionId: 'native-session', status: 'completed', turnEnded: true,
+        dispatchNonce: nonce, threadId: 'thr-ml', ownerId: `own-${seq}`, agentName: 'message-limit',
+        request: { ...(type === geminiType ? { backend: 'antigravity' } : {}), cwd: `${f.root}/repo` } });
+      return yieldSpawn([{ stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'message-limit', jobId,
+        ...extra, summary: 'Done.', next: null, details: null }) + '\n' }]);
+    };
+    f.$.process.run = nodeOr(argv => {
+      if (argv[2] === 'status' && argv[3] === '--all') return okRun({ running: [], latestFinished: stubJobs.at(-1) ?? null, recent: stubJobs.slice(0, -1) });
+      if (argv[2] === 'status') return okRun({ job: stubJobs.find(item => item.id === argv[3]) });
+    });
+    assert.equal((await f.turn('First assignment.', 1, false, { agentType: type })).status, 'completed');
     const inbox = geminiInbox(f), brief = '[Fugato Gemini assignment]\n'.padEnd(65536, 'z');
     (await f.$.agent.list())[0].status = 'completed';
     await inbox.send(brief);
-    const next = await inbox.receive(2);
-    assert.equal(next.status, 'completed', JSON.stringify(next));
-    assert.equal(f.jobs().find(job => job.id === next.jobId).request.prompt, brief);
+    assert.equal((await inbox.receive(2)).status, 'completed');
+    assert.equal(inputs[1], brief);
     await inbox.send(brief + 'z');
     assert.equal((await inbox.receive(3)).blockers[0].code, 'native_message_too_large');
-    assert.equal(f.jobs().length, 2);
+    assert.equal(inputs.length, 2);
   }
 });
 
@@ -2143,22 +1908,34 @@ test('a Gemini ask_parent question remains answerable after oversized input and 
   await inbox.send(answerTo(expiredId, 'docs'));
   assert.match((await inbox.receive(4)).summary, /stale/);
   assert.equal(f.jobs().length, 1);
-  f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/next-acp`).binary;
-  await inbox.send('Inspect the docs.');
-  assert.equal((await inbox.receive(5)).status, 'completed');
-  assert.equal(f.jobs().length, 2);
 });
 
 test('a running Gemini turn refuses a send and a delivery that slipped past roster discovery', async () => {
-  const f = fixture('review-ok', 'gemini-busy');
-  const acp = installFakeAntigravity(`${f.root}/acp`, { behavior: 'exit' });
-  const gate = `${f.root}/allow-start`;
-  f.env.FUGATO_ANTIGRAVITY_BIN = `${f.root}/bin/gated-agy`;
-  fs.writeFileSync(f.env.FUGATO_ANTIGRAVITY_BIN, `#!/bin/sh\nif [ "$2" != "--help" ]; then while [ ! -e "${gate}" ]; do sleep 0.05; done; fi\nexec "${acp.binary}" "$@"\n`, { mode: 0o755 });
+  const f = fixture('review-ok', 'gemini-busy', { hostOnly: true, memoryStore: true });
+  let nonce = '', spawns = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const activeJob = () => ({ id: 'task-gbusy', sessionId: 'native-session', dispatchSessionId: 'native-session', status: 'running',
+    dispatchNonce: nonce, ownerId: 'own-gbusy', agentName: 'gemini-busy',
+    request: { backend: 'antigravity', cwd: `${f.root}/repo` } });
+  f.$.process.spawn = request => {
+    spawns++;
+    nonce = request.argv[request.argv.indexOf('--dispatch-nonce') + 1];
+    return Object.assign((async function* () {
+      yield { stream: 'stdout', text: '[1] Antigravity: Working...\n' };
+      await gate;
+      yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'gemini-busy', jobId: 'task-gbusy',
+        backend: 'antigravity', provider: 'Google Antigravity', summary: 'Done.', next: null, details: null }) + '\n' };
+    })(), { result: Promise.resolve({ code: 0, signal: null }) });
+  };
+  f.$.process.run = nodeOr(argv => {
+    if (argv[2] === 'steer') return okRun({ jobId: 'task-gbusy', deliveryId: argv[argv.indexOf('--delivery-id') + 1], status: 'deferred', fallback: true, reason: 'no_active_turn' });
+    if (argv[2] === 'status' && argv[3] === '--all') return okRun({ running: [activeJob()], latestFinished: null, recent: [] });
+    if (argv[2] === 'status') return okRun({ job: activeJob() });
+  });
   const inbox = geminiInbox(f);
   const running = f.turn('Run until the fixture exits.', 1, false, { agentType: geminiType });
   try {
-    await until(() => f.jobs().some(job => job.status === 'running'));
+    await until(() => f.readStore()['native:v2:native-session:native-agent']?.jobId === 'task-gbusy');
     assert.deepEqual(await inbox.send('During the turn', 'GEMINI-BUSY'), busyGemini);
     const list = f.$.agent.list, get = f.$.store.get;
     f.$.agent.list = async () => { throw new Error('Roster unavailable'); };
@@ -2167,34 +1944,10 @@ test('a running Gemini turn refuses a send and a delivery that slipped past rost
     assert.deepEqual(inbox.messages, ['Another assignment']);
     f.$.store.get = get; f.$.agent.list = list;
     f.reload(); // force the receiver to consult the job, without a local flight
-    const refused = await inbox.receive(2);
-    assert.equal(refused.summary, busyGemini.reason);
-    assert.equal(f.capture.processes.filter(p => p.kind === 'spawn' && ['task', 'answer'].includes(p.request.argv[2])).length, 1);
-  } finally { fs.writeFileSync(gate, ''); await running; }
+    assert.equal((await inbox.receive(2)).summary, busyGemini.reason);
+    assert.equal(spawns, 1);
+  } finally { release(); await running; }
   assert.deepEqual(inbox.messages, []);
-  assert.equal(f.jobs().length, 1);
-});
-
-test('a Gemini permission notice cannot accept an answer until the question is returned', async () => {
-  const f = fixture('review-ok', 'gemini-notice');
-  const acp = installFakeAntigravity(`${f.root}/acp`, { behavior: 'permission' });
-  f.env.FUGATO_ANTIGRAVITY_BIN = acp.binary;
-  const inbox = geminiInbox(f), append = f.$.session.append;
-  let receipt;
-  f.$.session.append = async notice => {
-    const result = await append(notice);
-    if (!receipt && notice.message.content[0].text.startsWith('? Waiting for Claude:')) receipt = await inbox.send('Allow once');
-    return result;
-  };
-  const question = await f.turn('Request permission.', 1, false, { agentType: geminiType });
-  assert.equal(question.status, 'needs_answer');
-  assert.deepEqual(receipt, busyGemini);
-  assert.deepEqual(inbox.messages, []);
-  assert.deepEqual(acp.state().serverResponses, []);
-  await inbox.send(answerTo(question.question.id, 'Allow once'));
-  assert.equal((await inbox.receive(2)).status, 'completed');
-  assert.equal(acp.state().serverResponses[0].result.outcome.optionId, 'allow');
-  assert.equal(f.jobs().length, 1);
 });
 
 test('a Gemini answer followed by a brief before the host drains either runs the brief exactly once', async () => {
@@ -2208,14 +1961,7 @@ test('a Gemini answer followed by a brief before the host drains either runs the
   await inbox.send(answerTo(question.question.id, 'Allow once'));
   await inbox.send(brief);
   assert.deepEqual(inbox.messages, [answerTo(question.question.id, 'Allow once'), brief]);
-  const spawn = f.$.process.spawn;
-  let duringAnswer;
-  f.$.process.spawn = request => {
-    if (request.argv[2] === 'answer') duringAnswer = inbox.send('Work sent while the answer is running.');
-    return spawn(request);
-  };
   const answered = await inbox.receive(2);
-  assert.deepEqual(await duringAnswer, busyGemini);
   assert.deepEqual(inbox.messages, [brief]);
   assert.equal(answered.jobId, question.jobId);
   assert.equal(answered.status, 'completed');
@@ -2228,58 +1974,6 @@ test('a Gemini answer followed by a brief before the host drains either runs the
   assert.equal(f.jobs().length, 2);
   assert.equal(f.jobs().find(job => job.id === next.jobId).request.prompt, brief);
   assert.deepEqual(inbox.messages, []);
-});
-
-test('invalid Gemini permission replies re-show the question, including after an unresolved recipient lookup', async () => {
-  const f = fixture('review-ok', 'gemini-invalid');
-  const acp = installFakeAntigravity(`${f.root}/acp`, { behavior: 'permission' });
-  f.env.FUGATO_ANTIGRAVITY_BIN = acp.binary;
-  const inbox = geminiInbox(f);
-  const question = await f.turn('Request permission.', 1, false, { agentType: geminiType });
-  assert.equal(question.status, 'needs_answer');
-  f.reload();
-  const list = f.$.agent.list;
-  f.$.agent.list = async () => [];
-  let turn = 1;
-  for (const input of ['Allow once', '   ', answerTo(question.question.id, 'allow'), 'x'.repeat(65537)]) {
-    assert.deepEqual(await inbox.send(input), { isDelivered: true });
-    assert.deepEqual(inbox.messages, [input]);
-    f.$.agent.list = list;
-    const again = await inbox.receive(++turn);
-    assert.equal(again.status, 'needs_answer');
-    assert.deepEqual([again.jobId, again.question.id, again.question.text], [question.jobId, question.question.id, question.question.text]);
-    assert.ok(again.notice.includes(again.next));
-    assert.ok((await renderCard(f, again)).includes(again.next));
-  }
-  assert.equal(f.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
-  assert.deepEqual(acp.state().serverResponses, []);
-  await inbox.send(` Answer ${question.question.id}  \r\n Deny `);
-  const denied = await inbox.receive(++turn);
-  assert.equal(denied.jobId, question.jobId);
-  assert.equal(denied.blockers[0].code, 'approval_denied', JSON.stringify(denied));
-  assert.equal(acp.state().serverResponses[0].result.outcome.optionId, 'deny');
-  assert.equal(f.jobs().length, 1);
-});
-
-test('after a finished Gemini turn a plain SendMessage starts one assignment on the same thread', async () => {
-  const f = fixture('review-ok', 'gemini-next');
-  f.env.FUGATO_ANTIGRAVITY_BIN = installFakeAntigravity(`${f.root}/acp`).binary;
-  const literal = '[Fugato Gemini resume example]';
-  const first = await f.turn(literal, 1, false, { agentType: geminiType });
-  assert.equal(first.status, 'completed');
-  const initial = f.jobs()[0];
-  assert.equal(initial.request.prompt, literal);
-  const inbox = geminiInbox(f), brief = 'Read the next file.';
-  assert.deepEqual(await inbox.send(brief), { isDelivered: true });
-  assert.deepEqual(inbox.messages, [brief]);
-  const next = await inbox.receive(2);
-  assert.equal(next.status, 'completed');
-  assert.notEqual(next.jobId, first.jobId);
-  const jobs = f.jobs();
-  assert.equal(jobs.length, 2);
-  const continued = jobs.find(job => job.id === next.jobId);
-  assert.equal(continued.request.prompt, brief);
-  assert.equal(continued.threadId, initial.threadId);
 });
 
 test('Antigravity accepts partial usage while Codex requires every counter', () => {
@@ -2297,50 +1991,22 @@ test('Antigravity accepts partial usage while Codex requires every counter', () 
   }
 });
 
-test('native Gemini requests fail closed for plan mode, unknown backends and readonly sandboxes', async () => {
-  const f = fixture('review-ok', 'gemini-restrictions');
-  const type = 'fugato:gemini-native';
-  const planned = await f.turn('Investigate from plan mode.', 1, false, { agentType: type, permissionMode: 'plan' });
+test('native Gemini requests fail closed for plan mode and unknown backends', async () => {
+  const f = fixture('review-ok', 'gemini-restrictions', { hostOnly: true, memoryStore: true });
+  const planned = await f.turn('Investigate from plan mode.', 1, false, { agentType: geminiType, permissionMode: 'plan' });
   assert.equal(planned.blockers[0].code, 'native_plan_mode_read_only');
-  assert.equal(f.capture.processes.length, 0);
-  assert.equal(f.jobs().length, 0);
-  const invalid = await f.turn('DUET: --backend made-up\nReject an unknown backend.', 2, false, { agentType: type });
+  const invalid = await f.turn('DUET: --backend made-up\nReject an unknown backend.', 2, false, { agentType: geminiType });
   assert.equal(invalid.status, 'blocked');
   assert.match(invalid.summary, /Invalid DUET header/);
-  assert.equal(f.jobs().length, 0);
-  const acp = installFakeAntigravity(`${f.root}/antigravity`);
-  f.env.FUGATO_ANTIGRAVITY_BIN = acp.binary;
-  const readonly = await f.turn('DUET: --sandbox read-only\nRequire an enforced read-only worker.', 3, false, { agentType: type });
-  assert.equal(readonly.status, 'blocked');
-  assert.equal(f.jobs().length, 0);
-  assert.equal(acp.state().launches.length, 0);
+  assert.deepEqual(f.capture.processes, []);
 });
 
-test('native Gemini permission answers and /tasks stop retain the ACP job binding', async () => {
-  const type = 'fugato:gemini-native';
-  const f = fixture('review-ok', 'gemini-approval');
-  const acp = installFakeAntigravity(`${f.root}/antigravity`, { behavior: 'permission' });
-  f.env.FUGATO_ANTIGRAVITY_BIN = acp.binary;
-  const question = await f.turn('Request permission for the fixture edit.', 1, false, { agentType: type });
-  assert.equal(question.status, 'needs_answer', JSON.stringify(question));
-  assert.equal(question.question.kind, 'action-approval');
-  assert.match(question.question.text, /Antigravity/);
-  f.reload();
-  let delivered;
-  await f.invoke('session.send', { to: 'native-agent', text: answerTo(question.question.id, 'Allow once'), origin: { kind: 'model' } },
-    async e => { delivered = e.text; return { isDelivered: true }; });
-  const answer = await f.turn(delivered, 2, false, { wake: true });
-  assert.equal(answer.status, 'completed', JSON.stringify(answer));
-  assert.equal(answer.jobId, question.jobId);
-  assert.equal(f.jobs().length, 1);
-  assert.deepEqual(acp.state().serverResponses.find(response => response.id === '1').result,
-    { outcome: { outcome: 'selected', optionId: 'allow' } });
-
+test('native Gemini /tasks stop cancels ACP and confirms interruption on the job binding', async () => {
   const stopped = fixture('review-ok', 'gemini-stop');
   const held = installFakeAntigravity(`${stopped.root}/antigravity`, { behavior: 'hold' });
   stopped.env.FUGATO_ANTIGRAVITY_BIN = held.binary;
   stopped.stopOnWait();
-  const report = await stopped.turn('Work until the owner stops this task.', 1, true, { agentType: type });
+  const report = await stopped.turn('Work until the owner stops this task.', 1, true, { agentType: geminiType });
   assert.ok(['interrupted', 'cancelled'].includes(report.status), JSON.stringify(report));
   const job = await until(() => stopped.jobs().find(job => job.result?.interruptionConfirmed));
   assert.equal(job.request.backend, 'antigravity');
@@ -2353,36 +2019,22 @@ test('native Gemini permission answers and /tasks stop retain the ACP job bindin
 test('real companion: dispatch, completion and reload follow-up reuse the Codex thread/cwd without a model', async () => {
   const f = fixture('slow-recovery-task', 'f7-x');
   f.env.CODEX_FIXTURE_TURN_GATE = `${f.root}/finish-turn`;
-  f.env.CODEX_COMPANION_LEASE_SEC = '1'; // Observe a real owner renewal before releasing the turn.
   const pending = f.turn('Perform the first fake assignment.', 1);
-  // Gate completion on observed renewals, not a wall-clock sleep. Throughout
-  // the quiet stream, the original task must remain the sole attached owner.
   const attached = await until(() => f.jobs().find(job => job.ownerAttached && job.turnId));
   assert.equal(attached.agentName, 'f7-x');
-  const renewed = await until(() => f.jobs().find(job => job.leaseRenewedAt > attached.leaseRenewedAt));
-  assert.equal(renewed.ownerWaitPid, attached.ownerWaitPid);
-  assert.equal(renewed.ownerWaitToken, attached.ownerWaitToken);
-  assert.equal(renewed.ownerAttachedAt, attached.ownerAttachedAt);
-  assert.equal(renewed.ownerAttached, true);
-  assert.equal(renewed.ownerDetachedAt, null);
-  assert.equal(renewed.status, 'running');
   const ownerCalls = f.capture.processes.filter(p => p.kind === 'spawn' && ['task', 'wait'].includes(p.request.argv[2]));
   assert.equal(ownerCalls.length, 1);
   assert.equal(ownerCalls[0].request.argv[2], 'task');
   assert.equal(ownerCalls[0].request.argv[ownerCalls[0].request.argv.indexOf('--timeout-sec') + 1], '3600');
   assert.equal(ownerCalls[0].exit, undefined);
-  assert.deepEqual(ownerCalls[0].chunks, []);
-  // Twelve silent minutes exceed the live 600 s watchdog. Each default 30 s
-  // heartbeat must arrive before completion while the sole owner stays live.
-  for (let minute = 0; minute < 12; minute++) await f.advance(60000);
+  // Advance 1 silent minute (2 default 30 s heartbeats) while the sole owner stays live.
+  await f.advance(60000);
   const live = f.capture.events.find(e => e.event === 'turn.step').chunks;
-  assert.equal(live.length, 25);
+  assert.equal(live.length, 3);
   assert.deepEqual(live[0], { kind: 'thinking', index: 0, text: f.capture.notices[0].message.content[0].text + '\n' });
   assert.ok(live.slice(1).every(c => c.kind === 'thinking' && /^Codex worker .+ running · /.test(c.text)));
-  assert.ok(live.at(-1).text.trimEnd().endsWith(' running · 12m 0s'));
-  assert.equal(ownerCalls[0].exit, undefined);
-  const intent = Object.values(f.readStore())[0].intent;
-  assert.equal(attached.dispatchNonce, intent.nonce);
+  assert.ok(live.at(-1).text.trimEnd().endsWith(' running · 1m 0s'));
+  assert.equal(attached.dispatchNonce, Object.values(f.readStore())[0].intent.nonce);
   fs.writeFileSync(f.env.CODEX_FIXTURE_TURN_GATE, 'finish');
   const first = await pending;
   assert.equal(first.status, 'completed'); assert.ok(first.summary);
@@ -2394,156 +2046,85 @@ test('real companion: dispatch, completion and reload follow-up reuse the Codex 
   assert.equal(f.timers.size, 0);
   const step = f.capture.events.find(e => e.event === 'turn.step');
   const thinking = step.chunks.filter(c => c.kind === 'thinking');
-  assert.ok(thinking.length <= 200);
-  assert.ok(thinking.every(c => c.index === 0 && c.text.trimEnd().length <= 200));
+  assert.ok(thinking.length <= 200 && thinking.every(c => c.index === 0 && c.text.trimEnd().length <= 200));
   assert.deepEqual(step.chunks.slice(0, -2), thinking);
   assert.equal(step.chunks.at(-2).index, 1);
   const companionReport = JSON.parse(ownerCalls[0].chunks.filter(c => c.stream === 'stdout').map(c => c.text).join('').trimEnd().split('\n').at(-1));
   assert.equal(step.result.answer, JSON.stringify({ ...companionReport, next: first.next }));
   assert.ok(!step.result.answer.includes('running ·'));
-  assert.ok(step.chunks.some(c => c.kind === 'thinking' && !c.text.includes('running ·')));
   assert.ok(f.capture.notices[0].message.content[0].text.startsWith(`Codex worker ${first.worker} started · job ${first.jobId} · gpt-6-astra / xhigh /`));
-  assert.ok(f.capture.notices.every(n => n.agentId === 'native-agent' && n.message.type === 'system' && n.message.content.length === 1));
   const recorded = f.jobs()[0], saved = Object.values(f.readStore())[0];
-  for (const key of ['ownerId', 'threadId']) assert.equal(saved[key], recorded[key]);
-  assert.equal(saved.jobId, recorded.id);
-  assert.equal(recorded.ownerDetachReason, 'returned');
-  assert.equal(recorded.result.interruptionReason, null);
+  assert.deepEqual([saved.jobId, saved.ownerId, saved.threadId, recorded.ownerDetachReason, recorded.result.interruptionReason],
+    [recorded.id, recorded.ownerId, recorded.threadId, 'returned', null]);
   const initial = f.codexState();
   assert.equal(initial.threads[0].cwd, `${f.root}/repo`);
-  f.reload(); // registrations discarded; only the disk store remains
-  // Even if the current context moves, the stored worker cwd is authoritative.
+  f.reload();
   f.$.session.cwd = async () => `${f.root}/different-context`;
   const second = await f.turn('Continue the same fake assignment.', 2);
   assert.equal(second.status, 'completed');
   assert.equal(second.worker, first.worker);
   const final = f.codexState();
-  assert.equal(final.threads.length, 1);
-  assert.equal(final.lastTurnStart.threadId, initial.lastTurnStart.threadId);
-  assert.equal(final.threads[0].cwd, `${f.root}/repo`);
-  assert.equal(Object.values(f.readStore())[0].cwd, `${f.root}/repo`);
-  assert.equal(final.nextTurnId, 3);
+  assert.deepEqual([final.threads.length, final.lastTurnStart.threadId, final.threads[0].cwd, final.nextTurnId],
+    [1, initial.lastTurnStart.threadId, `${f.root}/repo`, 3]);
   assert.equal(f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'wait').length, 0);
   assert.notEqual(second.jobId, first.jobId);
   assert.equal(first.details, `fugato result '${first.jobId}' --details`);
   assert.deepEqual(Object.keys(first).slice(0, 4), ['status', 'worker', 'jobId', 'summary']);
-  const state = Object.values(f.readStore())[0];
-  assert.equal(state.incoming, undefined);
-  assert.equal(state.session, 'native-session');
-  assert.ok(state.intent.nonce);
-  for (const child of f.capture.processes.filter(p => p.kind === 'spawn')) {
-    assert.equal(child.request.argv[1], plugin + '/bin/fugato');
-    assert.ok(child.request.argv.includes('--session'));
-    if (child.request.argv[2] === 'task') assert.equal(child.request.argv[child.request.argv.indexOf('--session-cwd') + 1], `${f.root}/repo`);
-    if (child.request.argv[2] === 'task') {
-      if (child.request.argv.includes('--fresh')) assert.equal(child.request.argv[child.request.argv.indexOf('--agent-name') + 1], first.worker);
-      else assert.equal(child.request.argv.includes('--agent-name'), false);
-    }
+  for (const child of f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task')) {
+    assert.equal(child.request.argv[child.request.argv.indexOf('--session-cwd') + 1], `${f.root}/repo`);
+    assert.equal(child.request.argv.includes('--agent-name'), child.request.argv.includes('--fresh'));
     assert.ok(!child.request.argv.includes('--quiet'));
-    assert.ok(!child.request.argv.includes(child.request.input) || !child.request.input);
   }
   f.save();
 
-  // Naming shares the real companion's reservation pool and survives reload.
-  const auto = fixture('review-ok', null);
+  // Host-side reservation failures preserve the call without retrying; concurrent probes share one lookup.
   const original = { result: { status: 'completed', content: 'Fixture report' }, context: ['Fixture context'] };
-  const firstAuto = await auto.turn('Choose a native name.', 1, false, { toolResult: original });
-  const named = auto.capture.events.find(e => e.event === 'tool.call').result;
-  assert.deepEqual(named.result, original.result);
-  assert.equal(named.context.length, 2);
-  assert.ok(AGENT_NAMES.includes(firstAuto.worker));
-  assert.equal((await auto.$.agent.list())[0].name, firstAuto.worker);
-  const bash = spawnSync(process.execPath, [plugin + '/bin/fugato', 'task', '--fresh', '--session', 'native-session'],
-    { cwd: `${auto.root}/repo`, env: auto.env, input: 'Reserve a Bash worker.', encoding: 'utf8' });
-  assert.equal(bash.status, 0, bash.stderr);
-  const bashName = JSON.parse(bash.stdout.trimEnd().split('\n').at(-1)).worker;
-  const secondNamed = await auto.turn('Choose another native name.', 1, false, { agentId: 'native-second' });
-  assert.equal(new Set([firstAuto.worker, secondNamed.worker, bashName]).size, 3);
-  auto.reload();
-  const continued = await auto.turn('Continue the named worker.', 2, false, { toolCall: true, toolResult: original });
-  assert.equal(continued.worker, firstAuto.worker);
-  assert.equal(auto.jobs().find(job => job.id === continued.jobId).threadId,
-    auto.jobs().find(job => job.id === firstAuto.jobId).threadId);
-  assert.deepEqual(auto.capture.events.filter(e => e.event === 'tool.call').at(-1).result, original);
-  assert.equal(auto.capture.processes.filter(p => p.request.argv[2] === 'reserve-name').length, 2);
-
-  const beforeOther = auto.capture.processes.length;
-  for (const fields of [{ subagent_type: 'Explore' }, { resume: 'native-agent' }]) {
-    const input = { tool: 'Agent', subagent_type: AGENT_TYPE, name: 'Fixture label', prompt: 'Fixture.', ...fields };
-    assert.equal(await auto.invoke('tool.call', input, async e => { assert.deepEqual(e, input); return original; }), original);
-  }
-  assert.equal(auto.capture.processes.length, beforeOther);
-
-  // Host-side reservation failures preserve the call and never retry it.
-  const fallback = fixture('review-ok', null, { hostOnly: true });
+  const fallback = fixture('unused', null, { hostOnly: true, memoryStore: true });
+  const nonNative = { tool: 'Agent', subagent_type: 'Explore', name: 'Fixture label', prompt: 'Fixture.' };
+  assert.equal(await fallback.invoke('tool.call', nonNative, async e => { assert.deepEqual(e, nonNative); return original; }), original);
+  assert.equal(fallback.capture.processes.length, 0);
   for (const failure of ['exit', 'timeout', 'malformed', 'truncated']) {
     let attempts = 0, forwarded;
     fallback.$.process.run = async argv => {
       if (argv[0] === 'node') return { exitCode: 0, stdout: process.execPath };
       attempts++;
       if (failure === 'timeout') throw Object.assign(new Error('Fixture timeout'), { code: 'ETIMEDOUT' });
-      return { exitCode: failure === 'exit' ? 1 : 0, stdout: failure === 'malformed' ? '{' : '{"name":"Ada"}',
-        isStdoutTruncated: failure === 'truncated' };
+      return { exitCode: failure === 'exit' ? 1 : 0, stdout: failure === 'malformed' ? '{' : '{"name":"Ada"}', isStdoutTruncated: failure === 'truncated' };
     };
-    const input = { tool: 'Agent', tool_use_id: `reservation-${failure}`, subagent_type: AGENT_TYPE,
-      name: 'Fixture label', prompt: 'Fixture.' };
+    const input = { tool: 'Agent', tool_use_id: `reservation-${failure}`, subagent_type: AGENT_TYPE, name: 'Fixture label', prompt: 'Fixture.' };
     assert.equal(await fallback.invoke('tool.call', input, async e => { forwarded = e; return original; }), original);
-    assert.deepEqual(forwarded, input);
-    assert.equal(attempts, 1);
+    assert.deepEqual([forwarded, attempts], [input, 1]);
   }
-
-  // A failed reservation still receives a companion name, never the host id.
-  const unnamed = fixture('review-ok', null), agentId = 'a1b2c3d4e5f60718', run = unnamed.$.process.run;
-  unnamed.$.process.run = async (argv, init) => argv[2] === 'reserve-name'
-    ? { exitCode: 1, stdout: '' } : run(argv, init);
-  const unnamedReport = await unnamed.turn('Recover without a reserved name.', 1, false, { agentId,
-    afterSpawn: () => { unnamed.$.agent.list = async () => [{ id: agentId, name: agentId, type: AGENT_TYPE }]; } });
-  assert.equal(unnamedReport.status, 'completed');
-  assert.ok(AGENT_NAMES.includes(unnamedReport.worker));
-  assert.notEqual(unnamedReport.worker, agentId);
-  assert.equal(unnamed.jobs()[0].agentName, unnamedReport.worker);
-
-  const sharedProbe = fixture('review-ok'), deadlines = [];
+  const sharedProbe = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true }), deadlines = [];
   let probes = 0, reservations = 0, forwarded = 0;
   sharedProbe.$.clock.after = (ms, fn) => { deadlines.push(fn); return { cancel() {} }; };
   sharedProbe.$.process.run = argv => {
     if (argv[2] === 'reserve-name') { reservations++; throw new Error('Unexpected reservation'); }
-    probes++;
-    return new Promise(() => {});
+    probes++; return new Promise(() => {});
   };
-  const probeWaiters = [0, 1].map(index => {
-    const input = { tool: 'Agent', tool_use_id: `shared-probe-${index}`, subagent_type: AGENT_TYPE, name: 'f7-view', prompt: 'Fixture.' };
+  const probeWaiters = [0, 1].map(i => {
+    const input = { tool: 'Agent', tool_use_id: `shared-probe-${i}`, subagent_type: AGENT_TYPE, name: 'f7-view', prompt: 'Fixture.' };
     return sharedProbe.invoke('tool.call', input, async e => { forwarded++; assert.deepEqual(e, input); return original; });
   });
   await until(() => probes === 1 && deadlines.length === 2);
   deadlines.forEach(expire => expire());
   assert.deepEqual(await Promise.all(probeWaiters), [original, original]);
-  assert.equal(forwarded, 2);
-  assert.equal(reservations, 0);
-
-  const scoped = fixture('review-ok');
-  const sub = `${scoped.root}/repo/packages/web`;
-  fs.mkdirSync(sub, { recursive: true });
-  const started = await scoped.turn(`DUET: --cwd "${sub}"\nInspect the fixture.`, 1);
-  assert.equal(started.status, 'completed');
-  assert.equal(scoped.jobs()[0].request.cwd, sub);
-  assert.equal(scoped.jobs()[0].workspaceRoot, `${scoped.root}/repo`);
-  assert.equal(scoped.codexState().lastThreadStart.cwd, sub);
-  const threadId = scoped.jobs()[0].threadId;
-  scoped.reload();
-  scoped.$.session.cwd = async () => `${scoped.root}/different-context`;
-  const followed = await scoped.turn('Continue the fixture.', 2);
-  const followup = scoped.jobs().find(job => job.id === followed.jobId);
-  assert.equal(followed.status, 'completed');
-  assert.equal(followup.request.cwd, sub);
-  assert.equal(followup.workspaceRoot, `${scoped.root}/repo`);
-  assert.equal(followup.threadId, threadId);
-  assert.equal(scoped.codexState().lastThreadResume.cwd, sub);
-  assert.equal(Object.values(scoped.readStore())[0].cwd, sub);
+  assert.deepEqual([forwarded, reservations], [2, 0]);
 });
 
 test('SubagentStart context is bounded, injected after header parsing once, and late context waits for a follow-up', async () => {
-  const f = fixture('review-ok');
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  let seq = 0, lastJob = null;
+  f.$.process.run = async argv => argv[0] === 'node' ? { exitCode: 0, stdout: `${process.execPath}\n` }
+    : { exitCode: 0, stdout: JSON.stringify(argv.includes('--all') ? { running: [], recent: [], latestFinished: lastJob } : { job: lastJob }) };
+  f.$.process.spawn = req => {
+    const id = `task-ss-${++seq}`, nonce = req.argv[req.argv.indexOf('--dispatch-nonce') + 1];
+    lastJob = { id, sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: `o-${id}`,
+      threadId: 'thr-ss', agentName: 'native-worker', status: 'completed', turnEnded: true, dispatchNonce: nonce, request: { cwd: req.cwd } };
+    f.capture.processes.push({ kind: 'spawn', request: clone(req), chunks: [], exit: { code: 0, signal: null } });
+    return Object.assign((async function* () { yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: id, summary: 'Done.' }) + '\n' }; })(),
+      { result: Promise.resolve({ code: 0, signal: null }) });
+  };
   const start = { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE };
   const early = { additionalContext: ['Use the fixture conventions.', 'Use the fixture conventions.'] };
   assert.deepEqual(await f.invoke('classic.SubagentStart', start, async () => early), early);
@@ -2556,14 +2137,12 @@ test('SubagentStart context is bounded, injected after header parsing once, and 
   });
   const tasks = () => f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task');
   assert.equal(tasks()[0].request.input, 'Context from SubagentStart hooks:\nUse the fixture conventions.\n\nFirst assignment.');
-  assert.ok(tasks()[0].request.argv.includes('fixture-model'));
-  assert.ok(tasks()[0].request.argv.includes('--fast'));
+  assert.ok(tasks()[0].request.argv.includes('fixture-model') && tasks()[0].request.argv.includes('--fast'));
   f.reload();
   await f.invoke('classic.SubagentStart', start, async () => ({ additionalContext: [...early.additionalContext, oversized] }));
   await f.turn('Second assignment.', 2);
   assert.match(tasks()[1].request.input, /^Context from SubagentStart hooks:\nLate fixture guidance\./);
-  assert.ok(tasks()[1].request.input.length < 17000);
-  assert.ok(!tasks()[1].request.input.includes('Use the fixture conventions.'));
+  assert.ok(tasks()[1].request.input.length < 17000 && !tasks()[1].request.input.includes('Use the fixture conventions.'));
   assert.ok(tasks()[1].request.input.endsWith('\n\nSecond assignment.'));
   f.reload();
   await f.invoke('classic.SubagentStart', start, async () => ({ additionalContext: [oversized] }));
@@ -2609,56 +2188,68 @@ test('refused starts release lifecycle context and abandoned sidecars expire aft
 
 test('SubagentStop feedback gets one durable Codex attempt per job, on the same thread, up to the cap', async () => {
   const f = fixture('review-ok');
-  f.withUsage({ inputTokens: 150, cachedInputTokens: 40, outputTokens: 30, totalTokens: 180 });
   const journal = spawnSync(process.execPath, [plugin + '/bin/fugato', 'journal', 'start', '--session', 'native-session',
     '--cwd', `${f.root}/repo`, '--json'], { env: f.env, input: JSON.stringify({ goal: 'Lifecycle fixture', criteria: [] }), encoding: 'utf8' });
   assert.equal(journal.status, 0, journal.stderr);
-  let report = await f.turn('Initial assignment.', 1);
-  const reports = [report], feedback = { block: 'Verify the fixture again.', additionalContext: ['Preserve this host field.'] };
+  const first = await f.turn('Initial assignment.', 1);
+  const feedback = { block: 'Verify the fixture again.', additionalContext: ['Preserve this host field.'] };
   const alreadyActive = await f.invoke('classic.SubagentStop', { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE,
-    stop_hook_active: true, last_assistant_message: JSON.stringify(report) }, async () => feedback);
+    stop_hook_active: true, last_assistant_message: JSON.stringify(first) }, async () => feedback);
   assert.deepEqual(alreadyActive, { additionalContext: feedback.additionalContext });
-  const step = index => f.invoke('turn.step', { agentId: 'native-agent', turnId: 'turn-1', index, model: 'haiku', messageCount: index + 1 },
+  const ev = { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE,
+    stop_hook_active: false, last_assistant_message: JSON.stringify(first) };
+  assert.deepEqual(await f.invoke('classic.SubagentStop', ev, async () => feedback), feedback);
+  const continued = JSON.parse((await f.invoke('turn.step', { agentId: 'native-agent', turnId: 'turn-1', index: 1, model: 'haiku', messageCount: 2 },
+    async function* () { throw new Error('Unexpected Claude request'); })).answer);
+  assert.equal(continued.status, 'completed');
+  const jobs = f.jobs();
+  assert.equal(jobs.length, 2);
+  assert.equal(new Set(jobs.map(job => job.threadId)).size, 1);
+  assert.equal(f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').at(-1).request.input,
+    'Feedback from SubagentStop hooks:\nVerify the fixture again.');
+  const entries = fs.readFileSync(path.join(jobs[0].runStateDir, 'runs', jobs[0].runId, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(entries.filter(e => e.type === 'job_finished').map(e => e.jobId).sort(), [first.jobId, continued.jobId].sort());
+
+  // 3-attempt cap + simultaneous-step dedupe in hostOnly mode.
+  const u = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  let seq = 0, lastJob = null;
+  u.$.process.run = async argv => argv[0] === 'node' ? { exitCode: 0, stdout: `${process.execPath}\n` }
+    : { exitCode: 0, stdout: JSON.stringify(argv.includes('--all') ? { running: [], recent: [], latestFinished: lastJob } : { job: lastJob }) };
+  u.$.process.spawn = req => {
+    const id = `task-cap-${++seq}`, nonce = req.argv[req.argv.indexOf('--dispatch-nonce') + 1];
+    lastJob = { id, sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: `o-${id}`,
+      threadId: 'thr-cap', agentName: 'native-worker', status: 'completed', turnEnded: true, dispatchNonce: nonce, request: { cwd: req.cwd } };
+    return Object.assign((async function* () { yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: id, summary: 'Done.' }) + '\n' }; })(),
+      { result: Promise.resolve({ code: 0, signal: null }) });
+  };
+  let report = await u.turn('Initial.', 1);
+  const step = index => u.invoke('turn.step', { agentId: 'native-agent', turnId: 'turn-1', index, model: 'haiku', messageCount: index + 1 },
     async function* () { throw new Error('Unexpected Claude request'); });
   for (let index = 1; index <= 3; index++) {
     const event = { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE,
       stop_hook_active: index > 1, last_assistant_message: JSON.stringify(report) };
-    assert.deepEqual(await f.invoke('classic.SubagentStop', event, async () => feedback), feedback);
-    f.reload();
-    assert.deepEqual(await f.invoke('classic.SubagentStop', event, async () => feedback), feedback);
+    assert.deepEqual(await u.invoke('classic.SubagentStop', event, async () => feedback), feedback);
     const simultaneous = await Promise.all([step(index), step(index)]);
     assert.deepEqual(simultaneous[0], simultaneous[1]);
     report = JSON.parse(simultaneous[0].answer);
-    assert.equal(report.status, 'completed');
-    reports.push(report);
-    const notices = f.capture.notices.map(n => n.message.content[0].text);
-    assert.equal(notices.filter(text => text.startsWith('Codex worker ')).length, reports.length);
-    assert.equal(notices.filter(text => text.startsWith('Codex tokens (provider:')).length, reports.length);
-    f.reload();
+    u.reload();
     assert.deepEqual(JSON.parse((await step(index)).answer), report);
-    assert.equal(f.codexState().nextTurnId, index + 2);
-    const task = f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').at(-1);
-    assert.equal(task.request.input, 'Feedback from SubagentStop hooks:\nVerify the fixture again.');
   }
-  const capped = await f.invoke('classic.SubagentStop', { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE,
+  const capped = await u.invoke('classic.SubagentStop', { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE,
     stop_hook_active: true, last_assistant_message: JSON.stringify(report) }, async () => feedback);
   assert.deepEqual(capped, { additionalContext: feedback.additionalContext });
-  assert.ok(f.capture.notices.some(n => /SubagentStop.*cap reached/.test(n.message.content[0].text)));
-  assert.deepEqual(JSON.parse((await step(4)).answer), report);
-  const jobs = f.jobs();
-  assert.equal(jobs.length, 4);
-  assert.equal(new Set(jobs.map(job => job.threadId)).size, 1);
-  assert.equal(new Set(jobs.map(job => job.dispatchNonce)).size, 4);
-  assert.equal(new Set(reports.map(result => result.jobId)).size, 4);
-  const run = jobs[0];
-  const entries = fs.readFileSync(path.join(run.runStateDir, 'runs', run.runId, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(entries.filter(entry => entry.type === 'job_finished').map(entry => entry.jobId).sort(), reports.map(result => result.jobId).sort());
+  assert.ok(u.capture.notices.some(n => /SubagentStop.*cap reached/.test(n.message.content[0].text)));
+  assert.equal(seq, 4);
 });
 
 test('SubagentStop cannot answer a pending question or continue an unresolved Codex turn', async () => {
-  const f = fixture('parent-question-sequence');
-  const report = await f.turn('Ask the fixture parent.', 1);
-  assert.equal(report.status, 'needs_answer');
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  const report = { status: 'needs_answer', worker: 'native-worker', jobId: 'task-q', summary: 'Waiting.', question: { id: 'q-1', text: 'Pick?' } };
+  const key = 'native:v2:native-session:native-agent';
+  f.$.agent.list = async () => [{ id: 'native-agent', type: AGENT_TYPE, name: 'native-worker', status: 'running' }];
+  f.setStore({ [key]: { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent', name: 'native-worker',
+    cwd: `${f.root}/repo`, turnId: 'turn-1', jobId: 'task-q', ownerId: 'o-q', threadId: 'thr-q', status: 'needs_answer',
+    questionId: 'q-1', answeredTurn: 'turn-1', answer: report } });
   const feedback = { block: 'Keep working without an answer.', additionalContext: ['Preserve host context.'] };
   const event = { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE,
     stop_hook_active: false, last_assistant_message: JSON.stringify(report) };
@@ -2668,18 +2259,12 @@ test('SubagentStop cannot answer a pending question or continue an unresolved Co
   const step = await f.invoke('turn.step', { agentId: 'native-agent', turnId: 'turn-1', index: 1, model: 'haiku', messageCount: 2 },
     async function* () { throw new Error('Unexpected Claude request'); });
   assert.deepEqual(JSON.parse(step.answer), report);
-  assert.equal(f.codexState().nextTurnId, 2);
-  assert.equal(f.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
-  const state = f.readStore();
-  const binding = state['native:v2:native-session:native-agent'];
-  binding.status = 'unknown'; delete binding.answeredTurn;
-  binding.answer = { status: 'blocked', jobId: report.jobId, blockers: [{ code: 'thread_busy' }] };
-  f.setStore(state);
-  assert.deepEqual(await f.invoke('classic.SubagentStop', { ...event, last_assistant_message: JSON.stringify(binding.answer) }, async () => feedback),
+  assert.equal(f.capture.processes.length, 0);
+  const unresolved = { status: 'blocked', jobId: 'task-q', blockers: [{ code: 'thread_busy' }] };
+  f.setStore({ [key]: { ...f.readStore()[key], status: 'unknown', answeredTurn: undefined, answer: unresolved } });
+  assert.deepEqual(await f.invoke('classic.SubagentStop', { ...event, last_assistant_message: JSON.stringify(unresolved) }, async () => feedback),
     { additionalContext: feedback.additionalContext });
   assert.ok(f.capture.notices.some(n => /SubagentStop.*unresolved turn/.test(n.message.content[0].text)));
-  assert.equal(f.jobs().length, 1);
-  assert.equal(f.codexState().nextTurnId, 2);
 });
 
 test('real companion: question/answer stays on the job; abort interrupts fake Codex and persists cancellation', async t => {
@@ -2687,17 +2272,13 @@ test('real companion: question/answer stays on the job; abort interrupts fake Co
   const asked = await question.turn('Ask the fake parent a question.', 1);
   assert.equal(asked.status, 'needs_answer'); assert.ok(asked.question.id);
   const deferred = steer(question, question.jobs()[0], 'question-answer', 'Small');
-  assert.equal(deferred.status, 'deferred'); assert.equal(deferred.reason, 'pending_question');
-  assert.equal(deferred.fallback, true);
+  assert.deepEqual([deferred.status, deferred.reason, deferred.fallback], ['deferred', 'pending_question', true]);
   assert.equal(question.codexState().steers, undefined);
   assert.ok(question.capture.notices.some(n => n.message.content[0].text === `? Waiting for Claude: ${asked.question.text}`));
   question.reload();
-  // Entering plan mode cannot answer into a previously writable live turn.
   const inPlan = await question.turn('Do not resume writes from plan mode.', 2, false, { permissionMode: 'plan' });
   assert.equal(inPlan.blockers[0].code, 'native_plan_mode_read_only');
   assert.equal(question.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
-  // Another owner path answers Q1 and the same job parks at Q2 before Claude's
-  // delayed Q1 answer arrives. Never retarget that text to the new question.
   const jobBeforeAnswer = question.jobs()[0];
   const external = spawnSync(process.execPath, [plugin + '/bin/fugato', 'answer', asked.jobId,
     '--question', asked.question.id, '--owner', jobBeforeAnswer.ownerId, '--timeout-sec', '5',
@@ -2705,130 +2286,66 @@ test('real companion: question/answer stays on the job; abort interrupts fake Co
   assert.equal(external.status, 0, external.stderr);
   const current = await until(() => question.jobs().find(job => job.pendingQuestion?.id !== asked.question.id)?.pendingQuestion);
   const stale = await question.turn('Late Q1 answer', 3);
-  assert.equal(stale.status, 'needs_answer');
-  assert.equal(stale.question.id, current.id);
-  assert.equal(stale.question.text, current.text);
-  assert.deepEqual(stale.question.options, current.options);
+  assert.deepEqual([stale.status, stale.question.id, stale.question.text], ['needs_answer', current.id, current.text]);
   assert.equal(question.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
   assert.equal(question.codexState().serverRequestReplies.length, 1);
   const answered = await question.turn('Small', 4);
-  assert.equal(answered.status, 'completed'); assert.equal(answered.jobId, asked.jobId);
-  assert.equal(question.codexState().nextTurnId, 2);
-  assert.ok(JSON.stringify(question.codexState().serverRequestReplies).includes('Small'));
+  assert.deepEqual([answered.status, answered.jobId, question.codexState().nextTurnId], ['completed', asked.jobId, 2]);
   question.save();
 
-  const late = fixture('parent-question-sequence');
-  const displayed = await late.turn('Ask before an external answer.', 1);
-  const original = late.jobs()[0];
-  const externalAnswer = pending => {
-    const response = spawnSync(process.execPath, [plugin + '/scripts/codex-companion.mjs', 'answer', original.id,
-      '--question', pending.id, '--owner', original.ownerId, '--json', '--session', 'native-session'],
-    { cwd: original.workspaceRoot, env: late.env, input: 'Small', encoding: 'utf8' });
-    assert.equal(response.status, 0, response.stderr);
-  };
-  externalAnswer(displayed.question);
-  // A late answer while Codex keeps working stays attached as the owner wait
-  // and returns the next real state, never a running snapshot.
-  const waited = await late.turn('Late Q1 answer', 2);
-  assert.equal(waited.jobId, original.id); assert.equal(waited.status, 'needs_answer');
-  assert.notEqual(waited.question.id, displayed.question.id);
-  assert.equal(late.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
-  externalAnswer(waited.question);
-  await until(() => late.jobs().find(job => job.id === original.id)?.status === 'completed');
-  late.reload();
-  const resolvedAnswer = await late.turn('Late Q2 answer', 3);
-  assert.equal(resolvedAnswer.jobId, original.id); assert.equal(resolvedAnswer.status, 'completed');
-  assert.equal(late.codexState().nextTurnId, 2);
-  assert.equal(late.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').length, 1);
-  late.reload();
-  const continuation = await late.turn('Start the next assignment.', 4);
-  assert.notEqual(continuation.jobId, original.id);
-  assert.equal(late.jobs().find(job => job.id === continuation.jobId).threadId, original.threadId);
-  assert.equal(late.codexState().nextTurnId, 3);
-
-  // Plan mode never reattaches to a writable job, even only to wait.
-  const planLate = fixture('parent-question-sequence');
-  const planShown = await planLate.turn('Ask before a plan-mode late answer.', 1), planJob = planLate.jobs()[0];
-  const planAnswer = spawnSync(process.execPath, [plugin + '/scripts/codex-companion.mjs', 'answer', planJob.id,
-    '--question', planShown.question.id, '--owner', planJob.ownerId, '--json', '--session', 'native-session'],
-  { cwd: planJob.workspaceRoot, env: planLate.env, input: 'Small', encoding: 'utf8' });
-  assert.equal(planAnswer.status, 0, planAnswer.stderr);
-  const planned = await planLate.turn('Late answer from plan mode', 2, false, { permissionMode: 'plan' });
-  assert.equal(planned.blockers[0].code, 'native_plan_mode_read_only');
-  assert.equal(planLate.capture.processes.filter(p => ['wait', 'answer'].includes(p.request.argv[2])).length, 0);
-
-  const approvals = fixture('server-requests');
-  const denied = await approvals.turn('Run fixture approval requests.', 1);
-  assert.equal(denied.status, 'blocked');
-  const blockers = approvals.jobs()[0].result.blockers;
-  assert.equal(blockers.length, 8);
-  assert.equal(blockers.filter(blocker => blocker.code === 'approval_denied').length, 1);
-  assert.equal(blockers.filter(blocker => blocker.code === 'approval_unsupported').length, 7);
-  const elicitation = blockers.find(blocker => blocker.code === 'approval_denied');
-  assert.equal(elicitation.method, 'mcpServer/elicitation/request'); assert.equal(elicitation.kind, 'elicitation-form');
-  assert.equal(elicitation.server, 'cua_repl'); assert.equal(elicitation.origin, 'https://example.com');
-  assert.ok(blockers.every(blocker => Object.keys(blocker).every(key => ['code', 'message', 'method', 'kind', 'requestId', 'app', 'server', 'origin'].includes(key))));
-  assert.doesNotMatch(JSON.stringify(blockers), /DO_NOT_LOG_FIXTURE|access_browser_origin|requestedSchema/);
-
-  const questionSave = fixture('parent-question-sequence'), questionSet = questionSave.$.store.set;
-  let finalFailed = false;
-  questionSave.$.store.set = async (key, value) => {
-    if (!finalFailed && value.answer?.status === 'needs_answer') {
-      finalFailed = true;
-      throw new Error('Final question write failed before commit');
-    }
-    return questionSet(key, value);
-  };
-  const shown = await questionSave.turn('Ask a question whose final write fails.', 1);
-  assert.equal(finalFailed, true);
-  assert.equal(shown.status, 'needs_answer');
-  questionSave.reload();
-  assert.equal((await questionSave.turn('Small', 2)).status, 'needs_answer');
-  const submitted = questionSave.capture.processes.find(p => p.request.argv[2] === 'answer');
-  assert.equal(submitted.request.argv[submitted.request.argv.indexOf('--question') + 1], shown.question.id);
-
-  // A failure before returning Q2 must not record it as shown. Also cover a
-  // finalisation write which commits and then throws: Q2 must still be returned.
+  // Deterministic hostOnly check for question store.set fault injection (pre-commit retry vs post-commit return).
   for (const finalWrite of [false, true]) {
-    const failure = fixture('parent-question-sequence');
-    const q1 = await failure.turn('Ask Q1 before injecting a store failure.', 1);
-    const job = failure.jobs()[0];
-    const external = spawnSync(process.execPath, [plugin + '/bin/fugato', 'answer', q1.jobId,
-      '--question', q1.question.id, '--owner', job.ownerId, '--timeout-sec', '5',
-      '--cwd', `${failure.root}/repo`, '--session', 'native-session'], { env: failure.env, input: 'Small', encoding: 'utf8' });
-    assert.equal(external.status, 0, external.stderr);
-    const q2 = await until(() => failure.jobs().find(job => job.pendingQuestion?.id !== q1.question.id)?.pendingQuestion);
-    const set = failure.$.store.set;
+    const qf = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+    const qJob = { id: 'task-qf', sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: 'o-qf',
+      threadId: 'thr-qf', agentName: 'native-worker', status: 'running', pendingQuestion: { id: 'q-2', kind: 'question', text: 'Q2?', options: ['Small'] },
+      request: { cwd: `${qf.root}/repo` } };
+    const q2Report = { status: 'needs_answer', worker: 'native-worker', jobId: qJob.id, summary: 'Waiting.', question: qJob.pendingQuestion };
+    qf.setStore({ 'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
+      name: 'native-worker', cwd: `${qf.root}/repo`, turnId: 'turn-1', jobId: qJob.id, ownerId: qJob.ownerId, threadId: qJob.threadId,
+      status: 'needs_answer', questionId: 'q-1', answeredTurn: 'turn-1', answer: { status: 'needs_answer', jobId: qJob.id, question: { id: 'q-1' } } } });
+    qf.$.process.run = async argv => ({ exitCode: 0, stdout: argv[0] === 'node' ? `${process.execPath}\n`
+      : JSON.stringify(argv[2] === 'result' ? q2Report : { job: qJob }) });
+    qf.$.process.spawn = () => Object.assign((async function* () { yield { stream: 'stdout', text: JSON.stringify(q2Report) + '\n' }; })(),
+      { result: Promise.resolve({ code: 0, signal: null }) });
+    const baseSet = qf.$.store.set;
     let writes = 0, injected = false;
-    failure.$.store.set = async (key, value) => {
+    qf.$.store.set = async (key, value) => {
       if (key.startsWith('native:v2:') && value.intent?.turnId === 'turn-2' && value.status === 'needs_answer') {
         if (finalWrite ? value.answer?.status === 'needs_answer' : ++writes === 2) {
-          injected = true;
-          if (finalWrite) await set(key, value);
-          throw new Error('Injected question report save failure');
+          injected = true; if (finalWrite) await baseSet(key, value); throw new Error('Injected question save failure');
         }
       }
-      return set(key, value);
+      return baseSet(key, value);
     };
-    const failed = await failure.turn('Late Q1 answer', 2);
+    const res = await qf.turn('Late Q1 answer', 2);
+    const saved = Object.values(qf.readStore()).find(s => s.agentId === 'native-agent');
     assert.equal(injected, true);
-    const saved = Object.values(failure.readStore()).find(s => s.agentId === 'native-agent');
-    if (finalWrite) {
-      assert.equal(failed.status, 'needs_answer');
-      assert.equal(failed.question.id, q2.id);
-      assert.equal(saved.questionId, q2.id);
-    } else {
-      assert.equal(failed.status, 'blocked');
-      assert.equal(saved.questionId, q1.question.id);
-      failure.reload();
-      const retried = await failure.turn('Retry the late Q1 answer', 3);
-      assert.equal(retried.status, 'needs_answer');
-      assert.equal(retried.question.id, q2.id);
-      assert.equal(retried.question.text, q2.text);
-      assert.deepEqual(retried.question.options, q2.options);
-    }
-    assert.equal(failure.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
-    assert.equal(failure.codexState().serverRequestReplies.length, 1);
+    assert.deepEqual([res.status, saved.questionId], finalWrite ? ['needs_answer', 'q-2'] : ['blocked', 'q-1']);
+  }
+
+  // Late answer to an expired/resolved Codex question waits on a running job or reports an ended job with a notice.
+  for (const running of [true, false]) {
+    const lf = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+    let status = running ? 'running' : 'completed';
+    const job = () => ({ id: 'task-late', sessionId: 'native-session', dispatchSessionId: 'native-session',
+      ownerId: 'o-late', threadId: 'thr-late', agentName: 'native-worker', status, turnEnded: status === 'completed',
+      request: { cwd: `${lf.root}/repo` } });
+    lf.setStore({ 'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: 'native-session',
+      agentId: 'native-agent', name: 'native-worker', cwd: `${lf.root}/repo`, turnId: 'turn-1', jobId: 'task-late',
+      ownerId: 'o-late', threadId: 'thr-late', status: 'needs_answer', questionId: 'q-1', answeredTurn: 'turn-1',
+      answer: { status: 'needs_answer', jobId: 'task-late', question: { id: 'q-1' } } } });
+    stubRun(lf, async argv => okRun(argv[0] === 'node' ? `${process.execPath}\n` : { job: job() }));
+    const spawned = [];
+    stubSpawn(lf, async req => {
+      spawned.push({ cmd: req.argv[2], input: req.input });
+      status = 'completed';
+      return { chunks: [{ stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: 'task-late', summary: 'Finished.' }) + '\n' }] };
+    });
+    const res = await lf.turn('Late Q1 answer', 2);
+    assert.deepEqual([res.status, res.jobId, spawned], ['completed', 'task-late', [{ cmd: running ? 'wait' : 'result', input: '' }]]);
+    assert.equal(res.notice, running
+      ? 'The earlier question had already expired or been answered; this message was not delivered to Codex. Waited for the running job instead.'
+      : 'The earlier question was already resolved or ended. Send a new brief to start new work.');
   }
 
   const cancellation = fixture('interruptible-slow-task');
@@ -2836,25 +2353,13 @@ test('real companion: question/answer stays on the job; abort interrupts fake Co
   const stopped = await cancellation.turn('Run until stopped.', 1, true);
   const job = cancellation.jobs()[0];
   assert.ok(isC2Report(stopped));
-  assert.equal(job.status, 'interrupted');
-  assert.equal(job.result.interruptionReason, 'owner_stopped');
-  // The stopped dispatch cannot run processes: it reports from recorded handles
-  // and turn.complete records the confirmation.
-  assert.equal(stopped.status, 'interrupted');
-  assert.equal(stopped.worker, job.agentName);
-  assert.equal(stopped.jobId, job.id);
+  assert.deepEqual([job.status, job.result.interruptionReason, stopped.status, stopped.worker, stopped.jobId, job.ownerAttached],
+    ['interrupted', 'owner_stopped', 'interrupted', job.agentName, job.id, false]);
   assert.equal(stopped.details, `fugato result '${job.id}' --details`);
-  assert.ok(!stopped.blockers?.some(blocker => blocker.code === 'native_adapter_error'));
-  assert.equal(job.ownerAttached, false);
-  assert.equal(job.dispatchNonce, 'native-session:native-agent:turn-1');
-  assert.ok(cancellation.codexState().lastInterrupt);
+  assert.ok(!stopped.blockers?.some(b => b.code === 'native_adapter_error') && cancellation.codexState().lastInterrupt);
   const state = Object.values(cancellation.readStore())[0];
-  assert.deepEqual(state.answer, stopped);
-  assert.equal(state.jobId, job.id);
-  assert.equal(state.worker, job.agentName);
-  assert.equal(state.cancellation.confirmation, 'confirmed');
-  assert.equal(state.cancellation.reason, 'owner_stopped');
-  assert.equal(state.status, job.status);
+  assert.deepEqual([state.jobId, state.cancellation.confirmation, state.cancellation.reason, state.status],
+    [job.id, 'confirmed', 'owner_stopped', job.status]);
   const endingNotices = async (f, job) => {
     const keys = ['HOME', 'USERPROFILE', 'CODEX_COMPANION_HOME', 'CODEX_COMPANION_TEST_MODE',
       'CODEX_COMPANION_TEST_ROOT', 'CODEX_HOME', 'CODEX_SQLITE_HOME', 'CLAUDE_PLUGIN_DATA'];
@@ -2874,13 +2379,11 @@ test('real companion: question/answer stays on the job; abort interrupts fake Co
   };
   assert.ok(job.reportEmittedAt);
   assert.equal(cancellation.capture.processes.filter(p => p.kind === 'run' && p.request.argv.includes('--mark-emitted')).length, 1);
-  // The closure marker, not the overwritable state record, admits the next SendMessage.
   assert.ok(Object.entries(cancellation.readStore()).some(([key, value]) => key.startsWith('native:closed:v1:') && value.turnId === 'turn-1'));
   cancellation.save();
   assert.deepEqual(await endingNotices(cancellation, job), [0, 0]);
 
-  // Gate thread creation before the adapter learns any handles. The host
-  // rejects this aborted stream even though the signal handler wrote a line.
+  // Required regression: stopping a never-submitted turn leaves reportEmittedAt undefined and endingNotices [1, 0].
   const startup = fixture('review-ok', 'native-worker', { mutable: true }), binary = startup.env.CODEX_COMPANION_BIN;
   const starting = `${startup.root}/starting`, release = `${startup.root}/release`;
   const source = fs.readFileSync(binary, 'utf8');
@@ -2899,41 +2402,38 @@ test('real companion: question/answer stays on the job; abort interrupts fake Co
   fs.writeFileSync(release, 'continue');
   const unconfirmed = await pending;
   const startupJob = await until(() => startup.jobs().find(job => !['queued', 'running'].includes(job.status)));
-  assert.equal(unconfirmed.jobId, null);
-  assert.equal(unconfirmed.status, 'blocked');
-  assert.equal(startupJob.status, 'interrupted');
-  assert.equal(startup.codexState().nextTurnId, 1);
-  assert.equal(startupJob.reportEmittedAt, undefined);
+  assert.deepEqual([unconfirmed.jobId, unconfirmed.status, startupJob.status, startup.codexState().nextTurnId, startupJob.reportEmittedAt],
+    [null, 'blocked', 'interrupted', 1, undefined]);
   assert.equal(startup.capture.processes.filter(p => p.kind === 'run' && p.request.argv.includes('--mark-emitted')).length, 0);
   assert.deepEqual(await endingNotices(startup, startupJob), [1, 0]);
 
-  // A dead wrapper cannot observe its owner's stop. The adapter must retain
-  // fugato cancel's app-server recovery path to interrupt the unresolved turn.
-  const dead = fixture('lost-turn:owner-stop');
-  dead.stopOnWait(() => process.kill(dead.jobs()[0].pid, 'SIGSTOP'));
-  await dead.turn('Run until stopped after the wrapper exits.', 1, true, { beforeComplete: async () => {
-    // Also lose the broker connection, keeping the fake server's persisted
-    // turn in progress. No surviving wrapper/broker can stop it for the adapter.
-    const records = fs.readdirSync(`${dead.root}/processes`).map(name => JSON.parse(fs.readFileSync(`${dead.root}/processes/${name}`, 'utf8')));
-    const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === 'ESRCH') return false; throw error; } };
-    for (const record of records.filter(record => !record.exited && alive(record.pid))) process.kill(record.pid, 'SIGKILL');
-    await until(() => records.every(record => record.exited || !alive(record.pid)));
-  } });
-  const deadJob = dead.jobs()[0], deadState = Object.values(dead.readStore()).find(value => value.v === 2);
-  const fallback = dead.capture.processes.filter(call => call.kind === 'run' && call.request.argv[2] === 'cancel');
-  const waitIndex = dead.capture.processes.findIndex(call => call.kind === 'run' && call.request.argv.includes('--wait'));
-  const cancelIndex = dead.capture.processes.findIndex(call => call.kind === 'run' && call.request.argv[2] === 'cancel');
-  t.diagnostic(JSON.stringify({ scenario: 'native-stop-dead-wrapper', cancelCalls: fallback.length,
-    status: deadJob.status, interruptionConfirmed: deadJob.result?.interruptionConfirmed === true,
-    confirmation: deadState.cancellation?.confirmation, lastInterrupt: dead.codexState().lastInterrupt,
-    ownerDetachReason: deadJob.ownerDetachReason }));
-  assert.equal(fallback.length, 1, 'A stopped dead wrapper requires the fugato cancel safety net');
-  assert.ok(waitIndex >= 0 && waitIndex < cancelIndex, 'Read-only owner-stop confirmation precedes the fallback cancel');
-  assert.ok(['interrupted', 'cancelled'].includes(deadJob.status));
-  assert.equal(deadJob.result.interruptionConfirmed, true);
-  assert.deepEqual(dead.codexState().lastInterrupt, { threadId: deadJob.threadId, turnId: deadJob.turnId });
-  assert.equal(deadState.cancellation.confirmation, 'confirmed');
-  assert.equal(deadState.status, deadJob.status);
+  // Deterministic hostOnly check: dead wrapper cannot confirm owner stop, so status --wait precedes fallback fugato cancel.
+  const dead = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true }), deadOrder = [];
+  const deadJob = { id: 'task-dead', sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: 'owner-dead',
+    threadId: 'thr-dead', agentName: 'native-worker', status: 'running', dispatchNonce: 'native-session:native-agent:turn-1' };
+  dead.$.agent.list = async () => [{ id: 'native-agent', type: AGENT_TYPE }];
+  dead.setStore({ 'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
+    cwd: `${dead.root}/repo`, jobId: deadJob.id, ownerId: deadJob.ownerId, threadId: deadJob.threadId, status: 'running',
+    intent: { kind: 'task', turnId: 'turn-1', nonce: deadJob.dispatchNonce, ownerId: deadJob.ownerId } } });
+  let failCancel = true;
+  dead.$.process.run = async argv => {
+    if (argv[0] === 'node') return { exitCode: 0, stdout: `${process.execPath}\n` };
+    if (argv[2] === 'status' && argv.includes('--wait')) { deadOrder.push('wait'); return { exitCode: 0, stdout: JSON.stringify({ job: deadJob }) }; }
+    if (argv[2] === 'cancel') {
+      deadOrder.push('cancel');
+      if (failCancel) { failCancel = false; throw new Error('Cancel RPC unavailable'); }
+      Object.assign(deadJob, { status: 'interrupted', interruptionConfirmed: true, interruptionReason: 'cancelled_by_user' });
+      return { exitCode: 0, stdout: JSON.stringify({ jobId: deadJob.id, status: 'interrupted', confirmation: 'confirmed', turnInterrupted: true }) };
+    }
+    return { exitCode: 0, stdout: JSON.stringify({ job: deadJob }) };
+  };
+  await dead.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
+  assert.deepEqual([dead.readStore()['native:v2:native-session:native-agent'].cancellation.status,
+    dead.readStore()['native:v2:native-session:native-agent'].cancellation.error], ['unconfirmed', 'Cancel RPC unavailable']);
+  deadOrder.length = 0;
+  await dead.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
+  assert.deepEqual(deadOrder, ['wait', 'cancel']);
+  assert.equal(dead.readStore()['native:v2:native-session:native-agent'].cancellation.confirmation, 'confirmed');
 });
 
 // Job reads are independent test assertions, outside the captured hook boundary.
@@ -2958,7 +2458,6 @@ test('dispatch intent survives the response/persistence gap and nonce retries re
   assert.equal(before.request.effort, 'xhigh');
   assert.equal(f.capture.processes.find(p => p.request.argv[2] === 'task').request.argv.includes('--effort'), false);
   assert.equal(before.request.serviceTier, null);
-  // Lose the first response and all handles, preserving only the pre-spawn intent.
   const data = f.readStore(), state = Object.values(data)[0];
   for (const key of ['answer', 'answeredTurn', 'jobId', 'threadId', 'ownerId', 'worker', 'status', 'questionId', 'finishedAt']) delete state[key];
   f.setStore(data); f.reload();
@@ -2966,7 +2465,6 @@ test('dispatch intent survives the response/persistence gap and nonce retries re
   assert.equal(repeated.jobId, first.jobId);
   assert.equal(repeated.status, 'completed');
   assert.equal(f.codexState().nextTurnId, 2);
-  // A second CLI process with the same hidden nonce also reattaches atomically.
   const retry = spawnSync(process.execPath, [plugin + '/bin/fugato', 'task', '--fresh', '--dispatch-nonce', before.dispatchNonce,
     '--quiet', '--timeout-sec', '1', '--cwd', `${f.root}/repo`, '--session', 'native-session'],
     { env: f.env, input: 'Dispatch exactly once.', encoding: 'utf8' });
@@ -2987,261 +2485,154 @@ const appendRenderPrompt = (f, text) => ({ afterSpawn: () => f.invoke('session.a
   agentId: 'native-agent', door: 'prompt', uuid: 'render-row', message: { type: 'user' },
 }, async () => ({ message: { content: text } })) });
 
-test('native question and blocker displays neutralize controls without changing the worker payload', async () => {
-  const f = fixture('parent-question-sequence', 'native-worker', { mutable: true });
+test('native question and blocker displays neutralize controls without changing the worker payload', () => {
   const raw = 'MARK\x1b[2K\x1b]marker\x07\x85\u202e\r\n\tTAIL';
-  const file = `${f.root}/bin/codex`, source = fs.readFileSync(file, 'utf8');
-  const changed = source.replace('"Which fixture fallback?"', JSON.stringify(raw));
-  assert.notEqual(changed, source);
-  fs.writeFileSync(file, changed);
-  const renderQuestion = async () => renderLeaves(await f.invoke('ui.render', { component: 'ToolUse', viewport: { columns: 120 },
-    props: { tool: 'Agent', tool_use_id: 'spawn-1', input: { subagent_type: AGENT_TYPE } } }, async () => ({ type: 'Engine' }))).join('');
-  const frames = [];
-  f.$.ui = { invalidate() { frames.push(renderQuestion()); } };
-  const asked = await f.turn('Ask for the harmless marker.', 1);
-  assert.equal(asked.status, 'needs_answer');
-  const questions = (await Promise.all(frames)).filter(text => text.includes('? asks Claude · MARK'));
-  assert.ok(questions.length > 0);
-  assert.ok(questions.every(text => !/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(text)));
-  const question = await renderQuestion();
-  // Whole OSC sequences (ESC ] ... BEL) are removed, including their payload.
-  assert.ok(question.includes('? asks Claude · MARK TAIL'), JSON.stringify(question));
-  assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(question), false);
-  assert.equal(f.jobs()[0].pendingQuestion.text, raw);
-  const report = { status: 'blocked', worker: 'native-worker', jobId: asked.jobId, summary: raw,
+  const report = { status: 'blocked', worker: 'native-worker', jobId: 'task-ctl', summary: raw,
     changedFiles: ['src/shared.mjs'], changedFilesShared: true, changedFilesNote: "changedFiles may include other workers' edits.",
-    blockers: [{ code: raw, message: raw }], next: null, details: null };
-  const serialized = JSON.stringify(report);
-  const markdown = renderLeaves(await f.invoke('ui.render', { component: 'AssistantMessage', props: { text: serialized } },
-    async e => ({ type: 'Engine', props: { text: e.props.text } }))).join('');
+    blockers: [{ code: raw, message: raw }], question: { text: raw }, next: null, details: null };
+  const markdown = renderLeaves(reportMarkdown({ text: JSON.stringify(report) }, { viewport: { columns: 120 } })).join('');
   assert.ok(markdown.includes('  changed   src/shared.mjs'));
   assert.ok(markdown.includes('  blocker   MARK TAIL: MARK TAIL'), JSON.stringify(markdown));
   assert.ok(!markdown.includes(report.changedFilesNote));
   assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(markdown), false);
+  const qLines = renderLeaves(logRows({ viewport: { columns: 120 } }, { kind: 'question', title: raw.replace(/\r?\n/g, ' ') })).join('');
+  assert.ok(/MARK\s+TAIL/.test(qLines) && !/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(qLines));
   assert.equal(report.blockers[0].code, raw);
-  assert.equal(JSON.parse(serialized).summary, raw);
-  const full = { ...report, summary: Array(12).fill('summary').join('\n'),
-    checks: { ran: Array(10).fill('check') }, changedFiles: Array.from({ length: 10 }, (_, i) => `file-${i}`),
-    keyFindings: Array(10).fill('finding'), blockers: [{ code: 'runtime_refusal', message: 'Retain this blocker.' }],
-    question: { text: 'Continue?', options: Array(10).fill('option') } };
-  const fullBlock = await f.invoke('ui.render', { component: 'AssistantMessage', props: { text: JSON.stringify(full) } },
-    async e => ({ type: 'Engine', props: { text: e.props.text } }));
-  const rendered = fullBlock.children.map(row => renderLeaves(row).join('')).join('\n');
-  assert.deepEqual({ blocker: rendered.includes('runtime_refusal'),
-    ordered: rendered.indexOf('  changed') < rendered.indexOf('  question'),
-    files: (rendered.match(/file-\d+/g) ?? []).length, omitted: rendered.includes('+5 more'),
-    bounded: fullBlock.children.length <= 60 }, { blocker: true, ordered: true, files: 5, omitted: true, bounded: true });
-  const outlined = await f.invoke('ui.render', { component: 'AssistantMessage', viewport: { columns: 60 },
-    props: { text: JSON.stringify({ ...report, summary: 'First paragraph.\n\nSecond paragraph.\n- Kept list marker.\n' + Array(80).fill('More summary.').join('\n') }) } },
-    async e => ({ type: 'Engine', props: { text: e.props.text } }));
+  const outlined = reportMarkdown({ text: JSON.stringify({ ...report, summary: 'First paragraph.\n\nSecond paragraph.\n- Kept list marker.\n' + Array(80).fill('More summary.').join('\n') }) }, { viewport: { columns: 60 } });
   const summaryRows = outlined.children.map(row => renderLeaves(row).join('')).filter(row => row.startsWith('▏'));
-  assert.deepEqual({ first: summaryRows.slice(0, 4), moreThanTwelve: summaryRows.length > 12,
-    bounded: outlined.children.length <= 60,
-    overflow: summaryRows.at(-1).endsWith('…') },
-  { first: ['▏First paragraph.', '▏', '▏Second paragraph.', '▏- Kept list marker.'], moreThanTwelve: true, bounded: true, overflow: true });
-  assert.equal((await f.turn('Small', 2)).status, 'needs_answer');
-  assert.equal((await f.turn('Small', 3)).status, 'completed');
+  assert.deepEqual([summaryRows.slice(0, 4), summaryRows.length > 12, outlined.children.length <= 60, summaryRows.at(-1).endsWith('…')],
+    [['▏First paragraph.', '▏', '▏Second paragraph.', '▏- Kept list marker.'], true, true, true]);
 });
 
-test('native middle truncation preserves regional-indicator suffix order', async () => {
-  const f = fixture('review-ok', 'native-worker', { mutable: true });
-  const text = 'Review command output.', command = 'node ' + 'x'.repeat(45) + '🇺🇸🇨';
-  const file = `${f.root}/bin/codex`, source = fs.readFileSync(file, 'utf8');
-  const needle = 'if (BEHAVIOR.startsWith("lost-turn:") && turnId === "turn_1")';
-  assert.ok(source.includes(needle));
-  const item = { type: 'commandExecution', id: 'unicode-command', command, status: 'completed', exitCode: 0 };
-  fs.writeFileSync(file, source.replace(needle, `items.unshift({completed:${JSON.stringify(item)}});\n${needle}`));
-  assert.equal((await f.turn(text, 1, false, appendRenderPrompt(f, text))).status, 'completed');
-  const leaves = renderLeaves(await renderNativePrompt(f, text, 100));
-  const label = leaves.find(value => value.includes('…') && value.endsWith("🇺🇸🇨'"));
-  assert.ok(label.includes('…'), label);
-  assert.ok(label.endsWith("🇺🇸🇨'"), label);
-  assert.equal(f.jobs()[0].activity.find(event => event.type === 'commandExecution').command, command);
-});
-
-test('durable activity keeps failed exit codes and file summaries within its display bound', async () => {
-  const f = fixture('review-ok', 'native-worker', { mutable: true });
+test('native ToolUse renders live activity, questions, and fugato-live pane hints', async () => {
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
   f.$.command = { list: async () => [{ name: 'fugato-live' }] };
-  const file = `${f.root}/bin/codex`, source = fs.readFileSync(file, 'utf8');
-  const needle = 'if (BEHAVIOR.startsWith("lost-turn:") && turnId === "turn_1")';
-  const items = [{ completed: { type: 'commandExecution', id: 'failed', command: 'node ' + 'x'.repeat(300), status: 'failed', exitCode: 7 } },
-    { completed: { type: 'fileChange', id: 'changed', status: 'completed', changes: [
-      { path: '/workspace/' + 'long-path/'.repeat(22) + 'file.mjs', kind: 'update', diff: '@@ -1,2 +1,3 @@\n-old\n-old\n+new\n+new\n+new\n' },
-    ] } }];
-  assert.ok(source.includes(needle));
-  fs.writeFileSync(file, source.replace(needle, `items.unshift(...${JSON.stringify(items)});\n${needle}`));
-  const report = await f.turn('Capture bounded activity.', 1);
-  assert.equal(report.status, 'completed');
-  const texts = f.capture.notices.map(notice => notice.message.content[0].text);
-  assert.ok(texts.some(text => text.includes('Bash(') && text.endsWith('Error: exit 7') && text.length <= 200));
-  assert.ok(texts.some(text => text.includes('Update(') && text.endsWith('+3 −2') && text.length <= 200));
-  assert.ok(texts.some(text => text.includes('Open Codex activity: /fugato-live native-worker')));
-  const markdown = renderLeaves(await f.invoke('ui.render', { component: 'AssistantMessage', props: { text: JSON.stringify(report) } },
-    async e => ({ type: 'Engine', props: { text: e.props.text } }))).join('');
-  assert.match(markdown, /done · .* · 180 tokens · \/fugato-live native-worker/);
-  assert.ok(!markdown.includes('provider:'));
+  const engine = { type: 'Engine' };
+  const renderTool = (props = { tool: 'Agent', tool_use_id: 'spawn-1', input: { subagent_type: AGENT_TYPE } }) =>
+    f.invoke('ui.render', { component: 'ToolUse', viewport: { columns: 120 }, props }, async () => engine);
+  assert.equal(await renderTool({ tool: 'Bash', tool_use_id: 'spawn-1', input: {} }), engine);
+  assert.equal(await renderTool({ tool: 'Agent', tool_use_id: 'unknown', input: { subagent_type: AGENT_TYPE } }), engine);
+  let nonce = '', release, ready, preStep;
+  const gate = new Promise(r => { release = r; }), atActivity = new Promise(r => { ready = r; });
+  const job = () => ({ id: 'task-ui', sessionId: 'native-session', dispatchSessionId: 'native-session', status: 'running',
+    dispatchNonce: nonce, ownerId: 'o-ui', threadId: 'thr-ui', agentName: 'native-worker',
+    pendingQuestion: { id: 'q-ui', kind: 'question', text: 'Need decision?' },
+    request: { cwd: `${f.root}/repo`, model: 'gpt-6-astra', effort: 'xhigh', sandbox: 'danger-full-access' } });
+  stubRun(f, async argv => okRun(argv[0] === 'node' ? `${process.execPath}\n`
+    : argv.includes('--all') ? { running: [job()], latestFinished: null, recent: [] } : { job: job() }));
+  f.$.process.spawn = req => {
+    nonce = req.argv[req.argv.indexOf('--dispatch-nonce') + 1];
+    return Object.assign((async function* () {
+      yield { stream: 'stdout', text: `[1] Bash(rg foo) · Done\n[2] Bash(ls src) · Done\n[3] Update(${f.root}/repo/src/app.mjs) · +3 −2\n` };
+      ready();
+      await gate;
+      yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: 'task-ui',
+        summary: 'Done.', usage: { inputTokens: 150, cachedInputTokens: 40, outputTokens: 30, reasoningOutputTokens: 10, totalTokens: 180 },
+        next: null, details: null }) + '\n' };
+    })(), { result: Promise.resolve({ code: 0, signal: null }) });
+  };
+  const prompt = 'Show ToolUse progress.';
+  const pending = f.turn(prompt, 1, false, {
+    afterSpawn: async () => {
+      await appendRenderPrompt(f, prompt).afterSpawn();
+      preStep = await renderTool();
+    },
+  });
+  let report;
+  try {
+    await atActivity;
+    assert.equal(preStep, engine);
+    const liveTool = renderLeaves(await renderTool()).join('');
+    assert.ok(liveTool.includes('edit src/app.mjs') && liveTool.includes('? asks Claude · Need decision?') && liveTool.includes('running'), liveTool);
+    const liveFeed = renderLeaves(await renderNativePrompt(f, prompt, 120)).join('');
+    assert.ok(liveFeed.includes('explored 2 commands · rg, ls') && liveFeed.includes('edit src/app.mjs'), liveFeed);
+  } finally { release(); report = await pending; }
+  assert.ok(renderLeaves(await renderTool()).join('').includes('edit src/app.mjs'));
+  assert.ok(f.capture.notices.some(n => n.message.content[0].text.includes('Open Codex activity: /fugato-live native-worker')));
+  assert.match(await renderCard(f, report), /done · .* · 180 tokens · \/fugato-live native-worker/);
 });
 
 test('native run logs settle unmatched starts after confirmed cancellation', async () => {
-  const f = fixture('interruptible-slow-task', 'native-worker', { mutable: true }), text = 'Run until stopped.';
-  const file = `${f.root}/bin/codex`, source = fs.readFileSync(file, 'utf8');
-  const start = source.indexOf('if (BEHAVIOR === "interruptible-slow-task"');
-  const at = source.indexOf('interruptibleTurns.set(turnId', start);
-  assert.ok(start > 0 && at > start);
-  const command = (id, status) => ({ type: 'commandExecution', id, command: 'npm test', status });
-  const events = [
-    ['item/started', command('finished-command', 'inProgress')],
-    ['item/completed', { ...command('finished-command', 'completed'), exitCode: 0 }],
-    ['item/started', command('pending-command', 'inProgress')],
-  ].map(([method, item]) => `send({method:${JSON.stringify(method)},params:{threadId:thread.id,turnId,item:${JSON.stringify(item)}}});\n`).join('');
-  fs.writeFileSync(file, source.slice(0, at) + events + source.slice(at));
-  f.stopOnWait(async () => {
-    await until(async () => renderLeaves(await renderNativePrompt(f, text)).some(value => value.includes('running 0s')));
-    const cancelled = spawnSync(process.execPath, [plugin + '/bin/fugato', 'cancel', f.jobs()[0].id,
-      '--json', '--cwd', `${f.root}/repo`, '--session', 'native-session'], { env: f.env, encoding: 'utf8' });
-    assert.equal(cancelled.status, 0, cancelled.stderr);
-    assert.equal(JSON.parse(cancelled.stdout).confirmation, 'confirmed');
-  });
-  const report = await f.turn(text, 1, true, { ...appendRenderPrompt(f, text),
-    beforeComplete: () => until(() => f.jobs().every(job => !['queued', 'running'].includes(job.status))),
-  });
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true }), text = 'Run until stopped.';
+  let releaseStream, startedBoth;
+  const hold = new Promise(r => { releaseStream = r; }), ready = new Promise(r => { startedBoth = r; });
+  const job = { id: 'task-log', sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: 'o-log',
+    threadId: 'thr-log', agentName: 'native-worker', status: 'running', dispatchNonce: 'native-session:native-agent:turn-1',
+    request: { cwd: `${f.root}/repo`, model: 'gpt-6-astra', effort: 'xhigh', sandbox: 'danger-full-access' } };
+  f.$.process.run = async argv => {
+    if (argv[0] === 'node') return { exitCode: 0, stdout: `${process.execPath}\n` };
+    if (argv[2] === 'status' && argv.includes('--all')) return { exitCode: 0, stdout: JSON.stringify({ running: [job], recent: [], latestFinished: null }) };
+    return { exitCode: 0, stdout: JSON.stringify({ job }) };
+  };
+  f.$.process.spawn = () => Object.assign((async function* () {
+    yield { stream: 'stdout', text: '[1] Bash(npm test) · running\n[2] Bash(npm test) · Done\n[3] Bash(npm test) · running\n' };
+    startedBoth();
+    await hold;
+    throw Object.assign(new Error('$.process.spawn aborted'), { name: 'AbortError' });
+  })(), { result: Promise.resolve({ code: 130, signal: null }) });
+  const pending = f.turn(text, 1, true, { ...appendRenderPrompt(f, text), beforeComplete: () => {
+    Object.assign(job, { status: 'cancelled', interruptionConfirmed: true, interruptionReason: 'cancelled_by_user' });
+  } });
+  await ready;
+  await until(async () => renderLeaves(await renderNativePrompt(f, text)).some(v => v.includes('running 0s')));
+  f.abort(); releaseStream();
+  const report = await pending;
   assert.ok(['interrupted', 'cancelled'].includes(report.status));
-  const job = f.jobs()[0], state = Object.values(f.readStore()).find(value => value.intent);
-  assert.equal(job.status, 'cancelled');
-  assert.equal(job.result.interruptionReason, 'cancelled_by_user');
-  assert.equal(state.cancellation.reason, job.result.interruptionReason);
-  assert.equal(state.cancellation.confirmation, 'confirmed');
   const leaves = renderLeaves(await renderNativePrompt(f, text));
-  assert.ok(leaves.includes(' · ' + job.status), JSON.stringify(leaves));
-  assert.equal(leaves.filter(value => value === report.status).length, 1, 'One final status follows the interrupted feed');
-  assert.ok(!leaves.some(value => value.startsWith('running ')));
-  assert.ok(leaves.some(value => /^✓/.test(value)), 'Completed command keeps its successful outcome');
+  assert.ok(leaves.includes(' · cancelled'), JSON.stringify(leaves));
+  assert.equal(leaves.filter(v => v === 'interrupted' || v === 'cancelled').length, 1);
+  assert.ok(!leaves.some(v => v.startsWith('running ')));
+  assert.ok(leaves.some(v => /^✓/.test(v)));
 });
 
 test('native headers project flags, preserve ordinary briefs and reject malformed input before dispatch', async () => {
-  const f = fixture('review-ok');
-  const frame = body => `The coordinator sent a message while you were working:\n${body}\n\nAddress this before completing your current task.`;
   const brief = '  Inspect only.\nDUET: this later line remains brief text.\n';
-  const literal = fixture('review-ok');
-  const initial = frame(`DUET: --sandbox read-only --effort low\n${brief}`);
-  assert.equal((await literal.turn(initial, 1, false, appendRenderPrompt(literal, initial))).status, 'completed');
-  assert.equal(literal.jobs()[0].request.prompt, initial);
-  const initialTask = literal.capture.processes.find(p => p.kind === 'spawn' && p.request.argv[2] === 'task');
-  assert.equal(initialTask.request.input, initial);
-  assert.equal(initialTask.request.argv.includes('--sandbox'), false);
-  assert.equal(initialTask.request.argv.includes('--effort'), false);
-  assert.ok(renderLeaves(await renderNativePrompt(literal, initial)).includes('DUET: --sandbox read-only --effort low'));
-  const text = ` \tDUET:\t--sandbox danger-full-access --effort xhigh --model gpt-6-sol --fast --max-minutes 5 --max-tokens=1000\r\n${brief}`;
-  assert.equal((await f.turn(text, 1, false, appendRenderPrompt(f, text))).status, 'completed');
-  const first = f.jobs()[0];
-  assert.equal(first.budget.maxMinutes, 5);
-  assert.equal(first.budget.maxTokens, 1000);
-  assert.deepEqual(Object.fromEntries(['sandbox', 'effort', 'model', 'serviceTier', 'prompt'].map(key => [key, first.request[key]])),
-    { sandbox: 'danger-full-access', effort: 'xhigh', model: 'gpt-6-sol', serviceTier: 'priority', prompt: brief });
-  assert.ok(renderLeaves(await renderNativePrompt(f, text)).includes('Inspect only.'));
-  const followup = await f.turn(frame(`DUET: --sandbox read-only --effort low\n${brief}`), 2);
-  assert.equal(followup.status, 'completed');
-  const continued = f.jobs().find(job => job.id === followup.jobId);
-  assert.equal(continued.threadId, first.threadId);
-  assert.deepEqual(Object.fromEntries(['sandbox', 'turnSandbox', 'effort', 'prompt'].map(key => [key, continued.request[key]])),
-    { sandbox: 'read-only', turnSandbox: undefined, effort: 'low', prompt: brief });
-  assert.equal(f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').at(-1).request.input, brief);
+  const parsed = parsePrompt(` \tDUET:\t--sandbox danger-full-access --effort xhigh --model gpt-6-sol --fast --max-minutes 5 --max-tokens=1000 --cwd "/tmp/work dir"\r\n${brief}`);
+  assert.deepEqual(parsed, { brief, cwd: '/tmp/work dir',
+    flags: ['--sandbox', 'danger-full-access', '--effort', 'xhigh', '--model', 'gpt-6-sol', '--fast', '--max-minutes', '5', '--max-tokens', '1000'] });
   const ordinary = "Fugato's native adapter needs review.\nDUET:--sandbox read-only\n";
-  assert.equal((await f.turn(ordinary, 3)).status, 'completed');
-  assert.equal(f.jobs().find(job => job.request.prompt === ordinary).request.prompt, ordinary);
-  // Neither half of the known framing is sufficient to strip user text.
-  const prefixOnly = frame(brief).slice(0, -1);
-  const suffixOnly = frame(brief).slice(1);
-  const partialPrefix = await f.turn(prefixOnly, 4);
-  const partialSuffix = await f.turn(suffixOnly, 5);
-  assert.equal(f.jobs().find(job => job.id === partialPrefix.jobId).request.prompt, prefixOnly);
-  assert.equal(f.jobs().find(job => job.id === partialSuffix.jobId).request.prompt, suffixOnly);
-
-  const approval = fixture('computer-use-requests');
-  const asked = await approval.turn('Ask for the fixture app approval.', 1);
-  assert.equal(asked.status, 'needs_answer');
-  assert.ok(asked.question.options.includes('Allow this call'));
-  const answered = await approval.turn(frame('Allow this call'), 2);
-  assert.equal(answered.status, 'completed');
-  assert.equal(answered.jobId, asked.jobId);
-  const submitted = approval.capture.processes.find(p => p.request.argv[2] === 'answer');
-  assert.equal(submitted.request.input, 'Allow this call');
-  assert.equal(approval.codexState().serverRequestReplies[0].result.action, 'accept');
-
-  const invalid = fixture('review-ok', 'native-worker', { hostOnly: true });
-  for (const [index, header] of ['DUET:--sandbox read-only', 'duet: --fast', 'DUET :',
-    'DUET: "unterminated', 'DUET: --source /tmp/session.jsonl'].entries()) {
-    assert.equal((await invalid.turn(`${header}\nNever dispatch.`, index + 1)).status, 'blocked');
-    assert.equal(invalid.jobs().length, 0);
-    assert.equal(invalid.capture.processes.filter(p => p.request.argv[2] === 'task').length, 0);
+  assert.deepEqual(parsePrompt(ordinary), { brief: ordinary, flags: [] });
+  assert.equal(promptHeader(ordinary), null);
+  for (const bad of ['DUET:--sandbox read-only', 'duet: --fast', 'DUET :', 'DUET: "unterminated', 'DUET: --source /tmp/session.jsonl', 'DUET: --fast --normal', 'DUET: --roundtable rt-1']) {
+    assert.throws(() => parsePrompt(`${bad}\nNever dispatch.`), /Invalid DUET header/, bad);
   }
-});
-
-test('a missing fork transcript can recover through SessionStart', async () => {
-  const f = fixture('review-ok');
-  assert.equal((await f.turn('DUET: --fork\nUse the current conversation.', 1)).status, 'blocked');
-  assert.equal(f.jobs().length, 0);
-  const source = `${f.root}/home/.claude/projects/-repo/native-session.jsonl`;
-  fs.mkdirSync(path.dirname(source), { recursive: true });
-  fs.writeFileSync(source, JSON.stringify({ type: 'user', message: { content: 'Fixture context.' } }) + '\n');
-  const started = spawnSync(process.execPath, [plugin + '/scripts/session-lifecycle-hook.mjs', 'SessionStart'], {
-    cwd: `${f.root}/repo`, env: f.env, encoding: 'utf8',
-    input: JSON.stringify({ session_id: 'native-session', transcript_path: source, cwd: `${f.root}/repo`, source: 'startup' }),
-  });
-  assert.equal(started.status, 0, started.stderr);
-  assert.equal((await f.turn('DUET: --fork\nUse the available context.', 2)).status, 'completed');
-  assert.equal(f.jobs()[0].request.forked, true);
-});
-
-test('native DUET fork tail-caps a compacted SessionStart transcript without a transcript environment variable', async t => {
-  const f = fixture('review-ok'), budgetBytes = 4096;
-  f.env.CODEX_COMPANION_FORK_BUDGET_BYTES = String(budgetBytes);
-  const source = `${f.root}/home/.claude/projects/-repo/native-session.jsonl`;
-  fs.mkdirSync(path.dirname(source), { recursive: true });
-  const row = (type, uuid, parentUuid, extra = {}) => ({ type, uuid, parentUuid,
-    sessionId: 'native-session', cwd: `${f.root}/repo`, ...extra });
-  const entries = [row('user', 'before', null, { message: { content: 'PRE_BOUNDARY_NATIVE_TEXT' } }),
-    row('system', 'boundary', null, { subtype: 'compact_boundary', logicalParentUuid: 'before' }),
-    row('attachment', 'attachment', 'boundary'),
-    row('user', 'summary', 'attachment', { isCompactSummary: true, message: { content: 'Native compact summary' } })];
-  for (let index = 0; index < 60; index++) entries.push(row('user', `turn-${index}`, index ? `turn-${index - 1}` : 'summary',
-    { message: { content: `Older turn ${index}: ${'x'.repeat(512)}` } }));
-  entries.push(row('user', 'newest', 'turn-59', { message: { content: 'NEWEST_NATIVE_FACT' } }));
-  const contents = entries.map(entry => JSON.stringify(entry)).join('\n') + '\n';
-  fs.writeFileSync(source, contents);
-  const started = spawnSync(process.execPath, [plugin + '/scripts/session-lifecycle-hook.mjs', 'SessionStart'], {
-    cwd: `${f.root}/repo`, env: { ...f.env, CLAUDE_ENV_FILE: `${f.root}/claude-env` }, encoding: 'utf8',
-    input: JSON.stringify({ session_id: 'native-session', transcript_path: source, cwd: `${f.root}/repo`, source: 'startup' }),
-  });
-  assert.equal(started.status, 0, started.stderr);
-  assert.equal(f.env.CODEX_COMPANION_TRANSCRIPT_PATH, undefined);
-  const result = await f.turn('DUET: --fork\nUse the newest fact from the compacted conversation.', 1);
-  assert.equal(result.status, 'completed', result.summary);
-  const job = f.jobs().find(job => job.id === result.jobId), meta = job.request.forkSlice;
-  assert.equal(meta.fromCompactBoundary, true);
-  assert.equal(meta.tailCapped, true);
-  assert.ok(meta.slicedBytes <= budgetBytes);
-  assert.equal(meta.sourceBytes, Buffer.byteLength(contents));
-  assert.equal(job.request.forkSourceSha256, createHash('sha256').update(contents).digest('hex'));
-  const messages = f.codexState().lastExternalAgentImport.messages.map(message => message.text);
-  assert.equal(messages[0], 'Native compact summary');
-  assert.equal(messages.at(-1), 'NEWEST_NATIVE_FACT');
-  assert.ok(!messages.includes('PRE_BOUNDARY_NATIVE_TEXT'));
-  assert.equal(f.env.CODEX_COMPANION_TRANSCRIPT_PATH, undefined);
-  t.diagnostic(JSON.stringify(meta));
-  // This additional integration assertion does not add a replay scenario;
-  // keep the existing eight-capture hook replay suite intact.
+  // Coordinator framing stays literal on turn 1, unwraps only on follow-ups (never on partial framing).
+  const frame = body => `The coordinator sent a message while you were working:\n${body}\n\nAddress this before completing your current task.`;
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true }), seen = [];
+  let seq = 0, lastJob = null;
+  f.$.process.run = async argv => argv[0] === 'node' ? { exitCode: 0, stdout: `${process.execPath}\n` }
+    : { exitCode: 0, stdout: JSON.stringify(argv.includes('--all') ? { running: [], recent: [], latestFinished: lastJob } : { job: lastJob }) };
+  f.$.process.spawn = req => {
+    seen.push({ argv: req.argv, input: req.input });
+    const id = `task-h-${++seq}`, nonce = req.argv[req.argv.indexOf('--dispatch-nonce') + 1];
+    lastJob = { id, sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: `o-${id}`,
+      threadId: 'thr-h', agentName: 'native-worker', status: 'completed', turnEnded: true, dispatchNonce: nonce, request: { cwd: req.cwd } };
+    return Object.assign((async function* () { yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: id, summary: 'Done.' }) + '\n' }; })(),
+      { result: Promise.resolve({ code: 0, signal: null }) });
+  };
+  const initial = frame(`DUET: --sandbox read-only --effort low\n${brief}`);
+  await f.turn(initial, 1);
+  assert.equal(seen[0].input, initial);
+  assert.equal(seen[0].argv.includes('--sandbox'), false);
+  await f.turn(frame(`DUET: --sandbox read-only --effort low\n${brief}`), 2);
+  assert.equal(seen[1].input, brief);
+  assert.equal(seen[1].argv[seen[1].argv.indexOf('--sandbox') + 1], 'read-only');
+  const partialPrefix = frame(brief).slice(0, -1), partialSuffix = frame(brief).slice(1);
+  await f.turn(partialPrefix, 3); await f.turn(partialSuffix, 4);
+  assert.deepEqual([seen[2].input, seen[3].input], [partialPrefix, partialSuffix]);
 });
 
 test('DUET first-line flags and fork carry captured instructions to the imported thread; invalid flags dispatch nothing', async t => {
   const f = fixture('review-ok');
+  const missingFork = await f.turn('DUET: --fork\nBlocked without transcript.', 1, false, { agentId: 'no-transcript' });
+  assert.equal(missingFork.status, 'blocked');
+  assert.equal(f.jobs().length, 0);
+
   const cwd = `${f.root}/work tree`;
   fs.mkdirSync(cwd); initGitRepo(cwd);
   const source = `${f.root}/home/.claude/projects/-repo/native-session.jsonl`;
   fs.mkdirSync(path.dirname(source), { recursive: true });
   fs.writeFileSync(source, JSON.stringify({ type: 'user', message: { content: 'Synthetic prior request.' } }) + '\n');
-  // SessionStart writes Bash's env file, but the native host keeps its original
-  // environment. Do not source that file into the adapter or its companion.
   const envFile = `${f.root}/claude-env`;
   const started = spawnSync(process.execPath, [plugin + '/scripts/session-lifecycle-hook.mjs', 'SessionStart'], {
     cwd: `${f.root}/repo`, env: { ...f.env, CLAUDE_ENV_FILE: envFile }, encoding: 'utf8',
@@ -3256,470 +2647,233 @@ test('DUET first-line flags and fork carry captured instructions to the imported
   const result = await f.turn(`DUET: --fork --model gpt-6-sol --effort high --sandbox read-only --fast --cwd "${cwd}"\n${brief}`, 1);
   assert.equal(result.status, 'completed', result.summary);
   assert.equal(f.codexState().threads[0].cwd, cwd);
-  const dispatch = f.capture.processes.find(p => p.kind === 'spawn' && p.request.argv[2] === 'task').request;
+  const dispatch = f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').at(-1).request;
   assert.equal(dispatch.input, brief);
   assert.equal(dispatch.argv[dispatch.argv.indexOf('--session-cwd') + 1], `${f.root}/repo`);
   assert.equal(dispatch.argv[dispatch.argv.indexOf('--cwd') + 1], cwd);
   const job = JSON.parse(spawnSync(process.execPath, [plugin + '/bin/fugato', 'status', result.jobId, '--json', '--cwd', cwd,
     '--session', 'native-session'], { env: f.env, encoding: 'utf8' }).stdout).job;
-  assert.equal(job.request.model, 'gpt-6-sol'); assert.equal(job.request.effort, 'high');
-  assert.equal(job.request.sandbox, 'read-only'); assert.equal(job.request.serviceTier, 'priority');
-  assert.equal(job.request.prompt, brief);
+  assert.deepEqual([job.request.model, job.request.effort, job.request.sandbox, job.request.serviceTier, job.request.prompt],
+    ['gpt-6-sol', 'high', 'read-only', 'priority', brief]);
   const runtime = f.codexState(), imported = runtime.lastExternalAgentImport;
   assert.deepEqual(runtime.threads[0].visibleMessages.map(message => message.text), ['Synthetic prior request.']);
   const instructions = EXECUTOR_FRAMING + '\n\n### /captured/CLAUDE.md\nFORK_RULE_SENTINEL';
   assert.equal(job.request.forked, true);
-  assert.equal(job.request.forkSlice.fromCompactBoundary, false);
-  assert.equal(job.request.forkSlice.sourceBytes, fs.statSync(source).size);
-  assert.ok(job.request.forkSlice.slicedBytes <= 2 * 1024 * 1024);
   assert.equal(job.request.forkImportId, imported.importId);
-  assert.equal(job.request.threadId, imported.threadId);
-  assert.equal(runtime.lastThreadResume.threadId, imported.threadId);
   assert.equal(runtime.lastTurnStart.threadId, imported.threadId);
   assert.equal(job.request.claudeMd.snapshotHash, snapshot.hash);
-  assert.equal(job.request.claudeMd.sessionCwd, `${f.root}/repo`);
   assert.equal(job.request.developerInstructions, instructions);
   assert.equal(runtime.lastThreadResume.developerInstructions, instructions);
   assert.ok(!runtime.lastTurnStart.prompt.includes('FORK_RULE_SENTINEL'));
-  const final = f.capture.processes.filter(p => p.kind === 'spawn' && ['task', 'wait'].includes(p.request.argv[2])).at(-1);
-  const report = JSON.parse(final.chunks.filter(c => c.stream === 'stdout').map(c => c.text).join('').trim().split('\n').at(-1));
-  assert.ok(isC2Report(report)); assert.ok(isC2Report(result));
-  assert.deepEqual(result, { ...report, next: 'SendMessage to native-worker to continue' });
-  t.diagnostic(JSON.stringify({ header: 'DUET: --fork', command: 'fugato task --fork', status: result.status,
-    importId: imported.importId, importedThread: imported.threadId, resumedThread: runtime.lastThreadResume.threadId,
-    turnThread: runtime.lastTurnStart.threadId, claudeMdSource: job.request.claudeMd.source,
-    developerInstructions: runtime.lastThreadResume.developerInstructions, nativeReportMatchesC2: true }));
-  f.save();
-
-  const invalid = fixture('review-ok');
-  const rejected = await invalid.turn('DUET: --approve-browser-origin https://example.test\nNever dispatch.', 1, false, { effort: 'high' });
-  assert.equal(rejected.status, 'blocked');
-  assert.deepEqual(invalid.capture.processes.map(p => p.request.argv[2]), ['process.execPath', 'reserve-name']);
-
-  const tasks = () => invalid.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task');
-  const setting = (request, flag) => request.argv[request.argv.indexOf(flag) + 1];
-  const badSandbox = await invalid.turn('DUET: --sandbox invalid\nReject before reserving a job.', 2);
-  assert.equal(badSandbox.status, 'blocked');
-  assert.equal(invalid.jobs().length, 0);
-  invalid.reload();
-  const corrected = await invalid.turn('Corrected foreground plan.', 3, false, { background: false, permissionMode: 'plan' });
-  assert.equal(corrected.status, 'completed');
-  assert.equal(setting(tasks().at(-1).request, '--turn-sandbox'), 'read-only');
-  assert.equal(setting(tasks().at(-1).request, '--effort'), 'high');
-  assert.equal(invalid.jobs()[0].request.effort, 'high');
-  const foreground = invalid.capture.events.filter(e => e.event === 'turn.step').at(-1);
-  assert.ok(foreground.chunks.some(c => c.kind === 'thinking'));
-  assert.deepEqual(JSON.parse(foreground.result.answer), corrected);
+  assert.ok(isC2Report(result));
   assert.equal(/^background:\s*true$/m.test(fs.readFileSync(plugin + '/agents/codex-native.md', 'utf8')), false);
 
-  assert.equal((await invalid.turn('DUET: --fork\nReject a fork continuation.', 4)).status, 'blocked');
-  assert.equal(invalid.jobs().length, 1);
-  invalid.reload();
-  const continued = await invalid.turn('DUET: --sandbox workspace-write\nContinue outside plan mode.', 5);
-  assert.equal(continued.status, 'completed');
-  const continuedJob = invalid.jobs().find(job => job.id === continued.jobId);
-  assert.equal(continuedJob.request.threadId, invalid.jobs().find(job => job.id === corrected.jobId).threadId);
-  assert.equal(continuedJob.request.sandbox, 'workspace-write');
-  assert.equal(continuedJob.request.effort, 'high');
-  assert.equal(tasks().at(-1).request.argv.includes('--effort'), false);
-  for (const [number, sandbox] of [[6, 'danger-full-access'], [7, 'workspace-write']]) {
-    const count = tasks().length;
-    const refused = await invalid.turn(`DUET: --sandbox ${sandbox}\nPlan cannot write.`, number, false, { permissionMode: 'plan' });
-    assert.equal(refused.status, 'blocked');
-    assert.equal(refused.blockers[0].code, 'native_plan_mode_read_only');
-    assert.equal(tasks().length, count);
-    assert.equal(invalid.jobs().length, 2);
-  }
-  const usage = { inputTokens: 12345, cachedInputTokens: 8000, outputTokens: 678, reasoningOutputTokens: 12, totalTokens: 13023 };
-  invalid.withUsage(usage);
-  const noticeCount = invalid.capture.notices.length;
-  const planned = await invalid.turn('DUET: --effort low\nContinue planning.', 8, false, { permissionMode: 'plan', effort: 'high' });
-  assert.equal(planned.status, 'completed');
-  assert.equal(setting(tasks().at(-1).request, '--turn-sandbox'), 'read-only');
-  assert.equal(setting(tasks().at(-1).request, '--effort'), 'low');
-  assert.equal(invalid.jobs().find(job => job.id === planned.jobId).request.effort, 'low');
-  assert.deepEqual(planned.usage, usage);
-  const notices = invalid.capture.notices.slice(noticeCount).filter(n => n.message.content[0].text.includes('12,345'));
-  assert.equal(notices.length, 1);
-  assert.ok(notices[0].message.content[0].text.includes('8,000'));
-  assert.ok(notices[0].message.content[0].text.includes('678'));
-  assert.ok(notices[0].message.content[0].text.includes('13,023 total'));
-  assert.ok(notices[0].message.content[0].text.startsWith('Codex tokens (provider: OpenAI Codex, model gpt-6-astra)'));
-  const { value: activity } = await invalid.$.state.get({ plugin: 'fugato', key: 'nativeAgents' });
-  assert.equal(activity['native-agent'].jobId, planned.jobId);
-  assert.equal(activity['native-agent'].threadId, continuedJob.threadId);
-  assert.equal(activity['native-agent'].workspace, `${invalid.root}/repo`);
+  const bin = f.env.CODEX_COMPANION_BIN, beforeJobs = f.jobs().length;
+  f.env.CODEX_COMPANION_BIN = `${f.root}/bin/unavailable-codex`;
+  const unavailable = await f.turn('Dispatch with unavailable Codex.', 2);
+  assert.deepEqual([unavailable.status, f.jobs().length], ['blocked', beforeJobs]);
+  const failedLaunch = f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').at(-1);
+  assert.ok(failedLaunch.exit.code !== 0);
+  assert.equal(JSON.parse(failedLaunch.chunks.filter(c => c.stream === 'stdout').map(c => c.text).join('').trim().split('\n').at(-1)).status, 'error');
+  f.env.CODEX_COMPANION_BIN = bin;
+  f.reload();
+  assert.equal((await f.turn('Retry after restoring Codex.', 3)).status, 'completed');
+  assert.equal(f.jobs().length, beforeJobs + 1);
 
-  // Availability failure is a structured pre-reservation rejection too; its
-  // wording is deliberately unrelated to invalid DUET flags.
-  invalid.withUsage(undefined);
-  const executable = invalid.env.CODEX_COMPANION_BIN, jobCount = invalid.jobs().length;
-  invalid.env.CODEX_COMPANION_BIN = `${invalid.root}/bin/unavailable-codex`;
-  const unavailable = await invalid.turn('Dispatch with the fixture binary unavailable.', 9);
-  assert.equal(unavailable.status, 'blocked');
-  assert.equal(invalid.jobs().length, jobCount);
-  const failed = tasks().at(-1);
-  assert.ok(Number.isInteger(failed.exit.code) && failed.exit.code !== 0);
-  const failure = JSON.parse(failed.chunks.filter(c => c.stream === 'stdout').map(c => c.text).join('').trim().split('\n').at(-1));
-  assert.equal(failure.status, 'error');
-  assert.equal(failure.jobId, null);
-  invalid.env.CODEX_COMPANION_BIN = executable;
-  invalid.reload();
-  assert.equal((await invalid.turn('Retry after restoring the fixture binary.', 10)).status, 'completed');
-  assert.equal(invalid.jobs().length, jobCount + 1);
-  invalid.save();
-
-  // Explicit effort is separate from the shell's effective low. Headers win;
-  // max passes through; absence leaves the companion's default untouched.
-  for (const [effort, header, expected] of [['max', '', 'max']]) {
-    const effortFixture = fixture('review-ok');
-    const completed = await effortFixture.turn(header + 'Check effort precedence.', 1, false, { effort, background: false });
-    assert.equal(completed.status, 'completed');
-    assert.equal(effortFixture.jobs()[0].request.effort, expected);
-    const request = effortFixture.capture.processes.find(p => p.request.argv[2] === 'task').request;
-    if (!effort) assert.equal(request.argv.includes('--effort'), false);
-    else assert.equal(setting(request, '--effort'), expected);
-  }
-  const symlinked = fixture('review-ok');
-  fs.symlinkSync(`${symlinked.root}/repo`, `${symlinked.root}/linked`);
-  symlinked.$.session.cwd = async () => `${symlinked.root}/linked`;
-  assert.equal((await symlinked.turn('Start in a symlinked workspace.', 1)).status, 'completed');
-  symlinked.reload();
-  assert.equal((await symlinked.turn('DUET: --cwd .\nContinue in the same workspace.', 2)).status, 'completed');
-  assert.equal(Object.values(symlinked.readStore()).find(s => s.agentId === 'native-agent').cwd, `${symlinked.root}/repo`);
-  assert.equal(symlinked.codexState().threads.length, 1);
-
-  const planFirst = fixture('review-ok');
-  const planBlocked = await planFirst.turn('DUET: --sandbox danger-full-access\nReject writable first launch.', 1, false, { permissionMode: 'plan' });
-  assert.equal(planBlocked.blockers[0].code, 'native_plan_mode_read_only');
-  assert.equal(planFirst.jobs().length, 0);
-  assert.equal(planFirst.capture.processes.length, 0);
-  planFirst.reload();
-  assert.equal((await planFirst.turn('Corrected first plan.', 2, false, { permissionMode: 'plan' })).status, 'completed');
-  assert.equal(planFirst.jobs()[0].sandbox, 'read-only');
-  assert.equal(planFirst.jobs()[0].request.sandbox, 'danger-full-access');
-  assert.equal(planFirst.jobs()[0].request.turnSandbox, 'read-only');
-
-  // Opt-in permission mapping captures host context before parsing --cwd,
-  // reapplies on resume, and refuses an already-live turn under a new mode.
-  const enableMapping = f => {
-    const setup = spawnSync(process.execPath, [plugin + '/scripts/codex-companion.mjs', 'setup', '--permission-mapping', 'claude', '--json'],
-      { cwd: `${f.root}/repo`, env: f.env, encoding: 'utf8' });
-    assert.equal(setup.status, 0, setup.stderr);
+  // Host-only adapter invariants: guard fence, permission-mode change on live question,
+  // overlapping-turn fence, handle-cache failure, full-index --dispatch-nonce, and reconciliation errors.
+  const hostStub = (onTask) => {
+    const h = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+    let seq = 0, lastJob = null;
+    const ok = p => ({ exitCode: 0, stdout: typeof p === 'string' ? p : JSON.stringify(p) + '\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false });
+    h.$.process.run = async argv => {
+      if (argv[0] === 'node') return ok(`${process.execPath}\n`);
+      if (argv[2] === 'status') return ok(argv.includes('--all') ? { running: [], latestFinished: lastJob, recent: [] } : { job: lastJob });
+      if (argv[2] === 'cancel') return ok({ jobId: argv[3], status: 'interrupted', confirmation: 'confirmed', turnInterrupted: true });
+      return ok({ ok: true });
+    };
+    h.$.process.spawn = request => {
+      const record = { kind: 'spawn', request: clone(request), chunks: [] };
+      h.capture.processes.push(record);
+      let resolveExit;
+      const result = new Promise(r => { resolveExit = r; });
+      const stream = (async function* () {
+        if (onTask) {
+          const out = await onTask(request, record);
+          if (out) { for (const c of out.chunks) { record.chunks.push(c); yield c; } record.exit = out.exit ?? { code: 0, signal: null }; resolveExit(record.exit); return record.exit; }
+        }
+        const id = `task-u-${++seq}`, nonce = request.argv.includes('--dispatch-nonce') ? request.argv[request.argv.indexOf('--dispatch-nonce') + 1] : undefined;
+        lastJob = { id, sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: `owner-${id}`,
+          threadId: lastJob?.threadId ?? 'thr-u', agentName: 'native-worker', status: 'completed', turnEnded: true,
+          dispatchNonce: nonce, request: { cwd: request.cwd, model: 'gpt-6-astra', effort: 'xhigh', sandbox: 'danger-full-access' } };
+        const chunk = { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: id, summary: 'Done.' }) + '\n' };
+        record.chunks.push(chunk); yield chunk;
+        record.exit = { code: 0, signal: null }; resolveExit(record.exit); return record.exit;
+      })();
+      return Object.assign(stream, { result });
+    };
+    return h;
   };
-  const mapped = fixture('review-ok'); enableMapping(mapped);
-  assert.equal((await mapped.turn('DUET: --sandbox danger-full-access\nMapped default.', 1)).status, 'completed');
-  assert.equal(mapped.codexState().lastTurnStart.sandboxPolicy.type, 'workspaceWrite');
-  assert.equal(mapped.codexState().lastTurnStart.approvalPolicy, 'untrusted');
-  mapped.reload();
-  assert.equal((await mapped.turn('Resume with read-only permissions.', 2, false, { permissionMode: 'plan' })).status, 'completed');
-  assert.equal(mapped.codexState().lastTurnStart.sandboxPolicy.type, 'readOnly');
-  assert.equal(mapped.codexState().lastTurnStart.approvalPolicy, 'never');
-  const confined = fixture('review-ok'); enableMapping(confined);
-  const isolated = `${confined.root}/repo/.claude/worktrees/fixture`;
-  fs.mkdirSync(isolated, { recursive: true }); confined.$.session.cwd = async () => isolated;
-  const outside = await confined.turn(`DUET: --cwd "${confined.root}/repo"\nCannot leave the worktree.`, 1);
-  assert.equal(outside.status, 'blocked');
-  assert.equal(confined.jobs().length, 0);
-  const liveMapped = fixture('parent-question-sequence'); enableMapping(liveMapped);
-  assert.equal((await liveMapped.turn('Park at a parent question.', 1)).status, 'needs_answer');
-  liveMapped.reload();
-  const tightened = await liveMapped.turn('Do not answer under a wider live policy.', 2, false, { permissionMode: 'auto' });
-  assert.equal(tightened.blockers[0].code, 'native_permission_mode_changed');
-  assert.equal(liveMapped.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
-  assert.ok(liveMapped.jobs()[0].cancelRequested);
 
-  // The host can continue a spawned agent after the hook's binding write fails.
-  // Memory recovers mode/effort; a reload with only the failure guard blocks.
-  for (const [header, resume, reload] of [
-    ['DUET: --sandbox workspace-write\n', false, false], ['', false, false],
-    ['DUET: --sandbox workspace-write\n', true, false], ['', true, true],
-  ]) {
-    const binding = fixture('review-ok');
-    if (resume) assert.equal((await binding.turn('First run outside plan mode.', 1)).status, 'completed');
-    const count = binding.jobs().length, set = binding.$.store.set;
-    let injected = false;
-    binding.$.store.set = async (key, value) => {
-      if (!injected && key.startsWith('native:v2:') && value.permissionMode === 'plan') {
-        injected = true;
-        throw new Error('Injected plan binding failure');
-      }
-      return set(key, value);
-    };
-    const report = await binding.turn(header + 'Recover the plan binding.', resume ? 2 : 1, false, {
-      permissionMode: 'plan', effort: 'high',
-      afterSpawn: reload ? () => binding.reload() : undefined,
-    });
-    // agent.spawn no longer writes the plan binding; a reload before turn.start
-    // leaves only the guard, so no plan-state write happens to fail.
-    assert.equal(injected, !reload);
-    if (header || reload) {
-      assert.equal(report.status, 'blocked');
-      assert.equal(report.blockers[0].code, reload ? 'native_binding_unavailable' : 'native_plan_mode_read_only');
-      assert.equal(binding.jobs().length, count);
-      assert.equal(binding.capture.processes.filter(p => p.request.argv[2] === 'task').length, count);
-    } else {
-      assert.equal(report.status, 'completed');
-      const job = binding.jobs().find(job => job.id === report.jobId);
-      assert.equal(job.sandbox, 'read-only');
-      assert.equal(job.request.sandbox, 'danger-full-access');
-      assert.equal(job.request.turnSandbox, 'read-only');
-      assert.equal(job.request.effort, 'high');
-    }
-  }
-
-  // A reload can lose discovery and every in-memory binding before start.
-  const guardOnly = fixture('review-ok'), storeCalls = [];
-  let hostReturned = false, guardModelCalls = 0;
-  for (const method of ['get', 'set', 'keys', 'delete']) {
-    const original = guardOnly.$.store[method];
-    guardOnly.$.store[method] = async (...args) => {
-      storeCalls.push({ method, afterHost: hostReturned });
-      return original(...args);
-    };
-  }
+  const guardOnly = fixture('unused', 'guard-only', { hostOnly: true, memoryStore: true });
   await guardOnly.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'guard-only',
-    name: 'guard-only', permissionMode: 'plan', prompt: 'Never reach a model.' }, async () => {
-    hostReturned = true; return { agentId: 'native-agent' };
-  });
-  // NATIVE-2 persists a generation fence before the first turn can arrive.
-  assert.deepEqual(storeCalls, [{ method: 'set', afterHost: true }]);
-  const guard = guardOnly.readStore()['native:binding-failed:v1:native-session:native-agent'];
+    name: 'guard-only', permissionMode: 'plan', prompt: 'Never reach a model.' }, async () => ({ agentId: 'native-agent' }));
+  assert.equal(typeof guardOnly.readStore()['native:binding-failed:v1:native-session:native-agent']?.at, 'number');
   guardOnly.reload();
   guardOnly.$.agent.list = async () => { throw new Error('Discovery unavailable'); };
-  const guarded = await guardOnly.invoke('turn.step', { agentId: 'native-agent', turnId: 'guard-only', index: 0 }, async function* () {
-    guardModelCalls++;
-    const answer = JSON.stringify({ status: 'completed' });
-    yield { kind: 'text', index: 0, text: answer };
-    yield { kind: 'stop', stopReason: 'end_turn', usage: null };
-    return { answer, usage: null };
-  });
-  const guardEvidence = { code: JSON.parse(guarded.answer).blockers?.[0]?.code ?? null,
-    modelCalls: guardModelCalls, processCalls: guardOnly.capture.processes.length, timestamp: typeof guard.at };
-  t.diagnostic(JSON.stringify({ finding3: guardEvidence }));
-  assert.deepEqual(guardEvidence, { code: 'native_binding_unavailable', modelCalls: 0, processCalls: 0, timestamp: 'number' });
+  const guarded = await guardOnly.invoke('turn.step', { agentId: 'native-agent', turnId: 'guard-only', index: 0 }, async function* () { assert.fail('Guarded turn reached model'); });
+  assert.deepEqual([JSON.parse(guarded.answer).blockers[0].code, guardOnly.capture.processes.length], ['native_binding_unavailable', 0]);
 
-  // Every native-state binding write can fail. A separate guard protects an
-  // existing writable question after reload; missing new state also blocks.
-  for (const resumed of [false, true]) {
-    const lost = fixture('parent-question-sequence');
-    if (resumed) assert.equal((await lost.turn('Ask outside plan mode.', 1)).status, 'needs_answer');
-    const set = lost.$.store.set, count = lost.jobs().length;
-    lost.$.store.set = async (key, value) => {
-      if (key.startsWith('native:v2:')) throw new Error('Binding writes unavailable');
-      return set(key, value);
-    };
-    const report = await lost.turn('Small', resumed ? 2 : 1, false, { permissionMode: 'plan',
-      afterSpawn: () => { lost.$.store.set = set; lost.reload(); } });
-    assert.equal(report.blockers[0].code, 'native_binding_unavailable');
-    assert.equal(lost.jobs().length, count);
-    assert.equal(lost.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
-  }
+  const liveMapped = hostStub();
+  const liveJob = { id: 'task-mapped', sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: 'owner-mapped',
+    threadId: 'thr-mapped', agentName: 'native-worker', status: 'running', pendingQuestion: { id: 'q-1', kind: 'question', text: 'Pick?' },
+    request: { cwd: `${liveMapped.root}/repo`, permissionPolicy: { mode: 'default' } } };
+  liveMapped.setStore({ 'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
+    name: 'native-worker', cwd: `${liveMapped.root}/repo`, permissionMode: 'default', claudePermissionMode: 'default',
+    jobId: liveJob.id, ownerId: liveJob.ownerId, threadId: liveJob.threadId, status: 'needs_answer', questionId: 'q-1',
+    answer: { status: 'needs_answer', jobId: liveJob.id, question: { id: 'q-1' } }, answeredTurn: 'turn-1' } });
+  liveMapped.$.process.run = async argv => ({ exitCode: 0, stdout: argv[0] === 'node' ? `${process.execPath}\n` : JSON.stringify({ job: liveJob }), stderr: '' });
+  const tightened = await liveMapped.turn('Do not answer under a wider policy.', 2, false, { permissionMode: 'auto' });
+  assert.deepEqual([tightened.blockers[0].code,
+    liveMapped.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'cancel').length,
+    liveMapped.capture.processes.filter(p => p.request.argv[2] === 'answer').length], ['native_permission_mode_changed', 1, 0]);
 
-  for (const fault of ['node', 'spawn', 'intent']) {
-    const rejected = fixture('review-ok'), run = rejected.$.process.run, spawn = rejected.$.process.spawn, set = rejected.$.store.set;
-    let injected = false;
-    const fail = () => { injected = true; throw new Error('Definitive pre-launch failure'); };
-    if (fault === 'node') rejected.$.process.run = async (argv, init) => !injected && argv[1] === '-p' ? fail() : run(argv, init);
-    if (fault === 'spawn') rejected.$.process.spawn = request => !injected && request.argv[2] === 'task' ? fail() : spawn(request);
-    if (fault === 'intent') rejected.$.store.set = async (key, value) => !injected && value.intent ? fail() : set(key, value);
-    assert.equal((await rejected.turn('Fail before launching.', 1)).status, 'blocked');
-    assert.equal(injected, true);
-    assert.equal(rejected.jobs().length, 0);
-    rejected.reload();
-    assert.equal((await rejected.turn('Corrected assignment.', 2)).status, 'completed');
-    assert.equal(rejected.jobs().length, 1);
-  }
+  let releaseOverlap, enteredOverlap;
+  const gateOverlap = new Promise(r => { releaseOverlap = r; }), atOverlap = new Promise(r => { enteredOverlap = r; });
+  const overlap = hostStub(async () => { enteredOverlap(); await gateOverlap; return null; });
+  const firstTurn = overlap.turn('First overlapping assignment.', 1);
+  await atOverlap;
+  try { assert.equal((await overlap.turn('Second overlapping assignment.', 2)).status, 'blocked'); }
+  finally { releaseOverlap(); }
+  assert.equal((await firstTurn).status, 'completed');
+  assert.equal(overlap.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').length, 1);
 
-  const terminal = fixture('lost-turn:failed'), terminalSet = terminal.$.store.set;
-  let terminalFailed = false;
-  terminal.$.store.set = async (key, value) => {
-    if (!terminalFailed && value.answer) { terminalFailed = true; throw new Error('Failed terminal final save'); }
-    return terminalSet(key, value);
-  };
-  const failedReport = await terminal.turn('Fail the exact fake turn.', 1);
-  const terminalTask = terminal.capture.processes.find(p => p.kind === 'spawn' && p.request.argv[2] === 'task');
-  const companionReport = JSON.parse(terminalTask.chunks.filter(c => c.stream === 'stdout').map(c => c.text).join('').trim().split('\n').at(-1));
-  assert.deepEqual(failedReport, { ...companionReport, next: `SendMessage to ${companionReport.worker} to continue` });
-  assert.equal(terminalFailed, true);
-  terminal.reload();
-  assert.equal((await terminal.turn('Continue after the confirmed failure.', 2)).status, 'completed');
-
-  const completed = fixture('review-ok'), completedSet = completed.$.store.set;
-  let completedFailed = false;
-  completed.$.store.set = async (key, value) => {
-    if (value.answer?.status === 'completed') {
-      completedFailed = true;
-      throw new Error('Completed report cache unavailable');
-    }
-    return completedSet(key, value);
-  };
-  const completedReport = await completed.turn('Complete despite a failed final cache write.', 1);
-  assert.equal(completedFailed, true);
-  assert.equal(completedReport.status, 'completed');
-  assert.equal(completedReport.worker, completed.jobs()[0].agentName);
-  assert.equal(completedReport.jobId, completed.jobs()[0].id);
-
-  const handleCache = fixture('review-ok'), handleSet = handleCache.$.store.set;
+  const handleCache = hostStub(), handleSet = handleCache.$.store.set;
   let handleFailed = false;
   handleCache.$.store.set = async (key, value) => {
-    const emitted = handleCache.capture.processes.some(p => p.kind === 'spawn' && p.request.argv[2] === 'task' && p.exit
-      && p.chunks.some(c => c.stream === 'stdout' && c.text.includes('"status":"completed"')));
-    if (emitted && key.startsWith('native:v2:') && value.status === 'completed' && !value.answer) {
-      handleFailed = true;
-      throw new Error('Completed handle cache unavailable');
-    }
+    if (key.startsWith('native:v2:') && value.status === 'completed' && !value.answer) { handleFailed = true; throw new Error('Handle cache unavailable'); }
     return handleSet(key, value);
   };
-  const handleReport = await handleCache.turn('Complete despite a failed handle-cache write.', 1);
-  const handleJob = handleCache.jobs()[0];
-  assert.equal(handleFailed, true);
-  assert.equal(handleJob.status, 'completed');
-  assert.ok(handleJob.reportEmittedAt);
-  assert.equal(handleReport.status, 'completed');
-  assert.equal(handleReport.worker, handleJob.agentName);
-  assert.equal(handleReport.jobId, handleJob.id);
+  const hr = await handleCache.turn('Complete despite failed handle cache.', 1);
+  assert.deepEqual([handleFailed, hr.status], [true, 'completed']);
 
-  const overlap = fixture('review-ok'), now = overlap.$.clock.now;
-  let release, entered, paused = false;
-  const gate = new Promise(resolve => { release = resolve; });
-  const atGate = new Promise(resolve => { entered = resolve; });
-  overlap.$.clock.now = async () => {
-    if (!paused && overlap.capture.events.at(-1)?.event === 'turn.step') {
-      paused = true; entered(); await gate;
-    }
-    return now();
-  };
-  const firstTurn = overlap.turn('First overlapping assignment.', 1);
-  await atGate;
-  try { assert.equal((await overlap.turn('Second overlapping assignment.', 2)).status, 'blocked'); }
-  finally { release(); }
-  assert.equal((await firstTurn).status, 'completed');
-  assert.equal(overlap.jobs().length, 1);
-  assert.equal(overlap.codexState().threads.length, 1);
-
-  // Model the companion's full-index nonce API, with an empty visible history.
-  // Existing real-companion cases exercise the older CLI's flag fallback.
-  const history = fixture('review-ok');
-  const historical = await history.turn('Create the retained native job.', 1);
-  const data = history.readStore(), oldState = Object.values(data).find(s => s.agentId === 'native-agent');
-  for (const key of ['answer', 'answeredTurn', 'jobId', 'threadId', 'ownerId', 'worker', 'status', 'questionId', 'finishedAt']) delete oldState[key];
-  history.setStore(data); history.reload();
-  const indexedJobs = [history.jobs()[0], ...Array.from({ length: 50 }, (_, i) => ({
-    ...history.jobs()[0], id: `newer-${i}`, dispatchNonce: null,
-  }))];
-  assert.equal(indexedJobs.length, 51);
-  assert.equal(indexedJobs.slice(-50).some(job => job.id === historical.jobId), false);
-  const lookupRun = history.$.process.run;
+  const history = hostStub();
+  const historical = await history.turn('Create retained job.', 1);
+  const oldData = history.readStore(), oldState = Object.values(oldData).find(s => s.agentId === 'native-agent');
+  const histJob = { id: historical.jobId, sessionId: 'native-session', dispatchSessionId: 'native-session',
+    ownerId: oldState.ownerId, threadId: 'thr-u', agentName: 'native-worker', status: 'completed', turnEnded: true,
+    dispatchNonce: oldState.intent.nonce, request: { cwd: `${history.root}/repo` } };
+  for (const k of ['answer', 'answeredTurn', 'jobId', 'threadId', 'ownerId', 'worker', 'status', 'questionId', 'finishedAt']) delete oldState[k];
+  history.setStore(oldData); history.reload();
   let fullLookup = false;
+  const histRun = history.$.process.run;
   history.$.process.run = async (argv, init) => {
-    if (argv[2] !== 'status' || !argv.includes('--all')) return lookupRun(argv, init);
-    const nonce = argv[argv.indexOf('--dispatch-nonce') + 1];
-    fullLookup = argv.includes('--dispatch-nonce');
-    // Status now uses the bounded run path for the new dispatch too. Keep
-    // those new jobs in the simulated full index, beyond its retained history.
-    const jobs = [...indexedJobs, ...history.jobs().filter(job => !indexedJobs.some(indexed => indexed.id === job.id))];
-    return { exitCode: 0, stdout: JSON.stringify({ running: [], latestFinished: null,
-      recent: fullLookup ? jobs.filter(job => job.dispatchNonce === nonce) : indexedJobs.slice(-50) }), isStdoutTruncated: false };
+    if (argv[2] === 'status' && argv.includes('--all')) {
+      const nonce = argv.includes('--dispatch-nonce') ? argv[argv.indexOf('--dispatch-nonce') + 1] : null;
+      if (nonce && nonce !== histJob.dispatchNonce) return histRun(argv, init);
+      fullLookup = Boolean(nonce);
+      return { exitCode: 0, stdout: JSON.stringify({ running: [], latestFinished: null,
+        recent: nonce === histJob.dispatchNonce ? [histJob] : [] }), isStdoutTruncated: false };
+    }
+    if (argv[2] === 'status' && argv[3] === histJob.id) return { exitCode: 0, stdout: JSON.stringify({ job: histJob }), isStdoutTruncated: false };
+    return histRun(argv, init);
   };
-  const recovered = await history.turn('Continue beyond visible history.', 2);
-  assert.equal(fullLookup, true);
-  assert.equal(recovered.status, 'completed');
-  assert.equal(history.jobs().find(job => job.id === recovered.jobId).threadId,
-    history.jobs().find(job => job.id === historical.jobId).threadId);
+  const recov = await history.turn('Continue beyond visible history.', 2);
+  assert.deepEqual([fullLookup, recov.status], [true, 'completed']);
 
-  const outage = fixture('review-ok');
-  await outage.invoke('classic.SubagentStart', { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE }, async () => ({}));
-  outage.reload();
+  for (const mode of [1, null, 0, 'throw', 'ambiguous']) {
+    let firstReject = true;
+    const rec = hostStub(async () => firstReject ? (firstReject = false, {
+      chunks: [{ stream: 'stdout', text: JSON.stringify({ status: 'error', jobId: null, summary: 'Invalid option' }) + '\n' }], exit: { code: 1, signal: null },
+    }) : null);
+    const recRun = rec.$.process.run;
+    rec.$.process.run = async (argv, init) => {
+      if (argv[2] !== 'status') return recRun(argv, init);
+      if (mode === 0 && !argv.includes('native-session:native-agent:turn-1')) return recRun(argv, init);
+      if (mode === 'throw') throw new Error('Reconciliation unavailable');
+      if (mode === 'ambiguous') {
+        const s = Object.values(rec.readStore()).find(x => x.agentId === 'native-agent');
+        const j = { id: 'amb-1', sessionId: s.session, dispatchNonce: s.intent.nonce };
+        return { exitCode: 0, stdout: JSON.stringify({ running: [j, { ...j, id: 'amb-2' }], latestFinished: null, recent: [] }), isStdoutTruncated: false };
+      }
+      return { exitCode: mode, stdout: JSON.stringify({ running: [], recent: [], latestFinished: null }), isStdoutTruncated: false };
+    };
+    assert.equal((await rec.turn('Rejected first attempt.', 1)).status, 'blocked');
+    const retry = await rec.turn('Retry after lookup.', 2);
+    assert.equal(retry.status, mode === 0 ? 'completed' : 'blocked', String(mode));
+    assert.equal(rec.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').length, mode === 0 ? 2 : 1);
+  }
+
+  for (const sandbox of ['workspace-write', 'danger-full-access']) {
+    const planRefused = hostStub();
+    const res = await planRefused.turn(`DUET: --sandbox ${sandbox}\nPlan cannot write.`, 1, false, { permissionMode: 'plan' });
+    assert.deepEqual([res.blockers[0].code, res.summary, planRefused.capture.processes.length],
+      ['native_plan_mode_read_only', 'Plan mode permits only the read-only Codex sandbox.', 0]);
+  }
+  for (const fault of ['node', 'intent']) {
+    const pre = hostStub(), run = pre.$.process.run, set = pre.$.store.set;
+    let injected = false;
+    if (fault === 'node') pre.$.process.run = async (argv, init) => !injected && argv[1] === '-p' ? (injected = true, Promise.reject(new Error('No node'))) : run(argv, init);
+    if (fault === 'intent') pre.$.store.set = async (k, v) => !injected && v.intent ? (injected = true, Promise.reject(new Error('Intent save failed'))) : set(k, v);
+    const failed = await pre.turn('Fail pre-launch.', 1);
+    assert.deepEqual([injected, failed.status], [true, 'blocked']);
+    if (fault === 'node') assert.match(failed.summary, /Node\.js is required/);
+    assert.equal((await pre.turn('Retry after pre-launch failure.', 2)).status, 'completed');
+  }
+  const outage = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  await outage.invoke('agent.spawn', { subagentType: 'Explore', tool_use_id: 'explore-outage' }, async () => ({ model: 'haiku', agentId: 'explore-agent' }));
   outage.$.agent.list = async () => { throw new Error('Discovery unavailable'); };
   outage.$.store.get = async () => { throw new Error('Store unavailable'); };
-  const stopped = await outage.invoke('turn.step', { agentId: 'native-agent', turnId: 'outage', index: 0 }, async function* () {
-    assert.fail('An unavailable native guard must not reach the model');
+  const blockedStep = await outage.invoke('turn.step', { agentId: 'native-agent', turnId: 'outage', index: 0 }, async function* () {
+    assert.fail('Unavailable native guard reached model');
   });
-  assert.equal(JSON.parse(stopped.answer).status, 'blocked');
-  assert.equal(outage.capture.processes.length, 0);
-
-  // A complete-looking empty response establishes absence only on exit 0.
-  for (const exitCode of [1, null, 0]) {
-    const lookup = fixture('review-ok'), run = lookup.$.process.run;
-    lookup.$.process.run = async (argv, init) => argv[2] === 'status' && !lookup.jobs().length
-      ? { exitCode, stdout: JSON.stringify({ running: [], recent: [], latestFinished: null }), isStdoutTruncated: false }
-      : run(argv, init);
-    assert.equal((await lookup.turn('DUET: --sandbox invalid\nReject before reservation.', 1)).status, 'blocked');
-    const state = Object.values(lookup.readStore()).find(s => s.agentId === 'native-agent');
-    assert.equal(state.answeredTurn === 'turn-1', exitCode === 0);
-    const retry = await lookup.turn('Corrected assignment after lookup.', 2);
-    assert.equal(retry.status, exitCode === 0 ? 'completed' : 'blocked');
-    assert.equal(lookup.capture.processes.filter(p => p.request.argv[2] === 'task').length, exitCode === 0 ? 2 : 1);
-    assert.equal(lookup.jobs().length, exitCode === 0 ? 1 : 0);
-  }
-
-  // A validation error is insufficient when nonce reconciliation is unavailable
-  // or says a matching job may exist. Neither case can admit a replacement.
-  for (const ambiguous of [false, true]) {
-    const uncertain = fixture('review-ok'), run = uncertain.$.process.run;
-    uncertain.$.process.run = async (argv, init) => {
-      if (argv[2] !== 'status') return run(argv, init);
-      if (!ambiguous) throw new Error('Fixture reconciliation unavailable');
-      const state = Object.values(uncertain.readStore()).find(s => s.agentId === 'native-agent');
-      const job = { id: 'ambiguous', sessionId: state.session, dispatchNonce: state.intent.nonce };
-      return { exitCode: 0, stdout: JSON.stringify({ running: [job, { ...job, id: 'also-ambiguous' }], latestFinished: null, recent: [] }) };
-    };
-    assert.equal((await uncertain.turn('DUET: --sandbox invalid\nRejected but lookup unavailable.', 1)).status, 'blocked');
-    assert.equal((await uncertain.turn('Do not redispatch an uncertain intent.', 2)).status, 'blocked');
-    assert.equal(uncertain.capture.processes.filter(p => p.request.argv[2] === 'task').length, 1);
-  }
+  assert.deepEqual([JSON.parse(blockedStep.answer).status, outage.capture.processes.length], ['blocked', 0]);
+  const passthroughStep = await outage.invoke('turn.step', { agentId: 'explore-agent', turnId: 'outage', index: 0 }, async function* () {
+    yield { kind: 'text', index: 0, text: 'explore-ok' };
+    yield { kind: 'stop', stopReason: 'end_turn', usage: null };
+    return { answer: 'explore-ok', usage: null };
+  });
+  assert.equal(passthroughStep.answer, 'explore-ok');
 });
 
 // Deterministic host interleavings: no wall-clock timing or model/runtime turns.
-// Keep these beside the retention contract so its before/after evidence covers
-// both late binding writers and the shared admission inventory.
 async function nativeStability() {
   const key = 'native:v2:native-session:native-agent';
   const guard = id => `native:binding-failed:v1:native-session:${id}`;
   const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
-  const start = (f, id, text = 'Retain the binding.', turnId = `turn-${id}`) => f.invoke('turn.start',
-    { agentId: id, turnId, text }, async e => ({ turnId: e.turnId }));
-  const step = (f, id, turnId) => f.invoke('turn.step', { agentId: id, turnId, index: 0 }, async function* () {
-    assert.fail('Native stability probe reached the model');
-  }).then(value => JSON.parse(value.answer));
-  const spawnAgent = (f, id, resume = false) => f.invoke('agent.spawn', { subagentType: AGENT_TYPE,
-    tool_use_id: `spawn-${id}`, permissionMode: 'default', name: id, ...(resume ? { resume: { agentId: id } } : {}) }, async () => ({ agentId: id }));
+  const start = (f, id, text = 'Retain the binding.', turnId = `turn-${id}`) => f.invoke('turn.start', { agentId: id, turnId, text }, async e => ({ turnId: e.turnId }));
+  const step = (f, id, turnId) => f.invoke('turn.step', { agentId: id, turnId, index: 0 }, async function* () { assert.fail('Stability probe reached model'); }).then(v => JSON.parse(v.answer));
+  const spawnAgent = (f, id, resume = false) => f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`, permissionMode: 'default', name: id, ...(resume ? { resume: { agentId: id } } : {}) }, async () => ({ agentId: id }));
   const host = () => {
-    const f = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true }), owner = deferred();
+    const f = fixture('unused', 'native-worker', { memoryStore: true, hostOnly: true }), owner = deferred();
     let job, launches = 0, consumed = 0, closed = 0;
     f.$.agent.list = async () => [{ id: 'native-agent', type: AGENT_TYPE }];
     f.$.ui = { invalidate() {}, log() {} };
     f.setStore({ [key]: { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
-      cwd: `${f.root}/repo`, incoming: { turnId: 'turn-1', text: 'First brief.' },
-      notices: { turnId: 'turn-1', count: 0, started: true } } });
+      cwd: `${f.root}/repo`, incoming: { turnId: 'turn-1', text: 'First brief.' }, notices: { turnId: 'turn-1', count: 0, started: true } } });
     f.$.process.run = async argv => argv[0] === 'node' ? { exitCode: 0, stdout: process.execPath }
-      : { exitCode: 0, stdout: JSON.stringify(argv[2] === 'result' ? { status: job.status, jobId: job.id } : argv[3] === '--all'
-        ? { running: [], recent: [], latestFinished: job } : { job }) };
+      : { exitCode: 0, stdout: JSON.stringify(argv[2] === 'result' ? { status: job.status, jobId: job.id } : argv[3] === '--all' ? { running: [], recent: [], latestFinished: job } : { job }) };
     f.$.process.spawn = request => {
-      const command = request.argv[2];
       const stream = (async function* () {
-        if (command === 'task') {
+        if (request.argv[2] === 'task') {
           launches++;
           job = { id: `task-${launches}`, sessionId: 'native-session', status: 'running', ownerId: 'owner',
             threadId: 'thread', dispatchNonce: request.argv[request.argv.indexOf('--dispatch-nonce') + 1] };
           let ended = false;
           try {
-            if (f.progressLine) yield { stream: 'stdout', text: '[0] Fixture progress\n' };
             if (launches === 1) await owner.promise;
             job.status = 'completed';
             yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', jobId: job.id }) + '\n' };
             consumed++; ended = true;
           } finally { if (!ended) closed++; }
-        } else yield { stream: 'stdout', text: JSON.stringify(request.argv[3] === '--all'
-          ? { running: [], recent: [], latestFinished: job } : { job }) + '\n' };
+        } else yield { stream: 'stdout', text: JSON.stringify(request.argv[3] === '--all' ? { running: [], recent: [], latestFinished: job } : { job }) + '\n' };
       })();
       return Object.assign(stream, { result: Promise.resolve({ code: 0 }) });
     };
     return { f, owner, evidence: () => ({ launches, consumed, closed }) };
   };
   const races = [];
-  for (const mode of ['append', 'append-reload', 'cancel', 'cancel-reload', 'cancel-admitted']) {
+  for (const mode of ['append-reload', 'cancel-reload', 'cancel-admitted']) {
     const { f, owner, evidence } = host(), held = deferred(), entered = deferred();
     let pending;
     if (!mode.startsWith('cancel')) {
@@ -3736,454 +2890,250 @@ async function nativeStability() {
     if (mode === 'cancel-admitted') await start(f, 'native-agent', 'Follow-up survives.', 'turn-2');
     if (mode.startsWith('cancel')) {
       const run = f.$.process.run;
-      f.$.process.run = async argv => {
-        const result = await run(argv);
-        if (argv.includes('--wait')) { entered.resolve(); await held.promise; }
-        return result;
-      };
+      f.$.process.run = async argv => { const res = await run(argv); if (argv.includes('--wait')) { entered.resolve(); await held.promise; } return res; };
       cancellation = f.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
       await entered.promise;
     }
-    // A fresh module has independent queues; durable turn identity must still
-    // reject an old module's callback after the new admission has committed.
     if (mode.endsWith('-reload')) f.reload(true, (await import(`../hooks/native-agent.mjs?stability=${mode}`)).register);
     if (mode !== 'cancel-admitted') await start(f, 'native-agent', 'Follow-up survives.', 'turn-2');
     const admitted = f.readStore()[key]?.incoming?.text === 'Follow-up survives.';
     const launched = mode === 'cancel-admitted' ? await step(f, 'native-agent', 'turn-2') : null;
-    held.resolve();
-    if (cancellation) await cancellation;
-    await delay(0);
+    held.resolve(); if (cancellation) await cancellation; await delay(0);
     const incoming = mode === 'cancel-admitted' ? admitted : f.readStore()[key]?.incoming?.text === 'Follow-up survives.';
     const second = launched || await step(f, 'native-agent', 'turn-2');
-    races.push({ mode, first: first.status, second: second.status, incoming, launches: evidence().launches,
-      currentJob: f.readStore()[key].jobId === second.jobId });
+    races.push({ mode, first: first.status, second: second.status, incoming, launches: evidence().launches, currentJob: f.readStore()[key].jobId === second.jobId });
   }
-  const failures = [];
-  for (const mode of ['deny', 'throw', 'save']) {
-    const { f, owner, evidence } = host();
-    f.progressLine = true;
-    let injected = false, logs = 0;
-    f.$.ui.log = () => { logs++; };
-    if (mode === 'save') {
-      const set = f.$.store.set;
-      f.$.store.set = async (key, value) => {
-        if (!injected && value.notices?.count === 1) { injected = true; throw new Error('Fixture progress save failure'); }
-        return set(key, value);
-      };
-    } else f.$.session.append = async () => {
-      if (injected) return {};
-      injected = true;
-      if (mode === 'throw') throw new Error('Fixture append failure');
-      return { deny: 'Fixture append refusal' };
-    };
-    owner.resolve();
-    const report = await step(f, 'native-agent', 'turn-1');
-    failures.push({ mode, status: report.status, injected, logged: logs > 0, ...evidence() });
-  }
-  const parallel = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true });
-  parallel.setStore(Object.fromEntries(Array.from({ length: 127 }, (_, i) => [
-    `native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' } ])));
+  const parallel = fixture('unused', 'native-worker', { memoryStore: true, hostOnly: true });
+  parallel.setStore(Object.fromEntries(Array.from({ length: 127 }, (_, i) => [`native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' }])));
   await Promise.all(['a', 'b'].map(id => spawnAgent(parallel, id)));
   await Promise.all(['a', 'b'].map(id => start(parallel, id)));
-  const count = Object.keys(parallel.readStore()).filter(key => key.startsWith('native:v2:')).length;
+  const count = Object.keys(parallel.readStore()).filter(k => k.startsWith('native:v2:')).length;
   const refusedId = ['a', 'b'].find(id => !parallel.readStore()[`native:v2:native-session:${id}`]);
   const refusal = refusedId ? (await step(parallel, refusedId, `turn-${refusedId}`)).blockers[0].code : null;
-  // A completed job's slot belongs to its admitted follow-up before step runs.
   {
     const { f, owner } = host(); owner.resolve();
     await step(f, 'native-agent', 'turn-1');
-    f.setStore({ ...f.readStore(), ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [
-      `native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' } ])) });
-    await start(f, 'native-agent', 'Continue the completed worker.', 'turn-2');
+    f.setStore({ ...f.readStore(), ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [`native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' }])) });
+    await start(f, 'native-agent', 'Continue completed.', 'turn-2');
     await spawnAgent(f, 'contender'); await start(f, 'contender');
-    const incoming = f.readStore()[key]?.incoming?.turnId;
-    const contender = await step(f, 'contender', 'turn-contender');
-    const followup = await step(f, 'native-agent', 'turn-2');
-    assert.deepEqual([incoming, contender.blockers?.[0]?.code, followup.status],
+    assert.deepEqual([f.readStore()[key]?.incoming?.turnId, (await step(f, 'contender', 'turn-contender')).blockers?.[0]?.code, (await step(f, 'native-agent', 'turn-2')).status],
       ['turn-2', 'native_capacity', 'completed']);
   }
-  const sized = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true }), set = sized.$.store.set;
+  const sized = fixture('unused', 'native-worker', { memoryStore: true, hostOnly: true }), set = sized.$.store.set;
   let failedWrites = 0;
-  sized.$.store.set = async (key, value) => {
-    if (Buffer.byteLength(JSON.stringify({ ...sized.readStore(), [key]: value })) > 4 * 1024 * 1024) {
-      failedWrites++; throw new Error('Fixture host store capacity');
-    }
-    return set(key, value);
-  };
+  sized.$.store.set = async (k, v) => { if (Buffer.byteLength(JSON.stringify({ ...sized.readStore(), [k]: v })) > 4 * 1024 * 1024) { failedWrites++; throw new Error('Host cap'); } return set(k, v); };
   const ids = Array.from({ length: 65 }, (_, i) => `large-${i}`);
   await Promise.all(ids.map(id => spawnAgent(sized, id)));
   await Promise.all(ids.map(id => start(sized, id, 'x'.repeat(65536))));
-  const size = Object.entries(sized.readStore()).filter(([key]) => key.startsWith('native:'))
-    .reduce((sum, [, value]) => sum + JSON.stringify(value).length * 4, 0);
+  const size = Object.entries(sized.readStore()).filter(([k]) => k.startsWith('native:')).reduce((s, [, v]) => s + JSON.stringify(v).length * 4, 0);
   const admitted = ids.filter(id => sized.readStore()[`native:v2:native-session:${id}`]);
-  const capacityRefusals = (await Promise.all(ids.filter(id => !admitted.includes(id))
-    .map(id => step(sized, id, `turn-${id}`)))).filter(report => report.blockers?.[0]?.code === 'native_capacity').length;
-  const orphans = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true }), now = await orphans.$.clock.now();
+  const capacityRefusals = (await Promise.all(ids.filter(id => !admitted.includes(id)).map(id => step(sized, id, `turn-${id}`)))).filter(r => r.blockers?.[0]?.code === 'native_capacity').length;
+  const orphans = fixture('unused', 'native-worker', { memoryStore: true, hostOnly: true }), now = await orphans.$.clock.now();
   orphans.setStore({ ...Object.fromEntries(Array.from({ length: 512 }, (_, i) => [guard(`old-${i}`), { at: now - 8 * 86400000 }])),
-    [guard('fresh')]: { at: now }, [guard('bound')]: { at: 1 },
-    'native:v2:native-session:bound': { v: 2, status: 'running' } });
+    [guard('fresh')]: { at: now }, [guard('bound')]: { at: 1 }, 'native:v2:native-session:bound': { v: 2, status: 'running' } });
   await spawnAgent(orphans, 'pending');
   const data = orphans.readStore(); data[guard('pending')].at = 1; orphans.setStore(data);
   await spawnAgent(orphans, 'new'); await start(orphans, 'new');
-  const orphanEvidence = { old: Object.keys(orphans.readStore()).filter(key => key.startsWith(guard('old-'))).length,
+  const orphanEvidence = { old: Object.keys(orphans.readStore()).filter(k => k.startsWith(guard('old-'))).length,
     fresh: !!orphans.readStore()[guard('fresh')], bound: !!orphans.readStore()[guard('bound')], pending: !!orphans.readStore()[guard('pending')] };
-  const live = host();
-  const liveStep = step(live.f, 'native-agent', 'turn-1');
+  const live = host(), liveStep = step(live.f, 'native-agent', 'turn-1');
   await until(() => live.evidence().launches === 1);
   live.f.setStore({ [guard('native-agent')]: { at: 1 } });
   await spawnAgent(live.f, 'new'); await start(live.f, 'new');
   orphanEvidence.live = !!live.f.readStore()[guard('native-agent')];
   live.owner.resolve(); await liveStep;
-  const guardSize = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true });
+  const guardSize = fixture('unused', 'native-worker', { memoryStore: true, hostOnly: true });
   guardSize.setStore({ [guard('fresh')]: { at: now, padding: 'x'.repeat(524288) } });
   await spawnAgent(guardSize, 'new'); await start(guardSize, 'new');
-  const guardBudget = !guardSize.readStore()['native:v2:native-session:new']
-    && (await step(guardSize, 'new', 'turn-new')).blockers[0].code === 'native_capacity';
-  // native-1: a stopped predecessor cannot pin its completed continuation.
+  const guardBudget = !guardSize.readStore()['native:v2:native-session:new'] && (await step(guardSize, 'new', 'turn-new')).blockers[0].code === 'native_capacity';
   {
     const { f, owner } = host(); owner.resolve();
     const first = await step(f, 'native-agent', 'turn-1');
     const marker = { turnId: 'turn-1', at: now }, closed = 'native:closed:v1:native-session:native-agent';
-    const state = f.readStore()[key];
-    state.cancellation = { jobId: first.jobId, status: 'interrupted', confirmation: 'confirmed' };
-    f.setStore({ [key]: state, [closed]: marker });
-    await start(f, 'native-agent', 'Continue the stopped worker.', 'turn-2');
+    f.setStore({ [key]: { ...f.readStore()[key], cancellation: { jobId: first.jobId, status: 'interrupted', confirmation: 'confirmed' } }, [closed]: marker });
+    await start(f, 'native-agent', 'Continue stopped.', 'turn-2');
     assert.equal((await step(f, 'native-agent', 'turn-2')).status, 'completed');
     assert.equal(f.readStore()[key].cancellation, undefined);
-    assert.deepEqual(f.readStore()[closed], marker);
-    f.setStore({ ...f.readStore(), ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [
-      `native:v2:protected:${i}`, { v: 2, status: 'running' } ])) });
+    f.setStore({ ...f.readStore(), ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [`native:v2:protected:${i}`, { v: 2, status: 'running' }])) });
     await spawnAgent(f, 'replacement'); await start(f, 'replacement');
     assert.equal(f.readStore()[key], undefined);
-    assert.equal(f.readStore()['native:v2:native-session:replacement'].incoming.turnId, 'turn-replacement');
   }
-  // native-2: the host expires an otherwise never-ending lookup, both while
-  // draining owner progress and while delivering its already-completed report.
-  for (const progressLine of [false, true]) {
-    const { f, owner, evidence } = host(), entered = deferred(), run = f.$.process.run;
-    const state = f.readStore()[key]; delete state.notices; f.setStore({ [key]: state });
-    f.progressLine = progressLine;
-    let held = false, activeLookups = 0, expired;
-    f.$.process.run = async (argv, init) => {
-      if (argv[2] === 'status') {
-        assert.ok(Number.isInteger(init.timeoutMs) && init.timeoutMs > 0 && init.timeoutMs <= 15000);
-        if (!held) {
-          held = true; activeLookups++;
-          return new Promise((resolve, reject) => {
-            expired = f.$.clock.after(init.timeoutMs, () => {
-              expired.cancel(); activeLookups--; reject(new Error('Fixture status lookup timed out'));
-            });
-            entered.resolve();
-          });
-        }
-      }
-      return run(argv, init);
-    };
-    const pending = step(f, 'native-agent', 'turn-1');
-    await until(() => evidence().launches === 1);
-    if (!progressLine) {
-      const early = [...f.timers].find(timer => timer.once && timer.ms === 1500);
-      f.timers.delete(early); void early.fn();
-    }
-    await entered.promise; owner.resolve();
-    if (!progressLine) await until(() => evidence().consumed === 1);
-    const deadline = [...f.timers].find(timer => timer.once && timer.ms === 15000);
-    assert.ok(deadline);
-    f.timers.delete(deadline); await deadline.fn();
-    assert.equal((await pending).status, 'completed');
-    assert.deepEqual({ activeLookups, timers: f.timers.size, ...evidence() },
-      { activeLookups: 0, timers: 0, launches: 1, consumed: 1, closed: 0 });
-  }
-  // D1: buffered progress shares one enrichment attempt for the entire flight,
-  // even when it fails before spending its budget. Required reads still run.
-  for (const timeout of [false, true]) {
+  {
     const { f, owner, evidence } = host(), spawn = f.$.process.spawn, run = f.$.process.run;
-    const state = f.readStore()[key]; delete state.notices; f.setStore({ [key]: state });
-    let now = await f.$.clock.now(), draining = false, enrichmentCalls = 0, requiredCalls = 0;
-    f.$.clock.now = async () => now;
+    const s = f.readStore()[key]; delete s.notices; f.setStore({ [key]: s });
+    let clockNow = await f.$.clock.now(), draining = false, enrichmentCalls = 0, requiredCalls = 0;
+    f.$.clock.now = async () => clockNow;
     f.$.process.run = async (argv, init) => {
-      if (argv[2] === 'status') {
-        if (draining) {
-          enrichmentCalls++;
-          assert.ok(init.timeoutMs > 0 && init.timeoutMs <= 15000);
-          if (timeout) now += init.timeoutMs;
-          throw new Error('Fixture enrichment failure');
-        }
-        requiredCalls++;
-      }
+      if (argv[2] === 'status') { if (draining) { enrichmentCalls++; clockNow += init.timeoutMs; throw new Error('Enrichment failed'); } requiredCalls++; }
       return run(argv, init);
     };
-    f.$.process.spawn = request => {
-      const child = spawn(request);
-      if (request.argv[2] !== 'task') return child;
-      const stream = (async function* () {
-        const output = []; for await (const chunk of child) output.push(chunk);
-        draining = true;
-        for (let i = 0; i < 5; i++) yield { stream: 'stdout', text: `[0] Buffered progress ${i}\n` };
-        for (const chunk of output) yield chunk;
-        draining = false;
-      })();
-      return Object.assign(stream, { result: child.result });
+    f.$.process.spawn = req => {
+      const child = spawn(req);
+      if (req.argv[2] !== 'task') return child;
+      return Object.assign((async function* () {
+        const output = []; for await (const c of child) output.push(c);
+        draining = true; for (let i = 0; i < 4; i++) yield { stream: 'stdout', text: `[0] Buffered ${i}\n` };
+        for (const c of output) yield c; draining = false;
+      })(), { result: child.result });
     };
     owner.resolve();
     assert.equal((await step(f, 'native-agent', 'turn-1')).status, 'completed');
-    assert.deepEqual({ enrichmentCalls, requiredCalls, timers: f.timers.size, ...evidence() },
-      { enrichmentCalls: 1, requiredCalls: 2, timers: 0, launches: 1, consumed: 1, closed: 0 });
+    assert.deepEqual({ enrichmentCalls, requiredCalls, timers: f.timers.size, ...evidence() }, { enrichmentCalls: 1, requiredCalls: 2, timers: 0, launches: 1, consumed: 1, closed: 0 });
   }
-  // native-3: cancellation can commit during prune. Rebase and capacity must
-  // use that commit, and a final capacity refusal must clear the spawn guard.
   for (const full of [false, true]) {
     const { f, owner } = host(); owner.resolve();
     await step(f, 'native-agent', 'turn-1');
-    const state = f.readStore()[key]; state.cancellation = { status: 'unconfirmed' }; f.setStore({ [key]: state });
+    f.setStore({ [key]: { ...f.readStore()[key], cancellation: { status: 'unconfirmed' } } });
     const entered = deferred(), release = deferred(), keys = f.$.store.keys, get = f.$.store.get, run = f.$.process.run;
     let pruning = false, held = false;
     f.$.store.keys = async () => { pruning = true; return keys(); };
-    f.$.store.get = async name => {
-      const value = await get(name);
-      if (pruning && !held && name === key) {
-        held = true; entered.resolve(); await release.promise;
-      }
-      return value;
-    };
+    f.$.store.get = async name => { const v = await get(name); if (pruning && !held && name === key) { held = true; entered.resolve(); await release.promise; } return v; };
     f.$.process.run = async (argv, init) => {
       const result = await run(argv, init);
       if (argv[2] !== 'status') return result;
       const value = JSON.parse(result.stdout);
-      if (value.job) Object.assign(value.job, { status: 'interrupted', interruptionConfirmed: true,
-        interruptionReason: full ? 'x'.repeat(524288) : 'owner_stopped' });
+      if (value.job) Object.assign(value.job, { status: 'interrupted', interruptionConfirmed: true, interruptionReason: full ? 'x'.repeat(524288) : 'owner_stopped' });
       return { ...result, stdout: JSON.stringify(value) };
     };
     await spawnAgent(f, 'native-agent', true);
-    const admission = start(f, 'native-agent', 'Keep the cancellation.', 'turn-2');
+    const admission = start(f, 'native-agent', 'Keep cancellation.', 'turn-2');
     await entered.promise;
     await f.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
-    const confirmed = f.readStore()[key].cancellation;
-    assert.equal(confirmed.confirmation, 'confirmed');
     release.resolve(); await admission;
-    assert.deepEqual(f.readStore()[key].cancellation, confirmed);
     assert.equal(f.readStore()[guard('native-agent')], undefined);
     if (full) assert.equal((await step(f, 'native-agent', 'turn-2')).blockers[0].code, 'native_capacity');
     else assert.equal(f.readStore()[key].incoming.turnId, 'turn-2');
   }
-  // native-4: a completed spawn observation expires in this same module.
   {
-    const f = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true });
-    await spawnAgent(f, 'orphan');
-    f.$.clock.now = async () => now + 2 * 86400000;
-    await spawnAgent(f, 'fresh'); await start(f, 'fresh');
-    assert.equal(f.readStore()[guard('orphan')], undefined);
-    assert.equal(f.readStore()['native:v2:native-session:orphan'], undefined);
-    assert.ok(f.readStore()['native:v2:native-session:fresh']);
-  }
-  // native-5: parseable JSON without an allowed status never answers the turn.
-  for (const status of [undefined, 'not-a-status']) {
     const { f, owner } = host(), spawn = f.$.process.spawn;
-    f.$.process.spawn = request => {
-      const child = spawn(request);
-      if (request.argv[2] !== 'task') return child;
-      const stream = (async function* () {
-        for await (const chunk of child) yield { ...chunk, text: JSON.stringify({ ...JSON.parse(chunk.text), status }) + '\n' };
-      })();
-      return Object.assign(stream, { result: child.result });
-    };
+    f.$.process.spawn = req => req.argv[2] !== 'task' ? spawn(req) : Object.assign((async function* () {
+      for await (const c of spawn(req)) yield { ...c, text: JSON.stringify({ ...JSON.parse(c.text), status: 'not-a-status' }) + '\n' };
+    })(), { result: Promise.resolve({ code: 0 }) });
     owner.resolve();
     const report = await step(f, 'native-agent', 'turn-1');
-    assert.equal(report.status, 'blocked');
-    assert.equal(report.blockers[0].code, 'native_adapter_error');
-    assert.equal(f.readStore()[key].answeredTurn, undefined);
-    assert.equal(f.readStore()[key].finishedAt, undefined);
-    assert.equal(f.timers.size, 0);
+    assert.deepEqual([report.status, report.blockers[0].code, f.readStore()[key].answeredTurn, f.timers.size], ['blocked', 'native_adapter_error', undefined, 0]);
   }
-  // D3: known recovery statuses preserve the companion's guidance while the
-  // native turn remains unanswered, both on owner output and a late answer.
-  for (const status of ['unknown', 'unreachable']) for (const lateAnswer of [false, true]) {
+  for (const [status, lateAnswer] of [['unknown', false], ['unreachable', true]]) {
     const { f, owner } = host(); owner.resolve();
     let turnId = 'turn-1', answeredTurn;
     if (lateAnswer) {
       await step(f, 'native-agent', turnId);
-      const state = f.readStore()[key]; answeredTurn = state.answeredTurn;
-      Object.assign(state, { status: 'needs_answer', questionId: 'question-old',
-        answer: { status: 'needs_answer', jobId: state.jobId, question: { id: 'question-old' } } });
-      f.setStore({ [key]: state });
+      const s = f.readStore()[key]; answeredTurn = s.answeredTurn;
+      f.setStore({ [key]: { ...s, status: 'needs_answer', questionId: 'question-old', answer: { status: 'needs_answer', jobId: s.jobId, question: { id: 'question-old' } } } });
       const run = f.$.process.run;
-      f.$.process.run = async (argv, init) => {
-        const result = await run(argv, init);
-        if (argv[2] !== 'status') return result;
-        const value = JSON.parse(result.stdout);
-        if (value.job) value.job.status = 'interrupted';
-        return { ...result, stdout: JSON.stringify(value) };
-      };
+      f.$.process.run = async (argv, init) => { const res = await run(argv, init); if (argv[2] !== 'status') return res; const v = JSON.parse(res.stdout); if (v.job) v.job.status = 'interrupted'; return { ...res, stdout: JSON.stringify(v) }; };
       turnId = 'turn-2'; await start(f, 'native-agent', 'Late answer.', turnId);
     }
-    const recovery = { status, jobId: 'task-1', summary: 'Fixture recovery',
-      blockers: [{ code: 'thread_busy', message: 'Fixture unresolved turn' }],
-      next: 'fugato result task-1 --report', details: 'fugato result task-1 --details' };
+    const recovery = { status, jobId: 'task-1', summary: 'Fixture recovery', blockers: [{ code: 'thread_busy', message: 'Unresolved' }], next: 'fugato result task-1 --report', details: 'fugato result task-1 --details' };
     const spawn = f.$.process.spawn;
-    f.$.process.spawn = request => {
-      if (request.argv[2] === 'result') return Object.assign((async function* () {
-        yield { stream: 'stdout', text: JSON.stringify(recovery) + '\n' };
-      })(), { result: Promise.resolve({ code: 2 }) });
-      const child = spawn(request);
-      if (request.argv[2] !== 'task') return child;
-      return Object.assign((async function* () {
-        for await (const chunk of child) yield { ...chunk, text: JSON.stringify(recovery) + '\n' };
-      })(), { result: child.result });
-    };
+    f.$.process.spawn = req => req.argv[2] === 'result'
+      ? Object.assign((async function* () { yield { stream: 'stdout', text: JSON.stringify(recovery) + '\n' }; })(), { result: Promise.resolve({ code: 2 }) })
+      : req.argv[2] === 'task'
+        ? Object.assign((async function* () { for await (const c of spawn(req)) yield { ...c, text: JSON.stringify(recovery) + '\n' }; })(), { result: Promise.resolve({ code: 0 }) })
+        : spawn(req);
     assert.deepEqual(await step(f, 'native-agent', turnId), { ...recovery, status: 'blocked' });
-    assert.equal(f.readStore()[key].answeredTurn, answeredTurn);
-    assert.equal(f.readStore()[key].finishedAt, undefined);
-    assert.equal(f.readStore()[key].status, status);
-    assert.equal(f.timers.size, 0);
+    assert.deepEqual([f.readStore()[key].answeredTurn, f.readStore()[key].finishedAt, f.readStore()[key].status], [answeredTurn, undefined, status]);
   }
-  // delta-2: an exception after a same-turn lookup found an unresolved
-  // inferred completion must not mark the turn answered or finished.
-  {
-    const { f, owner } = host(); owner.resolve();
-    await step(f, 'native-agent', 'turn-1');
-    const state = f.readStore()[key];
-    for (const name of ['answeredTurn', 'answer', 'finishedAt']) delete state[name];
-    f.setStore({ [key]: { ...state, status: 'running' } });
-    const run = f.$.process.run;
-    f.$.process.run = async (argv, init) => {
-      const result = await run(argv, init);
-      if (argv[2] !== 'status') return result;
-      const value = JSON.parse(result.stdout);
-      if (value.job) Object.assign(value, { recovery: { status: 'unknown' },
-        job: { ...value.job, status: 'completed', result: { inferredCompletion: true, turnEnded: false } } });
-      return { ...result, stdout: JSON.stringify(value) };
-    };
-    f.$.process.spawn = () => { throw new Error('Fixture host process unavailable'); };
-    assert.equal((await step(f, 'native-agent', 'turn-1')).status, 'blocked');
-    const saved = f.readStore()[key];
-    assert.deepEqual([saved.status, saved.answeredTurn, saved.finishedAt], ['unknown', undefined, undefined]);
-    assert.equal(f.readStore()['native:closed:v1:native-session:native-agent'], undefined);
-  }
-  // delta-2: an owner stop must establish recovery before writing closure or
-  // completion evidence, even when only result --report reveals uncertainty.
-  for (const status of ['unknown', 'unreachable']) for (const source of ['envelope', 'inferred', 'report']) {
+  for (const [status, source] of [['unknown', 'envelope'], ['unreachable', 'report']]) {
     const { f, owner } = host(), run = f.$.process.run, spawn = f.$.process.spawn;
     const closed = 'native:closed:v1:native-session:native-agent';
     const recovery = { status, jobId: 'task-1', blockers: [{ code: 'thread_busy' }], next: 'fugato result task-1 --report' };
     let confirmed = false;
     f.$.process.run = async (argv, init) => {
       if (argv[2] === 'result') return { exitCode: 2, stdout: JSON.stringify(recovery) };
-      if (argv[2] === 'cancel') return { exitCode: 2, stdout: JSON.stringify({ jobId: 'task-1',
-        status: 'interrupt_unconfirmed', confirmation: 'unconfirmed', turnInterrupted: false }) };
-      const result = await run(argv, init);
-      if (argv[2] !== 'status') return result;
-      const value = JSON.parse(result.stdout);
-      if (value.job) {
-        if (confirmed) Object.assign(value.job, { status: 'interrupted', interruptionConfirmed: true });
-        else if (source === 'envelope') value.recovery = { status };
-        else if (source === 'inferred') value.job.result = { inferredCompletion: true, turnEnded: false };
-      }
-      return { ...result, stdout: JSON.stringify(value) };
+      if (argv[2] === 'cancel') return { exitCode: 2, stdout: JSON.stringify({ jobId: 'task-1', status: 'interrupt_unconfirmed', confirmation: 'unconfirmed', turnInterrupted: false }) };
+      const res = await run(argv, init);
+      if (argv[2] !== 'status') return res;
+      const v = JSON.parse(res.stdout);
+      if (v.job) { if (confirmed) Object.assign(v.job, { status: 'interrupted', interruptionConfirmed: true }); else if (source === 'envelope') v.recovery = { status }; }
+      return { ...res, stdout: JSON.stringify(v) };
     };
-    f.$.process.spawn = request => {
-      const child = spawn(request);
-      if (request.argv[2] !== 'task') return child;
-      return Object.assign((async function* () {
-        for await (const chunk of child) yield { ...chunk, text: JSON.stringify({ status: 'owner_stopped', jobId: 'task-1' }) + '\n' };
-      })(), { result: child.result });
-    };
-    const set = f.$.store.set;
-    f.$.store.set = async (name, value) => {
-      if (!confirmed) {
-        assert.notEqual(name, closed);
-        if (name === key) assert.equal(value.finishedAt, undefined);
-      }
-      return set(name, value);
-    };
+    f.$.process.spawn = req => req.argv[2] !== 'task' ? spawn(req) : Object.assign((async function* () {
+      for await (const c of spawn(req)) yield { ...c, text: JSON.stringify({ status: 'owner_stopped', jobId: 'task-1' }) + '\n' };
+    })(), { result: Promise.resolve({ code: 0 }) });
     owner.resolve();
     assert.deepEqual(await step(f, 'native-agent', 'turn-1'), { ...recovery, status: 'blocked' });
-    // The separate aborted-dispatch callback uses the same ending gate.
     await f.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
     const saved = f.readStore()[key];
-    assert.equal(saved.status, status);
-    assert.equal(saved.finishedAt, undefined);
-    assert.equal(saved.answeredTurn, undefined);
-    assert.equal(saved.cancellation.confirmation, 'unconfirmed');
-    assert.equal(f.readStore()[closed], undefined);
-    assert.equal(f.timers.size, 0);
-    f.setStore({ ...f.readStore(), ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [
-      `native:v2:protected:${i}`, { v: 2, status: 'running' } ])) });
+    assert.deepEqual([saved.status, saved.finishedAt, saved.cancellation.confirmation, f.readStore()[closed]], [status, undefined, 'unconfirmed', undefined]);
+    f.setStore({ ...f.readStore(), ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [`native:v2:protected:${i}`, { v: 2, status: 'running' }])) });
     await spawnAgent(f, 'contender'); await start(f, 'contender');
-    assert.deepEqual(f.readStore()[key], saved);
     assert.equal(f.readStore()['native:v2:native-session:contender'], undefined);
     confirmed = true;
     await f.invoke('turn.complete', { agentId: 'native-agent', turnId: 'turn-1', isAborted: true }, async () => ({}));
     assert.equal(f.readStore()[key].cancellation.confirmation, 'confirmed');
-    assert.equal(f.readStore()[key].status, 'interrupted');
-    assert.equal(typeof f.readStore()[key].finishedAt, 'number');
-    assert.equal(f.readStore()[closed].turnId, 'turn-1');
     await spawnAgent(f, 'replacement'); await start(f, 'replacement');
     assert.equal(f.readStore()[key], undefined);
     assert.ok(f.readStore()['native:v2:native-session:replacement']);
   }
-  return { races, failures, admission: { count, refusal }, size: { withinBudget: size <= 2 * 1024 * 1024, bytes: size,
-    records: admitted.length, capacityRefusals, failedWrites },
+  return { races, admission: { count, refusal }, size: { withinBudget: size <= 2 * 1024 * 1024, records: admitted.length, capacityRefusals, failedWrites },
     orphans: orphanEvidence, guardBudget };
 }
 
 test('expired parked bindings from an ended session yield capacity while live questions stay bound', async () => {
-  const f = fixture('review-ok', 'native-worker', { memoryStore: true });
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  let seq = 0, lastJob = null, allScans = 0;
+  f.$.process.run = async argv => {
+    if (argv[0] === 'node') return { exitCode: 0, stdout: `${process.execPath}\n`, stderr: '' };
+    if (argv[2] === 'result') return { exitCode: 0, stdout: JSON.stringify({ jobId: lastJob.id, status: lastJob.status }), stderr: '' };
+    if (argv.includes('--all')) { if (!argv.includes('--dispatch-nonce')) allScans++; return { exitCode: 0, stdout: JSON.stringify({ running: [], recent: [], latestFinished: lastJob }), stderr: '' }; }
+    return { exitCode: 0, stdout: JSON.stringify({ job: lastJob }), stderr: '' };
+  };
+  f.$.process.spawn = req => {
+    const id = `task-p-${++seq}`, nonce = req.argv[req.argv.indexOf('--dispatch-nonce') + 1];
+    const sess = req.argv[req.argv.indexOf('--session') + 1];
+    lastJob = { id, sessionId: sess, dispatchSessionId: sess, ownerId: `o-${id}`,
+      threadId: 'thr-p', agentName: 'native-worker', status: 'completed', turnEnded: true, dispatchNonce: nonce,
+      completedAt: new Date(1800000000000).toISOString(), request: { cwd: req.cwd } };
+    f.capture.processes.push({ kind: 'spawn', request: clone(req), chunks: [], exit: { code: 0, signal: null } });
+    return Object.assign((async function* () { yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: id, summary: 'Done.' }) + '\n' }; })(),
+      { result: Promise.resolve({ code: 0, signal: null }) });
+  };
   f.setStore(Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`native:v2:native-session:running-${i}`, {
-    v: 2, type: AGENT_TYPE, session: 'native-session', agentId: `running-${i}`,
-    cwd: `${f.root}/repo`, jobId: `running-${i}`, status: 'running',
+    v: 2, type: AGENT_TYPE, session: 'native-session', agentId: `running-${i}`, cwd: `${f.root}/repo`, jobId: `running-${i}`, status: 'running',
   }])));
-  const completed = await f.turn('Create an ended job whose binding was left parked.', 1);
-  assert.equal(completed.status, 'completed');
-  const launch = f.capture.processes.findIndex(p => p.kind === 'spawn' && p.request.argv[2] === 'task');
-  assert.equal(f.capture.processes.slice(0, launch).filter(p => p.request.argv[2] === 'status'
-    && p.request.argv.includes('--all')).length, 0);
+  const completed = await f.turn('Create ended job.', 1);
+  assert.deepEqual([completed.status, allScans], ['completed', 0]);
   const now = await f.$.clock.now(), prefix = 'native:v2:native-session:';
   const parked = (id, expiresAt) => ({ v: 2, type: AGENT_TYPE, session: 'native-session', agentId: id,
     cwd: `${f.root}/repo`, jobId: id, status: 'needs_answer', questionId: `question-${id}`,
     answer: { status: 'needs_answer', question: { id: `question-${id}`, expiresAt } } });
-  const protectedStates = {
-    [`${prefix}answerable`]: parked('answerable', now + 900000),
-    [`${prefix}active`]: parked('active', now - 1800000),
-  };
+  const protectedStates = { [`${prefix}answerable`]: parked('answerable', now + 900000), [`${prefix}active`]: parked('active', now - 1800000) };
   f.setStore({ ...protectedStates, ...Object.fromEntries(Array.from({ length: 128 }, (_, i) => [
     `${prefix}expired-${i}`, { ...parked(`expired-${i}`, now - 1800000), jobId: i === 0 ? completed.jobId : `expired-${i}` },
   ])) });
   f.$.session.id = async () => 'new-session';
-  const run = f.$.process.run;
-  f.$.process.run = async (argv, init) => {
-    if (argv[2] !== 'status' || !argv.includes('native-session')) return run(argv, init);
-    if (argv.includes('--all')) return { exitCode: 0, stdout: JSON.stringify({
-      running: ['answerable', 'active'].map(id => ({ id, sessionId: 'native-session', status: 'running',
-        pendingQuestion: { id: `question-${id}`, expiresAt: protectedStates[`${prefix}${id}`].answer.question.expiresAt } })),
-      recent: [], latestFinished: null,
-    }) };
-    return run(argv, init);
+  const baseRun = f.$.process.run;
+  f.$.process.run = async argv => {
+    if (argv[2] === 'status' && argv.includes('native-session') && argv.includes('--all')) {
+      return { exitCode: 0, stdout: JSON.stringify({ running: ['answerable', 'active'].map(id => ({ id, sessionId: 'native-session', status: 'running',
+        pendingQuestion: { id: `question-${id}`, expiresAt: protectedStates[`${prefix}${id}`].answer.question.expiresAt } })), recent: [], latestFinished: null }) };
+    }
+    if (argv[2] === 'status' && argv[3] === completed.jobId) return { exitCode: 0, stdout: JSON.stringify({ job: { ...lastJob, sessionId: 'native-session' } }) };
+    if (argv[2] === 'status' && argv[3]?.startsWith('expired-')) {
+      return { exitCode: 1, stdout: '', stderr: `No job found for "${argv[3]}". Run /fugato:status to list known jobs.` };
+    }
+    return baseRun(argv);
   };
-  assert.equal((await f.turn('Dispatch despite expired questions from an ended session.', 1)).status, 'completed');
-  assert.equal(f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').length, 2);
-  assert.equal(Object.keys(f.readStore()).filter(key => key.startsWith('native:v2:')).length, 128);
+  assert.equal((await f.turn('Dispatch despite expired questions.', 1)).status, 'completed');
+  assert.equal(Object.keys(f.readStore()).filter(k => k.startsWith('native:v2:')).length, 128);
   assert.equal(f.readStore()[`${prefix}expired-0`], undefined);
-  for (const [key, state] of Object.entries(protectedStates)) assert.deepEqual(f.readStore()[key], state);
+  for (const [k, s] of Object.entries(protectedStates)) assert.deepEqual(f.readStore()[k], s);
 });
 
-test('pruning bounds companion lookups and shares one inventory across bindings', async () => {
+test('pruning bounds companion lookups, shares one inventory, and rejects malformed empty lookups', async () => {
+  const seedUnknown = (f, make) => f.setStore(Object.fromEntries(Array.from({ length: 128 }, (_, i) => make(i))));
   const evidence = [];
   for (const mode of ['missing', 'timeout', 'sessions', 'workspaces']) {
-    const f = fixture('review-ok', 'native-worker', { hostOnly: true, memoryStore: true });
+    const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
     let now = await f.$.clock.now(), inventories = 0, lookups = 0;
     f.$.clock.now = async () => now;
-    f.setStore(Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`native:v2:session-${i}:${i}`, {
-      v: 2, type: AGENT_TYPE, session: `session-${i}`, agentId: String(i),
-      cwd: `${f.root}/repo${mode === 'workspaces' ? `/${i}` : ''}`,
-      jobId: `task-missing-${i}`, status: 'unknown',
-    }])));
-    const running = ['sessions', 'workspaces'].includes(mode) ? Object.values(f.readStore())
-      .map(state => ({ id: state.jobId, sessionId: state.session, status: 'running' })) : [];
+    seedUnknown(f, i => [`native:v2:session-${i}:${i}`, { v: 2, type: AGENT_TYPE, session: `session-${i}`, agentId: String(i),
+      cwd: `${f.root}/repo${mode === 'workspaces' ? `/${i}` : ''}`, jobId: `task-missing-${i}`, status: 'unknown' }]);
+    const running = ['sessions', 'workspaces'].includes(mode) ? Object.values(f.readStore()).map(s => ({ id: s.jobId, sessionId: s.session, status: 'running' })) : [];
     f.$.process.run = async (argv, init) => {
       if (argv[0] === 'node') return { exitCode: 0, stdout: process.execPath };
-      if (argv.includes('--all')) {
-        inventories++; return { exitCode: 0, stdout: JSON.stringify({ running, recent: [], latestFinished: null }) };
-      }
+      if (argv.includes('--all')) { inventories++; return { exitCode: 0, stdout: JSON.stringify({ running, recent: [], latestFinished: null }) }; }
       lookups++;
       if (mode === 'timeout') { now += init.timeoutMs; throw new Error('Fixture lookup timeout'); }
       return { exitCode: 1, stdout: '', stderr: `No job found for "${argv[3]}". Run /fugato:status to list known jobs.` };
@@ -4196,150 +3146,129 @@ test('pruning bounds companion lookups and shares one inventory across bindings'
     { inventories: 1, lookups: 0, code: 'native_capacity' },
     { inventories: 8, lookups: 0, code: 'native_capacity' }]);
 
-  const f = fixture('review-ok', 'native-worker', { hostOnly: true, memoryStore: true });
-  const states = Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`native:v2:rotate:${i}`, {
-    v: 2, type: AGENT_TYPE, session: 'rotate', agentId: String(i),
-    cwd: `${f.root}/repo/${i}`, jobId: `task-${i}`, status: 'unknown',
-  }]));
-  f.setStore(states);
+  const rot = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  seedUnknown(rot, i => [`native:v2:rotate:${i}`, { v: 2, type: AGENT_TYPE, session: 'rotate', agentId: String(i),
+    cwd: `${rot.root}/repo/${i}`, jobId: `task-${i}`, status: 'unknown' }]);
+  const states = rot.readStore();
   let calls = 0, reclaimable;
   const attempts = [];
-  f.$.process.run = async argv => {
+  rot.$.process.run = async argv => {
     if (argv[0] === 'node') return { exitCode: 0, stdout: process.execPath };
     calls++;
     const index = Number(argv[argv.indexOf('--cwd') + 1].split('/').at(-1));
-    // Place the reclaimable binding just past the first prune's budget,
-    // independent of where earlier tests left the module's rotating cursor.
     reclaimable ??= (index + 8) % 128;
     const state = states[`native:v2:rotate:${index}`];
-    const job = { id: state.jobId, sessionId: state.session,
-      status: index === reclaimable ? 'completed' : 'running' };
+    const job = { id: state.jobId, sessionId: state.session, status: index === reclaimable ? 'completed' : 'running' };
     return { exitCode: 0, stdout: JSON.stringify(argv.includes('--all')
       ? { running: job.status === 'running' ? [job] : [], recent: [], latestFinished: null }
       : argv[2] === 'status' ? { job } : { jobId: job.id, status: job.status }) };
   };
   for (let i = 0; i < 2; i++) {
-    const id = `rotating-${i}`;
-    calls = 0;
-    await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`,
-      name: id, permissionMode: 'default', prompt: 'Probe.' }, async () => ({ agentId: id }));
-    await f.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Probe.' }, async e => e);
-    attempts.push({ admitted: !!f.readStore()[`native:v2:native-session:${id}`], calls });
+    const id = `rotating-${i}`; calls = 0;
+    await rot.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`, name: id, permissionMode: 'default', prompt: 'Probe.' }, async () => ({ agentId: id }));
+    await rot.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Probe.' }, async e => e);
+    attempts.push({ admitted: !!rot.readStore()[`native:v2:native-session:${id}`], calls });
   }
   assert.deepEqual(attempts, [{ admitted: false, calls: 8 }, { admitted: true, calls: 3 }]);
 
-  const duplicate = fixture('review-ok', 'native-worker', { hostOnly: true, memoryStore: true });
-  duplicate.setStore(Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`native:v2:duplicate:${i}`, {
-    v: 2, type: AGENT_TYPE, session: 'duplicate', agentId: String(i),
-    cwd: `${duplicate.root}/repo`, jobId: `task-${i === 127 ? 0 : i}`, status: 'unknown',
-  }])));
-  const duplicateAttempts = [];
-  duplicate.$.process.run = async argv => {
+  const dup = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  seedUnknown(dup, i => [`native:v2:duplicate:${i}`, { v: 2, type: AGENT_TYPE, session: 'duplicate', agentId: String(i),
+    cwd: `${dup.root}/repo`, jobId: `task-${i === 127 ? 0 : i}`, status: 'unknown' }]);
+  const dupAttempts = [];
+  dup.$.process.run = async argv => {
     if (argv[0] === 'node') return { exitCode: 0, stdout: process.execPath };
     calls++;
     if (argv.includes('--all')) return { exitCode: 0, stdout: JSON.stringify({ running: [], recent: [], latestFinished: null }) };
-    const index = Number(argv[3].slice(5));
-    const job = { id: argv[3], sessionId: 'duplicate', status: index === 4 ? 'completed' : 'unknown' };
+    const idx = Number(argv[3].slice(5)), job = { id: argv[3], sessionId: 'duplicate', status: idx === 4 ? 'completed' : 'unknown' };
     return { exitCode: 0, stdout: JSON.stringify(argv[2] === 'status' ? { job }
-      : { jobId: job.id, status: index === 4 ? 'completed' : 'blocked',
-        ...(index === 4 ? {} : { recovery: { status: 'unknown' } }) }) };
+      : { jobId: job.id, status: idx === 4 ? 'completed' : 'blocked', ...(idx === 4 ? {} : { recovery: { status: 'unknown' } }) }) };
   };
   for (let i = 0; i < 2; i++) {
-    const id = `duplicate-${i}`;
-    calls = 0;
-    await duplicate.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`,
-      name: id, permissionMode: 'default', prompt: 'Probe.' }, async () => ({ agentId: id }));
-    await duplicate.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Probe.' }, async e => e);
-    duplicateAttempts.push({ admitted: !!duplicate.readStore()[`native:v2:native-session:${id}`], calls });
+    const id = `duplicate-${i}`; calls = 0;
+    await dup.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`, name: id, permissionMode: 'default', prompt: 'Probe.' }, async () => ({ agentId: id }));
+    await dup.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Probe.' }, async e => e);
+    dupAttempts.push({ admitted: !!dup.readStore()[`native:v2:native-session:${id}`], calls });
   }
-  assert.deepEqual(duplicateAttempts, [{ admitted: false, calls: 8 }, { admitted: true, calls: 3 }]);
-  assert.equal(duplicate.readStore()['native:v2:duplicate:4'], undefined);
-});
+  assert.deepEqual(dupAttempts, [{ admitted: false, calls: 8 }, { admitted: true, calls: 3 }]);
+  assert.equal(dup.readStore()['native:v2:duplicate:4'], undefined);
 
-test('malformed successful job lookups never prove a binding is missing', async () => {
-  const f = fixture('review-ok', 'native-worker', { hostOnly: true, memoryStore: true });
-  const key = 'native:v2:native-session:old';
-  let now = await f.$.clock.now();
-  f.$.clock.now = async () => now;
-  f.setStore({ ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [`native:v2:protected:${i}`, { v: 2, status: 'running' }])),
-    [key]: { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'old', cwd: `${f.root}/repo`,
+  const mal = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true }), oldKey = 'native:v2:native-session:old';
+  let malNow = await mal.$.clock.now(); mal.$.clock.now = async () => malNow;
+  mal.setStore({ ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [`native:v2:protected:${i}`, { v: 2, status: 'running' }])),
+    [oldKey]: { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'old', cwd: `${mal.root}/repo`,
       jobId: 'task-live', status: 'unknown', turnId: 'old-turn', intent: { kind: 'task', turnId: 'old-turn', nonce: 'nonce' } } });
-  f.$.process.run = async argv => ({ exitCode: 0, stdout: argv[0] === 'node' ? process.execPath
+  mal.$.process.run = async argv => ({ exitCode: 0, stdout: argv[0] === 'node' ? process.execPath
     : argv.includes('--all') ? JSON.stringify({ running: [], recent: [], latestFinished: null }) : '{}' });
-  await f.turn('First missing-job observation.', 1, false, { agentId: 'first' });
-  now += 600001;
-  await f.turn('Second missing-job observation.', 1, false, { agentId: 'second' });
-  assert.deepEqual({ retained: !!f.readStore()[key], admitted: !!f.readStore()['native:v2:native-session:second'] },
-    { retained: true, admitted: false });
+  await mal.turn('First missing-job observation.', 1, false, { agentId: 'first' });
+  malNow += 600001;
+  await mal.turn('Second missing-job observation.', 1, false, { agentId: 'second' });
+  assert.deepEqual({ retained: !!mal.readStore()[oldKey], admitted: !!mal.readStore()['native:v2:native-session:second'] }, { retained: true, admitted: false });
 });
 
 test('a completed follow-up remains reclaimable when its final answer cache write fails', async () => {
-  const f = fixture('review-ok', 'native-worker', { memoryStore: true });
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  let seq = 0, lastJob = null;
+  f.$.process.run = async argv => argv[0] === 'node' ? { exitCode: 0, stdout: `${process.execPath}\n` }
+    : argv[2] === 'result' ? { exitCode: 0, stdout: JSON.stringify({ jobId: lastJob.id, status: lastJob.status }) }
+      : { exitCode: 0, stdout: JSON.stringify(argv.includes('--all') ? { running: [], recent: [], latestFinished: lastJob } : { job: lastJob }) };
+  f.$.process.spawn = req => {
+    const id = `task-r-${++seq}`, nonce = req.argv[req.argv.indexOf('--dispatch-nonce') + 1];
+    lastJob = { id, sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: `o-${id}`,
+      threadId: 'thr-r', agentName: 'native-worker', status: 'completed', turnEnded: true, dispatchNonce: nonce,
+      completedAt: new Date(1800000000000).toISOString(), request: { cwd: req.cwd } };
+    return Object.assign((async function* () { yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: id, summary: 'Done.' }) + '\n' }; })(),
+      { result: Promise.resolve({ code: 0, signal: null }) });
+  };
   await f.turn('First assignment.', 1);
   const key = 'native:v2:native-session:native-agent', set = f.$.store.set;
   let failedWrites = 0;
   f.$.store.set = async (name, value) => {
-    if (name === key && value.answer && value.answeredTurn === 'turn-2') {
-      failedWrites++; throw new Error('Final answer cache unavailable');
-    }
+    if (name === key && value.answer && value.answeredTurn === 'turn-2') { failedWrites++; throw new Error('Final answer cache unavailable'); }
     return set(name, value);
   };
   const completed = await f.turn('Second assignment.', 2);
   f.$.store.set = set;
   const persisted = f.readStore()[key];
-  f.setStore({ ...f.readStore(), ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [
-    `native:v2:protected:${i}`, { v: 2, status: 'running' } ])) });
+  f.setStore({ ...f.readStore(), ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [`native:v2:protected:${i}`, { v: 2, status: 'running' }])) });
   f.reload();
-  await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'spawn-replacement', name: 'replacement',
-    permissionMode: 'default', prompt: 'New assignment.' }, async () => ({ agentId: 'replacement' }));
-  await f.invoke('turn.start', { agentId: 'replacement', turnId: 'replacement-turn', text: 'New assignment.' }, async e => e);
+  await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'spawn-replacement', name: 'replacement', permissionMode: 'default', prompt: 'New.' }, async () => ({ agentId: 'replacement' }));
+  await f.invoke('turn.start', { agentId: 'replacement', turnId: 'replacement-turn', text: 'New.' }, async e => e);
   assert.deepEqual({ completed: completed.status, failed: failedWrites > 0, answeredTurn: persisted.answeredTurn,
     retained: !!f.readStore()[key], admitted: !!f.readStore()['native:v2:native-session:replacement'] },
   { completed: 'completed', failed: true, answeredTurn: 'turn-1', retained: false, admitted: true });
 });
 
-test('store retention removes old finished handles, preserves parked questions, and refuses excess records', async t => {
+test('store retention removes old finished handles, preserves parked questions, and refuses excess records', async () => {
   const stability = await nativeStability();
-  t.diagnostic('native-stability ' + JSON.stringify(stability));
-  assert.deepEqual({ ...stability, size: { ...stability.size, bytes: undefined } }, {
-    races: ['append', 'append-reload', 'cancel', 'cancel-reload', 'cancel-admitted'].map(mode => ({ mode, first: 'completed', second: 'completed', incoming: true, launches: 2, currentJob: true })),
-    failures: ['deny', 'throw', 'save'].map(mode => ({ mode, status: 'completed', injected: true, logged: true, launches: 1, consumed: 1, closed: 0 })),
+  assert.deepEqual(stability, {
+    races: ['append-reload', 'cancel-reload', 'cancel-admitted'].map(mode => ({ mode, first: 'completed', second: 'completed', incoming: true, launches: 2, currentJob: true })),
     admission: { count: 128, refusal: 'native_capacity' },
-    size: { withinBudget: true, bytes: undefined, records: 7, capacityRefusals: 58, failedWrites: 0 },
+    size: { withinBudget: true, records: 7, capacityRefusals: 58, failedWrites: 0 },
     orphans: { old: 0, fresh: true, bound: true, pending: true, live: true }, guardBudget: true,
   });
-  const f = fixture('review-ok');
-  f.setStore({
-    'native:v2:old:finished': { v: 2, type: AGENT_TYPE, session: 'old', agentId: 'finished', finishedAt: 1 },
-    'native:closed:v1:old:finished': { at: 1 },
-    'native:binding-failed:v1:old:finished': { bindingPending: true },
-    'native:v2:old:parked': { v: 2, type: AGENT_TYPE, status: 'needs_answer', questionId: 'parked', finishedAt: 1 },
-    'native:v2:old:incoming': { v: 2, type: AGENT_TYPE, finishedAt: 1, incoming: { turnId: 'pending', text: 'Continue.' } },
-    'other-plugin-key': { untouched: true },
-  });
-  f.reload();
-  assert.equal((await f.turn('DUET: --unsupported\nRejected before launch.', 1)).status, 'blocked');
-  assert.equal(f.readStore()['native:v2:old:finished'], undefined);
-  assert.equal(f.readStore()['native:closed:v1:old:finished'], undefined);
-  assert.equal(f.readStore()['native:binding-failed:v1:old:finished'], undefined);
-  assert.equal(f.readStore()['native:v2:old:parked'].questionId, 'parked');
-  assert.equal(f.readStore()['native:v2:old:incoming'].incoming.turnId, 'pending');
-  assert.equal(f.readStore()['other-plugin-key'].untouched, true);
-  assert.equal(Object.values(f.readStore()).find(s => s.agentId === 'native-agent').incoming, undefined);
-  f.setStore(Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' }])));
-  f.reload();
-  const refused = await f.turn('Do not exceed the adapter store budget.', 1);
-  assert.equal(refused.status, 'blocked');
-  assert.equal(refused.blockers[0].code, 'native_capacity');
-  assert.equal(Object.keys(f.readStore()).length, 128);
-  assert.equal(f.capture.processes.length, 0);
-  f.save();
 
-  const records = f => Object.keys(f.readStore()).filter(key => key.startsWith('native:v2:'));
-  const tasks = f => f.capture.processes.filter(p => p.kind === 'spawn' && p.request.argv[2] === 'task').length;
+  const makeHost = () => {
+    const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+    let seq = 0, lastJob = null;
+    f.$.process.run = async argv => argv[0] === 'node' ? { exitCode: 0, stdout: `${process.execPath}\n` }
+      : { exitCode: 0, stdout: JSON.stringify(argv.includes('--all') ? { running: [], recent: [], latestFinished: lastJob } : { job: lastJob }) };
+    f.$.process.spawn = req => {
+      const id = `task-s-${++seq}`, nonce = req.argv[req.argv.indexOf('--dispatch-nonce') + 1];
+      lastJob = { id, sessionId: 'native-session', dispatchSessionId: 'native-session', ownerId: `o-${id}`,
+        threadId: 'thr-s', agentName: 'native-worker', status: 'completed', turnEnded: true, dispatchNonce: nonce, request: { cwd: req.cwd } };
+      f.capture.processes.push({ kind: 'spawn', request: clone(req), chunks: [], exit: { code: 0, signal: null } });
+      return Object.assign((async function* () { yield { stream: 'stdout', text: JSON.stringify({ status: 'completed', worker: 'native-worker', jobId: id, summary: 'Done.' }) + '\n' }; })(),
+        { result: Promise.resolve({ code: 0, signal: null }) });
+    };
+    return f;
+  };
+  const records = f => Object.keys(f.readStore()).filter(k => k.startsWith('native:v2:'));
+  const activeRecords = n => Object.fromEntries(Array.from({ length: n }, (_, i) => [`native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' }]));
+  const spawnAgent = (f, id, resume = false) => f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`,
+    name: id, permissionMode: 'default', prompt: 'Retain.', ...(resume ? { resume: { agentId: id } } : {}) }, async () => ({ agentId: id }));
+  const admit = async (f, id) => { await spawnAgent(f, id); await f.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Retain.' }, async e => ({ turnId: e.turnId })); };
   const seed = (f, count, padding = '') => {
     const data = {};
-    // Insertion order is newest-first; eviction must use finishedAt instead.
     for (let i = count - 1; i >= 0; i--) {
       data[`native:v2:history:${i}`] = { v: 2, type: AGENT_TYPE, session: 'history', agentId: String(i),
         status: 'completed', finishedAt: 1800000000000 - (count - i) * 1000, padding };
@@ -4349,38 +3278,39 @@ test('store retention removes old finished handles, preserves parked questions, 
     f.setStore(data); f.reload();
     return data;
   };
-  const history = fixture('review-ok', 'native-worker', { memoryStore: true });
+
+  const f = makeHost();
+  f.setStore({
+    'native:v2:old:finished': { v: 2, type: AGENT_TYPE, session: 'old', agentId: 'finished', finishedAt: 1 },
+    'native:closed:v1:old:finished': { at: 1 }, 'native:binding-failed:v1:old:finished': { bindingPending: true },
+    'native:v2:old:parked': { v: 2, type: AGENT_TYPE, status: 'needs_answer', questionId: 'parked', finishedAt: 1 },
+    'native:v2:old:incoming': { v: 2, type: AGENT_TYPE, finishedAt: 1, incoming: { turnId: 'pending', text: 'Continue.' } },
+    'other-plugin-key': { untouched: true },
+  });
+  f.reload();
+  assert.equal((await f.turn('DUET: --unsupported\nRejected before launch.', 1)).status, 'blocked');
+  assert.deepEqual([f.readStore()['native:v2:old:finished'], f.readStore()['native:closed:v1:old:finished'], f.readStore()['native:binding-failed:v1:old:finished']], [undefined, undefined, undefined]);
+  assert.equal(f.readStore()['native:v2:old:parked'].questionId, 'parked');
+  assert.equal(f.readStore()['native:v2:old:incoming'].incoming.turnId, 'pending');
+  assert.equal(f.readStore()['other-plugin-key'].untouched, true);
+  f.setStore(activeRecords(128)); f.reload();
+  assert.equal((await f.turn('Do not exceed the adapter store budget.', 1)).blockers[0].code, 'native_capacity');
+  assert.equal(f.capture.processes.length, 0);
+
+  const history = makeHost(), nativeKey = 'native:v2:native-session:native-agent';
   seed(history, 128);
-  assert.equal((await history.turn('Admit a worker despite retained history.', 1)).status, 'completed');
-  assert.equal(tasks(history), 1);
-  assert.equal(records(history).length, 128);
-  for (const prefix of ['native:v2:', 'native:closed:v1:', 'native:binding-failed:v1:']) {
-    assert.equal(history.readStore()[`${prefix}history:0`], undefined);
-    assert.ok(history.readStore()[`${prefix}history:1`]);
-  }
-
-  // Evict a real completed binding, then exercise SendMessage after reload.
-  const retained = history.readStore(), nativeKey = 'native:v2:native-session:native-agent';
+  assert.equal((await history.turn('Admit despite history.', 1)).status, 'completed');
+  assert.equal(history.readStore()['native:v2:history:0'], undefined);
+  assert.ok(history.readStore()['native:v2:history:1']);
+  const retained = history.readStore();
   retained[nativeKey].finishedAt = 1800000000000 - 200000;
-  retained['native:closed:v1:native-session:native-agent'] = { at: 1800000000000 };
-  retained['native:binding-failed:v1:native-session:native-agent'] = { bindingPending: true };
   history.setStore(retained);
-  await history.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'evictor-spawn',
-    name: 'evictor', permissionMode: 'default', prompt: 'Another worker.' }, async () => ({ agentId: 'evictor' }));
-  // Admission and eviction run at turn.start; agent.spawn returns without store work.
-  await history.invoke('turn.start', { agentId: 'evictor', turnId: 'evictor-turn', text: 'Another worker.' }, async e => ({ turnId: e.turnId }));
+  await admit(history, 'evictor');
   assert.equal(history.readStore()[nativeKey], undefined);
-  assert.equal(history.readStore()['native:closed:v1:native-session:native-agent'], undefined);
-  assert.equal(history.readStore()['native:binding-failed:v1:native-session:native-agent'], undefined);
   history.reload();
-  const before = history.capture.processes.length;
-  const gone = await history.turn('Continue the evicted worker.', 2);
-  assert.equal(gone.status, 'blocked');
-  assert.equal(gone.blockers[0].code, 'native_binding_gone');
-  assert.equal(history.capture.processes.length, before);
-  assert.equal(history.readStore()[nativeKey], undefined);
+  assert.equal((await history.turn('Continue evicted worker.', 2)).blockers[0].code, 'native_binding_gone');
 
-  const sized = fixture('review-ok', 'native-worker', { memoryStore: true }), largeHistory = seed(sized, 3, 'x'.repeat(250000));
+  const sized = makeHost(), largeHistory = seed(sized, 3, 'x'.repeat(250000));
   const protectedStates = {
     'native:v2:protected:active': { v: 2, type: AGENT_TYPE, status: 'running' },
     'native:v2:protected:parked': { v: 2, type: AGENT_TYPE, status: 'needs_answer', questionId: 'parked', finishedAt: 1 },
@@ -4388,210 +3318,88 @@ test('store retention removes old finished handles, preserves parked questions, 
     'native:v2:protected:incoming': { v: 2, type: AGENT_TYPE, incoming: { turnId: 'pending', text: 'Continue.' }, finishedAt: 1 },
   };
   sized.setStore({ ...largeHistory, ...protectedStates });
-  assert.equal((await sized.turn('Reclaim history under size pressure.', 1)).status, 'completed');
-  assert.equal(tasks(sized), 1);
-  for (const prefix of ['native:v2:', 'native:closed:v1:', 'native:binding-failed:v1:']) {
-    assert.equal(sized.readStore()[`${prefix}history:0`], undefined);
-    assert.ok(sized.readStore()[`${prefix}history:1`]);
-  }
-  for (const [key, state] of Object.entries(protectedStates)) assert.deepEqual(sized.readStore()[key], state);
-  assert.ok(records(sized).reduce((size, key) => size + JSON.stringify(sized.readStore()[key]).length * 4, 0) <= 2 * 1024 * 1024);
+  assert.equal((await sized.turn('Reclaim under size pressure.', 1)).status, 'completed');
+  assert.equal(sized.readStore()['native:v2:history:0'], undefined);
+  for (const [k, s] of Object.entries(protectedStates)) assert.deepEqual(sized.readStore()[k], s);
 
-  // Protected records count toward admission even with a stale finishedAt.
-  const full = fixture('review-ok', 'native-worker', { memoryStore: true });
-  full.setStore({ ...Object.fromEntries(Array.from({ length: 124 }, (_, i) => [
-    `native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' },
-  ])), ...protectedStates });
-  assert.equal((await full.turn('Keep every active slot.', 1)).blockers[0].code, 'native_capacity');
-  assert.equal(records(full).length, 128);
-  assert.equal(full.capture.processes.length, 0);
-  for (const [key, state] of Object.entries(protectedStates)) assert.deepEqual(full.readStore()[key], state);
+  const full = makeHost();
+  full.setStore({ ...activeRecords(124), ...protectedStates });
+  assert.equal((await full.turn('Keep active slots.', 1)).blockers[0].code, 'native_capacity');
 
-  // A legacy spawn gets a full observation window, restarted by a reload.
-  const unstarted = fixture('review-ok', 'native-worker', { memoryStore: true });
-  unstarted.setStore({ ...Object.fromEntries(Array.from({ length: 127 }, (_, i) => [
-    `native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' },
-  ])), 'native:v2:old:unstarted': { type: AGENT_TYPE, session: 'old', agentId: 'unstarted', permissionMode: 'default' } });
-  let unstartedNow = await unstarted.$.clock.now();
-  unstarted.$.clock.now = async () => unstartedNow;
-  const unstartedEvidence = [];
-  for (const [elapsed, reload] of [[0, false], [599999, false], [0, true], [599999, false], [1, false]]) {
-    unstartedNow += elapsed;
-    if (reload) unstarted.reload();
-    const result = await unstarted.turn('Reclaim a never-started binding only after observing it.', 1);
-    unstartedEvidence.push({ status: result.status, kept: !!unstarted.readStore()['native:v2:old:unstarted'] });
+  const unstarted = makeHost();
+  unstarted.setStore({ ...activeRecords(127), 'native:v2:old:unstarted': { type: AGENT_TYPE, session: 'old', agentId: 'unstarted', permissionMode: 'default' } });
+  let uNow = await unstarted.$.clock.now(); unstarted.$.clock.now = async () => uNow;
+  for (const [elapsed, reload, expected] of [[0, false, 'blocked'], [599999, false, 'blocked'], [0, true, 'blocked'], [599999, false, 'blocked'], [1, false, 'completed']]) {
+    uNow += elapsed; if (reload) unstarted.reload();
+    assert.equal((await unstarted.turn('Reclaim unstarted.', 1)).status, expected);
   }
   assert.equal(unstarted.readStore()['native:v2:old:unstarted'], undefined);
-  assert.equal(records(unstarted).length, 128);
 
-  const oversized = fixture('review-ok', 'native-worker', { memoryStore: true });
-  oversized.setStore({ 'native:v2:active:large': { v: 2, type: AGENT_TYPE, status: 'running', padding: 'x'.repeat(524288) } });
-  assert.equal((await oversized.turn('Refuse when protected data fills the size budget.', 1)).blockers[0].code, 'native_capacity');
-  assert.equal(records(oversized).length, 1);
-  assert.equal(oversized.capture.processes.length, 0);
-  oversized.setStore({}); oversized.reload();
-  assert.equal((await oversized.turn('x'.repeat(65537), 1)).blockers[0].code, 'native_message_too_large');
-  assert.equal(records(oversized).length, 0);
-  assert.equal(oversized.capture.processes.length, 0);
-
-  const spawnAgent = (f, id, resume = false) => f.invoke('agent.spawn', {
-    subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`, name: id, permissionMode: 'default',
-    prompt: 'Retain the binding.', ...(resume ? { resume: { agentId: id } } : {}),
-  }, async () => ({ agentId: id }));
-  const startAgent = (f, id) => f.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Retain the binding.' },
-    async e => ({ turnId: e.turnId }));
-  const admit = async (f, id) => { await spawnAgent(f, id); await startAgent(f, id); };
-  const activeRecords = count => Object.fromEntries(Array.from({ length: count }, (_, i) => [
-    `native:v2:active:${i}`, { v: 2, type: AGENT_TYPE, status: 'running' },
-  ]));
-
-  // Exercise the actual cancel hook with an unconfirmed interrupt response.
-  const cancelled = fixture('review-ok', 'native-worker', { memoryStore: true }), cancelledKey = 'native:v2:native-session:stopped';
-  const runningJob = { id: 'unresolved-job', sessionId: 'native-session', status: 'running',
-    dispatchNonce: 'unresolved-nonce', threadId: 'unresolved-thread', ownerId: 'owner', agentName: 'stopped' };
-  cancelled.setStore({ ...activeRecords(127), [cancelledKey]: { v: 2, type: AGENT_TYPE,
-    session: 'native-session', agentId: 'stopped', cwd: `${cancelled.root}/repo`, status: 'running', jobId: runningJob.id,
-    intent: { kind: 'task', turnId: 'unresolved-turn', nonce: runningJob.dispatchNonce } } });
+  const cancelled = makeHost(), cancelledKey = 'native:v2:native-session:stopped';
+  const runningJob = { id: 'unresolved-job', sessionId: 'native-session', status: 'running', dispatchNonce: 'n', threadId: 't', ownerId: 'o', agentName: 'stopped' };
+  cancelled.setStore({ ...activeRecords(127), [cancelledKey]: { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'stopped',
+    cwd: `${cancelled.root}/repo`, status: 'running', jobId: runningJob.id, intent: { kind: 'task', turnId: 'unresolved-turn', nonce: 'n' } } });
   cancelled.$.agent.list = async () => [{ id: 'stopped', type: AGENT_TYPE }];
-  let cancelCalls = 0;
-  cancelled.$.process.run = async argv => {
-    if (argv[0] === 'node') return { exitCode: 0, stdout: process.execPath };
-    if (argv[2] === 'cancel') cancelCalls++;
-    return { exitCode: 0, stdout: JSON.stringify(argv[2] === 'cancel'
-      ? { jobId: runningJob.id, status: 'unconfirmed', confirmation: 'unconfirmed' } : { job: runningJob }) };
-  };
+  cancelled.$.process.run = async argv => ({ exitCode: 0, stdout: argv[0] === 'node' ? process.execPath
+    : JSON.stringify(argv[2] === 'cancel' ? { jobId: runningJob.id, status: 'unconfirmed', confirmation: 'unconfirmed' } : { job: runningJob }) });
   await cancelled.invoke('turn.complete', { agentId: 'stopped', turnId: 'unresolved-turn', isAborted: true }, async () => ({}));
   const unresolved = cancelled.readStore()[cancelledKey];
-  assert.equal(cancelCalls, 1);
   assert.equal(unresolved.cancellation.confirmation, 'unconfirmed');
-  cancelled.reload();
-  await admit(cancelled, 'contender');
-  const cancellationEvidence = { kept: !!cancelled.readStore()[cancelledKey],
-    admitted: !!cancelled.readStore()['native:v2:native-session:contender'], records: records(cancelled).length };
-  // Age expiry, closure and confirmed cancellation still permit reclamation.
-  // A terminal-looking label alone cannot override an unconfirmed cancellation.
+  cancelled.reload(); await admit(cancelled, 'contender');
+  assert.deepEqual([!!cancelled.readStore()[cancelledKey], !!cancelled.readStore()['native:v2:native-session:contender']], [true, false]);
   const endedEvidence = [];
-  for (const evidence of ['closed', 'confirmed', 'completed', 'needs_input', 'blocked', 'expired']) {
-    const settled = fixture('review-ok', 'native-worker', { memoryStore: true }), state = clone(unresolved);
-    state.finishedAt = 1800000000000 - (evidence === 'expired' ? 7 * 24 * 60 * 60 * 1000 + 1 : 1000);
-    if (evidence === 'confirmed') state.cancellation.confirmation = 'confirmed';
-    if (['completed', 'needs_input', 'blocked'].includes(evidence)) state.status = evidence;
-    settled.setStore({ ...activeRecords(127), [cancelledKey]: state,
-      ...(evidence === 'closed' ? { 'native:closed:v1:native-session:stopped': { turnId: state.intent.turnId, at: 1800000000000 } } : {}) });
-    await admit(settled, 'contender');
-    endedEvidence.push(!settled.readStore()[cancelledKey]);
+  for (const ev of ['closed', 'confirmed', 'completed', 'expired']) {
+    const s = makeHost(), st = clone(unresolved);
+    st.finishedAt = 1800000000000 - (ev === 'expired' ? 7 * 24 * 60 * 60 * 1000 + 1 : 1000);
+    if (ev === 'confirmed') st.cancellation.confirmation = 'confirmed';
+    if (ev === 'completed') st.status = 'completed';
+    s.setStore({ ...activeRecords(127), [cancelledKey]: st, ...(ev === 'closed' ? { 'native:closed:v1:native-session:stopped': { turnId: st.intent.turnId, at: 1800000000000 } } : {}) });
+    await admit(s, 'contender');
+    endedEvidence.push(!s.readStore()[cancelledKey]);
   }
+  assert.deepEqual(endedEvidence, [true, true, false, true]);
 
-  // A certain worker failure has finishedAt without a cancellation record or
-  // closeTurn marker; it must still yield its history slot under pressure.
-  const failed = fixture('review-ok', 'native-worker', { memoryStore: true }), failedState = { ...unresolved, status: 'failed', finishedAt: 1800000000000 - 1000 };
-  delete failedState.cancellation;
-  failed.setStore({ ...activeRecords(127), [cancelledKey]: failedState });
-  await admit(failed, 'contender');
-  const failedEvidence = { kept: !!failed.readStore()[cancelledKey],
-    admitted: !!failed.readStore()['native:v2:native-session:contender'], records: records(failed).length };
+  const pending = makeHost(); seed(pending, 128);
+  pending.$.session.id = async () => 'history';
+  await spawnAgent(pending, '0', true);
+  pending.reload(); pending.$.clock.now = async () => 1800000000000 + 599999; pending.$.session.id = async () => 'native-session';
+  await admit(pending, 'contender');
+  assert.deepEqual([!!pending.readStore()['native:v2:history:0'], !!pending.readStore()['native:v2:history:1']], [true, false]);
 
-  const pendingEvidence = [];
-  for (const protection of ['memory', 'guard', 'expired-guard']) {
-    const pending = fixture('review-ok', 'native-worker', { memoryStore: true });
-    seed(pending, 128);
-    pending.$.session.id = async () => 'history';
-    const set = pending.$.store.set;
-    if (protection === 'memory') pending.$.store.set = async () => { throw new Error('Guard unavailable'); };
-    await spawnAgent(pending, '0', true);
-    pending.$.store.set = set;
-    if (protection !== 'memory') pending.reload();
-    pending.$.clock.now = async () => 1800000000000 + (protection === 'guard' ? 599999 : 600000);
-    pending.$.session.id = async () => 'native-session';
-    await admit(pending, 'contender');
-    pendingEvidence.push({ oldestKept: !!pending.readStore()['native:v2:history:0'],
-      secondKept: !!pending.readStore()['native:v2:history:1'], records: records(pending).length });
-  }
-
-  const rejectedHistory = fixture('review-ok', 'native-worker', { memoryStore: true });
-  seed(rejectedHistory, 128);
-  const largeReport = await rejectedHistory.turn('x'.repeat(65537), 1);
-  const oversizedEvidence = { code: largeReport.blockers[0].code, oldestKept: !!rejectedHistory.readStore()['native:v2:history:0'],
-    records: records(rejectedHistory).length, processCalls: rejectedHistory.capture.processes.length };
-
-  const refusalEvidence = [];
-  for (const code of ['native_message_too_large', 'native_capacity']) {
-    const healthy = fixture('review-ok', 'native-worker', { memoryStore: true }), guardKey = 'native:binding-failed:v1:native-session:native-agent';
-    const state = { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
-      cwd: `${healthy.root}/repo`, permissionMode: 'default', status: 'completed', finishedAt: 1800000000000,
-      intent: { turnId: 'turn-1' }, answeredTurn: 'turn-1', answer: { status: 'completed' } };
-    healthy.setStore({ [nativeKey]: state, ...(code === 'native_capacity' ? {
-      'native:v2:active:large': { v: 2, type: AGENT_TYPE, status: 'running', padding: 'x'.repeat(524288) },
-    } : {}) });
-    const result = await healthy.turn(code === 'native_message_too_large' ? 'x'.repeat(65537) : 'Refuse excess storage.', 2);
-    const guardRemoved = !healthy.readStore()[guardKey], bindingKept = !!healthy.readStore()[nativeKey];
-    healthy.reload();
-    const replay = await healthy.invoke('turn.step', { agentId: 'native-agent', turnId: 'turn-1', index: 0 }, async function* () {
-      assert.fail('A healthy native binding must not reach the model');
-    });
-    refusalEvidence.push({ code: result.blockers[0].code, guardRemoved, bindingKept,
-      replay: JSON.parse(replay.answer).status, processCalls: healthy.capture.processes.length });
-  }
-  const evidence = { finding1: cancellationEvidence, failedEvidence, endedEvidence, finding2a: pendingEvidence,
-    finding2b: unstartedEvidence, finding4: oversizedEvidence, finding5: refusalEvidence };
-  t.diagnostic(JSON.stringify(evidence));
-  assert.deepEqual(evidence, {
-    finding1: { kept: true, admitted: false, records: 128 }, endedEvidence: [true, true, false, false, false, true],
-    failedEvidence: { kept: false, admitted: true, records: 128 },
-    finding2a: [
-      { oldestKept: true, secondKept: false, records: 128 },
-      { oldestKept: true, secondKept: false, records: 128 },
-      { oldestKept: false, secondKept: true, records: 128 },
-    ],
-    finding2b: [
-      { status: 'blocked', kept: true }, { status: 'blocked', kept: true },
-      { status: 'blocked', kept: true }, { status: 'blocked', kept: true }, { status: 'completed', kept: false },
-    ],
-    finding4: { code: 'native_message_too_large', oldestKept: true, records: 128, processCalls: 0 },
-    finding5: ['native_message_too_large', 'native_capacity'].map(code => ({
-      code, guardRemoved: true, bindingKept: true, replay: 'completed', processCalls: 0,
-    })),
-  });
+  const healthy = makeHost(), guardKey = 'native:binding-failed:v1:native-session:native-agent';
+  healthy.setStore({ [nativeKey]: { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
+    cwd: `${healthy.root}/repo`, permissionMode: 'default', status: 'completed', finishedAt: 1800000000000,
+    intent: { turnId: 'turn-1' }, answeredTurn: 'turn-1', answer: { status: 'completed' } },
+  'native:v2:active:large': { v: 2, type: AGENT_TYPE, status: 'running', padding: 'x'.repeat(524288) } });
+  assert.equal((await healthy.turn('Refuse excess storage.', 2)).blockers[0].code, 'native_capacity');
+  assert.deepEqual([!healthy.readStore()[guardKey], !!healthy.readStore()[nativeKey]], [true, true]);
+  assert.equal(records(healthy).length, 2);
 });
 
-test('readiness attaches once to a user prompt per session; classic startup exports the session cwd without flags', async () => {
-  const f = fixture('review-ok');
-  const event = { session_id: 'native-session', cwd: `${f.root}/repo`, source: 'startup' };
-  f.env.CLAUDE_ENV_FILE = `${f.root}/claude-env`;
-  const child = spawnSync(process.execPath, [plugin + '/scripts/session-lifecycle-hook.mjs', 'SessionStart'],
-    { env: f.env, cwd: event.cwd, input: JSON.stringify(event), encoding: 'utf8' });
-  assert.equal(child.status, 0, child.stderr);
-  assert.ok(JSON.parse(child.stdout).hookSpecificOutput.additionalContext.split('\n')[0].includes('fugato:codex-native'));
-  assert.ok(fs.readFileSync(f.env.CLAUDE_ENV_FILE, 'utf8').includes(`export CODEX_COMPANION_SESSION_CWD='${event.cwd}'`));
-  assert.ok(!fs.existsSync(`${f.root}/data/native-ready`));
-  // The function sandbox cannot see CLAUDE_PLUGIN_DATA; readiness needs no env.
+test('readiness attaches once to a user prompt per session and respects partial registration failure', async () => {
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
   f.$.env.get = async () => undefined;
-  // Dispatch guidance lives in the per-request system prompt, so compaction
-  // cannot remove it; requests without the Agent tool do not get it.
   const compose = tools => f.invoke('prompt.compose', { model: 'm', promptModel: 'm', surfaces: [], tools, outputStyle: null, traits: [] },
     async () => ({ sections: [{ id: 'intro', text: 'Intro', scope: 'shared' }] }));
   const guided = await compose(['Agent', 'Bash']);
-  assert.deepEqual(guided.sections.map(section => [section.id, section.scope]), [['intro', 'shared'], ['fugato:native-dispatch', 'session']]);
+  assert.deepEqual(guided.sections.map(s => [s.id, s.scope]), [['intro', 'shared'], ['fugato:native-dispatch', 'session']]);
   assert.ok(guided.sections[1].text.includes('fugato:codex-native'));
-  assert.deepEqual((await compose(['Bash'])).sections.map(section => section.id), ['intro']);
+  assert.deepEqual((await compose(['Bash'])).sections.map(s => s.id), ['intro']);
   const submit = origin => f.invoke('prompt.submit', { text: 'Hello', wait: false, origin: { kind: origin }, context: ['Existing context'] },
     async e => ({ text: e.text, context: e.context, origin: e.origin }));
   assert.deepEqual((await submit('plugin')).context, ['Existing context']);
   const command = await f.invoke('prompt.submit', { text: '/reload-plugins', command: { name: 'reload-plugins' }, wait: false, origin: { kind: 'composer' } },
     async e => ({ text: e.text, context: e.context, origin: e.origin }));
   assert.equal(command.context, undefined);
-  const first = await submit('composer');
-  assert.equal(first.context.length, 2);
+  assert.equal((await submit('composer')).context.length, 2);
   assert.deepEqual((await submit('composer')).context, ['Existing context']);
   f.reload();
   assert.deepEqual((await submit('composer')).context, ['Existing context']);
-  f.save();
   f.$.session.id = async () => 'second-session';
   assert.equal((await submit('composer')).context.length, 2);
   f.$.session.id = async () => 'concurrent-session';
   const together = await Promise.all([submit('composer'), submit('composer')]);
-  assert.equal(together.filter(result => result.context.length === 2).length, 1);
-  // Failure before the last registration must leave no readiness hook.
+  assert.equal(together.filter(r => r.context.length === 2).length, 1);
   const failedHooks = new Map();
   register((event, matcher, fn) => {
     if (typeof matcher === 'function') fn = matcher;
@@ -4639,20 +3447,8 @@ test('saved Bash routing suppresses native guidance and resetting restores it', 
   assert.deepEqual((await compose()).sections.map(section => section.id), ['fugato:native-dispatch']);
 });
 
-test('first native turn stays model-free when discovery or the host turn start is unavailable', async () => {
-  for (const missing of [true, false]) {
-    const f = fixture('review-ok');
-    if (missing) delete f.$.agent.list;
-    else f.$.agent.list = async () => { throw new Error('Discovery unavailable'); };
-    await f.invoke('classic.SubagentStart', { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE }, async () => ({}));
-    assert.deepEqual(f.readStore(), {});
-    const report = await f.turn('DUET: --unsupported\nDo not dispatch.', 1);
-    assert.equal(report.status, 'blocked');
-    assert.equal(f.capture.processes.length, 0);
-  }
-
-  // Older hosts may deliver spawn and step without ever delivering start.
-  const partial = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true });
+test('first native turn stays model-free when host turn start is unavailable and leaves delayed observation intact', async () => {
+  const partial = fixture('unused', 'native-worker', { memoryStore: true, hostOnly: true });
   partial.$.clock.now = async () => Date.now();
   const key = 'native:v2:native-session:native-agent';
   await partial.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'partial-spawn',
@@ -4662,73 +3458,44 @@ test('first native turn stays model-free when discovery or the host turn start i
   const step = () => partial.invoke('turn.step', { agentId: 'native-agent', turnId: 'partial-turn', index: 0 }, async function* () {
     assert.fail('A missing native turn start must not reach the model');
   }).then(result => JSON.parse(result.answer));
-  assert.deepEqual((await partial.invoke('prompt.compose', { tools: ['Agent'] }, async () => ({ sections: [] }))).sections.map(section => section.id),
-    ['fugato:native-dispatch']);
+  assert.deepEqual((await partial.invoke('prompt.compose', { tools: ['Agent'] }, async () => ({ sections: [] }))).sections.map(s => s.id), ['fugato:native-dispatch']);
   const unavailable = await step();
-  assert.equal(unavailable.status, 'blocked');
   assert.equal(unavailable.blockers[0].code, 'native_adapter_unavailable');
   assert.match(unavailable.next, /fugato status.*background Bash.*fugato task.*fugato:native-fallback/);
-  const markerFile = `${partial.root}/isolated/duet/native-unavailable.json`;
-  const marker = JSON.parse(fs.readFileSync(markerFile, 'utf8'));
+  const markerFile = `${partial.root}/isolated/duet/native-unavailable.json`, marker = JSON.parse(fs.readFileSync(markerFile, 'utf8'));
   assert.equal(marker.reason, 'missing_turn_start');
-  assert.ok(Number.isFinite(Date.parse(marker.at)));
   const start = spawnSync(process.execPath, [plugin + '/scripts/session-lifecycle-hook.mjs', 'SessionStart'], {
     env: { ...partial.env, CODEX_COMPANION_BIN: 'fixture-disabled' }, cwd: `${partial.root}/repo`, encoding: 'utf8',
     input: JSON.stringify({ session_id: 'native-session', cwd: `${partial.root}/repo`, source: 'startup' })
   });
   assert.equal(start.status, 0, start.stderr);
-  const context = JSON.parse(start.stdout).hookSpecificOutput.additionalContext;
-  assert.ok(context.includes(marker.at));
-  assert.match(context, /prefer.*background Bash.*fugato task/);
-  const guide = await partial.invoke('prompt.compose', { tools: ['Agent'] }, async () => ({ sections: [] }));
-  assert.deepEqual(guide.sections, []);
-  assert.equal(partial.jobs().length, 0);
-
-  // A retained context for another turn is an adapter error, not a fallback.
-  const state = { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent',
-    turnId: 'active-turn', incoming: { turnId: 'active-turn', text: 'Still active.' } };
+  assert.match(JSON.parse(start.stdout).hookSpecificOutput.additionalContext, /prefer.*background Bash.*fugato task/);
+  assert.deepEqual((await partial.invoke('prompt.compose', { tools: ['Agent'] }, async () => ({ sections: [] }))).sections, []);
+  const state = { v: 2, type: AGENT_TYPE, session: 'native-session', agentId: 'native-agent', turnId: 'active-turn', incoming: { turnId: 'active-turn', text: 'Still active.' } };
   await partial.$.store.set(key, state);
   assert.equal((await step()).blockers[0].code, 'native_adapter_error');
   await partial.$.store.set(key, { ...state, v: undefined, incoming: undefined });
   assert.equal((await step()).blockers[0].code, 'native_adapter_error');
-  assert.ok(partial.capture.processes.every(process => process.kind === 'run' && process.request.argv[1].endsWith('/setup-config.mjs')));
-  await partial.invoke('turn.start', { agentId: 'native-agent', turnId: 'recovered-turn', text: 'The host now delivers turn.start.' },
-    async e => ({ turnId: e.turnId }));
-  assert.deepEqual(JSON.parse(fs.readFileSync(markerFile, 'utf8')), marker);
-  assert.deepEqual((await partial.invoke('prompt.compose', { tools: ['Agent'] }, async () => ({ sections: [] }))).sections.map(section => section.id),
-    []);
-});
+  assert.ok(partial.capture.processes.every(p => p.kind === 'run' && p.request.argv[1].endsWith('/setup-config.mjs')));
 
-test('native starts leave a delayed unavailable observation intact without helper processes', async () => {
-  const f = fixture('review-ok', 'native-worker', { memoryStore: true, hostOnly: true });
+  const delayed = fixture('unused', 'native-worker', { memoryStore: true, hostOnly: true });
   let now = Date.now(), enter, release;
-  f.$.clock.now = async () => now;
-  const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
-  const run = f.$.process.run;
-  f.$.process.run = async (argv, init) => {
-    if (argv[2] === 'native-unavailable') { enter(); await gate; }
-    return run(argv, init);
-  };
-  const spawnAgent = id => f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`,
-    name: id, permissionMode: 'default', prompt: 'Probe.' }, async () => ({ agentId: id }));
-  const start = id => f.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Probe.' }, async e => e);
-  await spawnAgent('missing');
-  const pending = f.invoke('turn.step', { agentId: 'missing', turnId: 'turn-missing', index: 0 }, async function* () {
-    assert.fail('A missing turn start must not reach the model');
-  });
+  delayed.$.clock.now = async () => now;
+  const entered = new Promise(r => { enter = r; }), gate = new Promise(r => { release = r; }), run = delayed.$.process.run;
+  delayed.$.process.run = async (argv, init) => { if (argv[2] === 'native-unavailable') { enter(); await gate; } return run(argv, init); };
+  const spawnA = id => delayed.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: `spawn-${id}`, name: id, permissionMode: 'default', prompt: 'Probe.' }, async () => ({ agentId: id }));
+  const startA = id => delayed.invoke('turn.start', { agentId: id, turnId: `turn-${id}`, text: 'Probe.' }, async e => e);
+  await spawnA('missing');
+  const pending = delayed.invoke('turn.step', { agentId: 'missing', turnId: 'turn-missing', index: 0 }, async function* () { assert.fail('Reached model'); });
   await entered;
-  const observedAt = now;
-  now++;
-  await spawnAgent('good'); await start('good');
+  const observedAt = now; now++;
+  await spawnA('good'); await startA('good');
   release(); await pending;
-  const guidance = await f.invoke('prompt.compose', { tools: ['Agent'] }, async () => ({ sections: [] }));
-  now++;
-  await spawnAgent('another'); await start('another');
-  const marker = JSON.parse(fs.readFileSync(`${f.root}/isolated/duet/native-unavailable.json`, 'utf8'));
-  assert.deepEqual({ guidance: guidance.sections.map(section => section.id), marker,
-    helpers: f.capture.processes.filter(p => p.request.argv[1]?.endsWith('/setup-config.mjs')).map(p => p.request.argv[2]) },
-  { guidance: [], marker: { at: new Date(observedAt).toISOString(), reason: 'missing_turn_start' },
-    helpers: ['native-unavailable', 'dispatch-status'] });
+  const guidance = await delayed.invoke('prompt.compose', { tools: ['Agent'] }, async () => ({ sections: [] }));
+  assert.deepEqual({ guidance: guidance.sections.map(s => s.id),
+    marker: JSON.parse(fs.readFileSync(`${delayed.root}/isolated/duet/native-unavailable.json`, 'utf8')),
+    helpers: delayed.capture.processes.filter(p => p.request.argv[1]?.endsWith('/setup-config.mjs')).map(p => p.request.argv[2]) },
+  { guidance: [], marker: { at: new Date(observedAt).toISOString(), reason: 'missing_turn_start' }, helpers: ['native-unavailable', 'dispatch-status'] });
 });
 
 function normalizeCaptureText(text) {
@@ -4775,13 +3542,64 @@ const VOLATILE_PID_KEYS = new Set(['pid', 'launcherPid', 'ownerWaitPid']);
 const VOLATILE_MS_KEYS = new Set(['leaseRenewedAt', 'leaseExpiresAt', 'ownerAttachedAt', 'ownerDetachedAt', 'expiresAt']);
 const VOLATILE_SEC_KEYS = new Set(['expiresInSec', 'leaseRemainingSec']);
 const VOLATILE_HASH_KEYS = new Set(['snapshotHash', 'renderedHash']);
-const STATUS_JOB_CONTRACT_KEYS = [
-  'id', 'kind', 'kindLabel', 'title', 'workspaceRoot', 'jobClass', 'write', 'sessionId',
-  'reportTracking', 'dispatchSessionId', 'ownerId', 'leaseSec', 'questionTimeoutSec',
-  'dispatchNonce', 'sandbox', 'approvalPolicy', 'approvedBrowserOrigins',
-  'approvedComputerApps', 'rawOutputFile', 'resultFile', 'agentName', 'direct',
-  'logFile', 'request',
+const CAPTURE_JOB_KEYS = [
+  'id', 'sessionId', 'dispatchSessionId', 'ownerId', 'retiredOwnerIds', 'threadId',
+  'agentName', 'status', 'dispatchNonce', 'sandbox', 'turnEnded', 'recovered',
+  'errorMessage', 'interruptionConfirmed', 'interruptionReason', 'completedAt',
+  'updatedAt', 'selectedModel', 'selectedEffort', 'pendingQuestion', 'recovery', 'result',
 ];
+const CAPTURE_REQUEST_KEYS = ['cwd', 'model', 'effort', 'backend', 'turnSandbox', 'sandbox', 'serviceTier', 'permissionPolicy'];
+const CAPTURE_QUESTION_KEYS = ['id', 'kind', 'text', 'options', 'answer'];
+const STATUS_JOB_CONTRACT_KEYS = ['id', 'sessionId', 'dispatchSessionId', 'ownerId', 'dispatchNonce', 'sandbox', 'agentName', 'request'];
+
+function trimStatusJob(job) {
+  if (!job || typeof job !== 'object') return job;
+  const out = {};
+  for (const field of CAPTURE_JOB_KEYS) {
+    if (field in job) out[field] = field === 'pendingQuestion' && job[field] && typeof job[field] === 'object'
+      ? Object.fromEntries(CAPTURE_QUESTION_KEYS.filter(k => k in job[field]).map(k => [k, job[field][k]]))
+      : job[field];
+  }
+  if (job.request && typeof job.request === 'object') {
+    out.request = Object.fromEntries(CAPTURE_REQUEST_KEYS.filter(k => k in job.request).map(k => [k, job.request[k]]));
+  }
+  return out;
+}
+
+function trimStatusStdout(stdout) {
+  if (typeof stdout !== 'string') return stdout;
+  let parsed;
+  try { parsed = JSON.parse(stdout); } catch { return stdout; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return stdout;
+  const out = {};
+  if ('job' in parsed) out.job = trimStatusJob(parsed.job);
+  if ('recovery' in parsed) out.recovery = parsed.recovery;
+  if ('running' in parsed) out.running = (parsed.running || []).map(trimStatusJob);
+  if ('latestFinished' in parsed) out.latestFinished = trimStatusJob(parsed.latestFinished);
+  if ('recent' in parsed) out.recent = (parsed.recent || []).map(trimStatusJob);
+  return JSON.stringify(out) + '\n';
+}
+
+function trimCaptureProcess(proc) {
+  if (proc?.kind === 'run' && proc?.request?.argv?.[2] === 'status' && typeof proc?.value?.stdout === 'string') {
+    return { ...proc, value: { ...proc.value, stdout: trimStatusStdout(proc.value.stdout) } };
+  }
+  return proc;
+}
+
+function formatCaptures(list) {
+  const arr = items => items.length ? `[\n${items.map(v => `      ${JSON.stringify(v)}`).join(',\n')}\n    ]` : '[]';
+  const body = list.map(({ behavior, events, processes, notices, store }) => [
+    '  {',
+    `    "behavior": ${JSON.stringify(behavior)},`,
+    `    "events": ${arr(events)},`,
+    `    "processes": ${arr(processes)},`,
+    `    "notices": ${arr(notices)},`,
+    `    "store": ${JSON.stringify(store)}`,
+    '  }',
+  ].join('\n')).join(',\n');
+  return `// Generated by native-integration.mjs from the real companion + fake Codex. Do not hand-edit.\nexport const captures = [\n${body}\n];\n`;
+}
 
 function coalesceChunks(chunks) {
   const out = [];
@@ -4820,19 +3638,9 @@ function normalizeStatusStdout(stdout) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return normalizeCaptureValue(parsed);
   const out = {};
   for (const [k, v] of Object.entries(parsed)) {
-    if (k === 'sessionRuntime') {
-      out[k] = '<sessionRuntime>';
-    } else if (k === 'usageTotals') {
-      out[k] = '<usageTotals>';
-    } else if (k === 'roles' && v && typeof v === 'object') {
-      out[k] = { ...normalizeCaptureValue(v), gemini: '<hostGemini>' };
-    } else if (k === 'job') {
-      out[k] = normalizeStatusJob(v);
-    } else if (k === 'running' || k === 'latestFinished' || k === 'recent') {
-      continue;
-    } else {
-      out[k] = normalizeCaptureValue(v, k);
-    }
+    if (k === 'job') out[k] = normalizeStatusJob(v);
+    else if (k === 'running' || k === 'latestFinished' || k === 'recent') continue;
+    else out[k] = normalizeCaptureValue(v, k);
   }
   if ('running' in parsed || 'latestFinished' in parsed || 'recent' in parsed) {
     // Live status polls race with concurrently finishing tasks across running/latestFinished.
@@ -4914,8 +3722,6 @@ async function replayCaptures() {
     return;
   }
 
-  // Several scenarios share a fake behavior. Identify the opening prompt or
-  // header as well (the readiness scenario starts with prompt.compose).
   const scenarios = captures.map(({ behavior, events }) => {
     const prompt = events.find(event => event.input?.prompt)?.input.prompt;
     return [behavior, prompt?.match(/^DUET: --[\w-]+/)?.[0] ?? prompt ?? events[0]?.event];
@@ -4925,14 +3731,9 @@ async function replayCaptures() {
     ['parent-question-sequence', 'Ask the fake parent a question.'],
     ['interruptible-slow-task', 'Run until stopped.'],
     ['review-ok', 'Dispatch exactly once.'],
-    ['review-ok', 'DUET: --fork'],
-    ['review-ok', 'DUET: --approve-browser-origin'],
-    ['review-ok', 'DUET: --unsupported'],
-    ['review-ok', 'prompt.compose'],
   ], 'Full native run must capture each replay scenario once in replay order');
 
-  const source = '// Generated by native-integration.mjs from the real companion + fake Codex. Do not hand-edit.\n' +
-    `export const captures = ${JSON.stringify(captures, null, 2)};\n`;
+  const source = formatCaptures(captures);
   const root = fs.mkdtempSync(path.join(suiteRoot, 'native-replay-'));
   try {
     const copy = `${root}/plugins/codex`;

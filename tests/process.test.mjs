@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 
-import { runCommand, spawnOwned, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import { binaryAvailable, findWindowsDescendants, runCommand, runCommandChecked, spawnDetached, spawnOwned, stopOwnedProcessGroup, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 
 test("fugato launcher reports companion import failures and preserves its exit code", t => {
   const directory = fs.mkdtempSync(path.join(process.env.CODEX_COMPANION_TEST_ROOT, "launcher-"));
@@ -82,53 +82,98 @@ test("Windows native executable paths with spaces preserve literal argv without 
   assert.deepEqual(JSON.parse(stdout), args);
 });
 
-test("terminateProcessTree uses taskkill on Windows", () => {
+test("terminateProcessTree uses taskkill on Windows and treats missing processes as already stopped", () => {
   let captured = null;
+  const runImpl = (status, stdout = "") => (command, args) => {
+    captured = { command, args };
+    return { command, args, status, signal: null, stdout, stderr: "", error: null };
+  };
   const outcome = terminateProcessTree(1234, {
     platform: "win32",
-    runCommandImpl(command, args) {
-      captured = { command, args };
-      return {
-        command,
-        args,
-        status: 0,
-        signal: null,
-        stdout: "",
-        stderr: "",
-        error: null
-      };
-    },
-    killImpl() {
-      throw new Error("kill fallback should not run");
-    }
+    runCommandImpl: runImpl(0),
+    killImpl() { throw new Error("kill fallback should not run"); }
   });
-
-  assert.deepEqual(captured, {
-    command: "taskkill",
-    args: ["/PID", "1234", "/T", "/F"]
-  });
+  assert.deepEqual(captured, { command: "taskkill", args: ["/PID", "1234", "/T", "/F"] });
   assert.equal(outcome.delivered, true);
   assert.equal(outcome.method, "taskkill");
+
+  const missing = terminateProcessTree(1234, {
+    platform: "win32",
+    runCommandImpl: runImpl(128, 'ERROR: The process "1234" not found.')
+  });
+  assert.equal(missing.attempted, true);
+  assert.equal(missing.method, "taskkill");
+  assert.equal(missing.result.status, 128);
+  assert.match(missing.result.stdout, /not found/i);
 });
 
-test("terminateProcessTree treats missing Windows processes as already stopped", () => {
-  const outcome = terminateProcessTree(1234, {
-    platform: "win32",
-    runCommandImpl(command, args) {
-      return {
-        command,
-        args,
-        status: 128,
-        signal: null,
-        stdout: "ERROR: The process \"1234\" not found.",
-        stderr: "",
-        error: null
-      };
-    }
+test("strict Windows tree cleanup reports a departed leader and a failed tree delivery", async t => {
+  const origPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "win32" });
+  t.after(() => { Object.defineProperty(process, "platform", origPlatform); t.mock.restoreAll(); syncBuiltinESMExports(); });
+  let calls = 0, delivered = false;
+  t.mock.method(childProcess, "spawnSync", () => {
+    calls++;
+    return { status: delivered ? 0 : 128, stdout: "", stderr: delivered ? "" : "Process not found" };
   });
+  syncBuiltinESMExports();
+  const child = { pid: 444, exitCode: 0, signalCode: null };
+  const stop = () => stopOwnedProcessGroup(child, 1, { confirmTree: true });
+  await assert.rejects(stop, { code: "ACP_TREE_UNCONFIRMED" });
+  assert.equal(calls, 0);
+  child.exitCode = null;
+  await assert.rejects(stop, { code: "ACP_TREE_UNCONFIRMED" });
+  delivered = true;
+  await stop();
+  assert.equal(calls, 2);
+});
 
-  assert.equal(outcome.attempted, true);
-  assert.equal(outcome.method, "taskkill");
-  assert.equal(outcome.result.status, 128);
-  assert.match(outcome.result.stdout, /not found/i);
+test("signal-terminated commands fail checked and readiness probes", t => {
+  t.mock.method(childProcess, "spawnSync", () => ({ status: null, signal: "SIGTERM", stdout: "", stderr: "" }));
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const args = ["--version"];
+  const result = runCommand(process.execPath, args);
+  assert.equal(result.signal, "SIGTERM");
+  assert.notEqual(result.status, 0);
+  assert.throws(() => runCommandChecked(process.execPath, args), /signal=SIGTERM/);
+  const probe = binaryAvailable(process.execPath, args);
+  assert.equal(probe.available, false);
+  assert.match(probe.detail, /signal=SIGTERM/);
+});
+
+test("detached fallback marks both attempts unstarted only on a proven launcher spawn failure", t => {
+  const dir = fs.mkdtempSync(path.join(process.env.CODEX_COMPANION_TEST_ROOT, "detached-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const missing = path.join(dir, "absent");
+  assert.throws(() => spawnDetached(missing), { message: "Detached fallback spawn failed", firstSpawnFailed: true });
+  let spawnSyncReply = () => ({ pid: 33000, status: null, error: { code: "ETIMEDOUT" } });
+  t.mock.method(childProcess, "spawnSync", (...args) => spawnSyncReply(...args));
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.throws(() => spawnDetached(missing), error => {
+    assert.equal(error.message, "Detached fallback spawn failed");
+    assert.equal(Object.hasOwn(error, "firstSpawnFailed"), false);
+    return true;
+  });
+  spawnSyncReply = () => ({ status: 1, stdout: "not-started\n" });
+  t.mock.method(childProcess, "spawn", () => {
+    throw Object.assign(new Error("spawn E2BIG"), { syscall: "spawn", code: "E2BIG" });
+  });
+  syncBuiltinESMExports();
+  assert.throws(() => spawnDetached(missing), { code: "E2BIG", firstSpawnFailed: true });
+});
+
+test("a reused leader PID's children are never treated as ours", () => {
+  const started = 1_000_000;
+  const rows = [
+    { pid: 100, ppid: 4, createdAt: started + 5_000 },
+    { pid: 201, ppid: 100, createdAt: started + 1_000 },
+    { pid: 202, ppid: 100, createdAt: started + 6_000 },
+    { pid: 301, ppid: 201, createdAt: started + 2_000 },
+    { pid: 302, ppid: 201, createdAt: started + 500 }
+  ];
+  assert.deepEqual(findWindowsDescendants(rows, 100, started).map(row => row.pid).sort(), [201, 301]);
+  assert.deepEqual(findWindowsDescendants(rows, 100, started, { leaderExited: false }).map(row => row.pid).sort(), [201, 202, 301]);
+  assert.throws(() => findWindowsDescendants([{ pid: 100, ppid: 4, createdAt: NaN }], 100, started), { code: "ACP_TREE_UNCONFIRMED" });
 });

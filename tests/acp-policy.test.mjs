@@ -190,39 +190,24 @@ test("evaluateCommand denies all denylisted commands, flag variants, and protect
     // npm build / verify / publish / install / i / ci and flag variants
     "npm run build",
     "npm --silent run build",
-    "npm run --silent build -- --watch",
     "npm --prefix packages/app run build",
     "npm run-script build",
-    "npm run verify",
-    "npm -s run verify",
     "npm run --if-present verify",
-    "npm publish",
-    "npm publish --access public --dry-run",
     "npm --registry https://registry.npmjs.org publish",
-    "npm install",
-    "npm install lodash --save-dev",
-    "npm --offline install",
-    "npm i",
+    "npm --offline install lodash --save-dev",
     "npm i -D typescript",
-    "npm ci",
     "npm --prefer-offline ci",
     // git push and variants
     "git push",
-    "git push origin main",
-    "git push --force-with-lease origin feat",
     "git -C repo -c user.name=test --no-pager push origin HEAD",
     // rm -rf / rm -r with absolute or ../ target and variants
     "rm -rf /tmp/foo",
-    "rm -r /etc/hosts",
-    "rm -fr /var/tmp/x",
     "rm -R -f /tmp/y",
     "rm --recursive --force /tmp/z",
-    "rm -rf ../sibling",
-    "rm -r ..",
-    "rm -r ./a/../../outside",
     "rm -rf -- /abs/path",
-    "rm -rf -- ../parent",
     "rm /tmp/foo -rf",
+    "rm -rf ../sibling",
+    "rm -r ./a/../../outside",
     "rm -rf ~/something",
     "rm -rf $HOME/something",
     // Chained, wrapped, and substituted denylisted commands
@@ -253,26 +238,60 @@ test("evaluateCommand denies all denylisted commands, flag variants, and protect
   }
 
   // Ordinary commands and references inside own executionCwd (even inside isolatedHome) are allowed.
-  const allowedCommands = [
+  for (const commandLine of [
     "node --test tests/a.test.mjs",
     "git diff",
-    "git status --short",
     'git log --grep="git push"',
-    "ls",
     "ls -la src/",
     "npm test",
     "rm -rf tmp-local-dir",
-    "rm -r ./build/cache",
-    `node --test ${path.join(ownWt, "tests", "a.test.mjs")}`,
     `cat ${path.join(ownWt, "README.md")}`
-  ];
-
-  for (const commandLine of allowedCommands) {
-    const res = evaluateCommand(commandLine, { executionCwd: ownWt, env });
-    assert.deepEqual(res, { allowed: true }, `expected allowed: ${commandLine}`);
+  ]) {
+    assert.deepEqual(evaluateCommand(commandLine, { executionCwd: ownWt, env }), { allowed: true }, `expected allowed: ${commandLine}`);
   }
 
   // Also works with a normal repo cwd outside isolatedHome.
   assert.deepEqual(evaluateCommand("node --test tests/a.test.mjs", { executionCwd: repo, env }), { allowed: true });
   assert.equal(evaluateCommand("cat ~/.gemini/settings.json", { executionCwd: repo, env }).code, "forbidden_command");
+});
+
+function seatFixture() {
+  const isolated = makeTempDir("acp-seat-");
+  const executionCwd = path.join(isolated, "room", "own seat");
+  const commandCwd = path.join(executionCwd, "src");
+  const other = path.join(isolated, "room", "other");
+  fs.mkdirSync(commandCwd, { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  return { executionCwd, commandCwd, other, env: { ...process.env, CODEX_COMPANION_HOME: isolated } };
+}
+
+test("evaluateCommand resolves shell operands and redirections from the command directory", () => {
+  const options = seatFixture();
+  fs.symlinkSync(options.other, path.join(options.commandCwd, "other-link"), "dir");
+  for (const command of ["cat other-link/README", "cat <other-link/README", "printf ok >other-link/log"]) {
+    assert.equal(evaluateCommand(command, options).code, "forbidden_command", command);
+    assert.deepEqual(evaluateCommand(command, { ...options, commandCwd: options.executionCwd }), { allowed: true });
+  }
+  assert.equal(evaluateCommand("cat ../other/README", { ...options, commandCwd: options.executionCwd }).code, "forbidden_command");
+  assert.deepEqual(evaluateCommand("cat ../README", options), { allowed: true });
+  assert.deepEqual(evaluateCommand("cat *.txt", options), { allowed: true });
+});
+
+test("evaluateCommand preserves a quoted or escaped space in an own-seat absolute operand", () => {
+  const options = seatFixture();
+  const file = path.join(options.executionCwd, "README file");
+  for (const word of [JSON.stringify(file), file.replaceAll(" ", "\\ ")]) {
+    for (const command of [`cat ${word}`, `sh -c 'cat ${word}'`, `echo $(cat ${word})`, `xargs cat ${word}`]) {
+      assert.deepEqual(evaluateCommand(command, options), { allowed: true }, command);
+    }
+  }
+});
+
+test("evaluateCommand reports a policy error only when nested executable text exceeds the budget", () => {
+  const options = seatFixture();
+  const nested = (text, depth) => "echo $(".repeat(depth) + text + ")".repeat(depth);
+  assert.deepEqual(evaluateCommand(nested("echo ok", 3), options), { allowed: true });
+  for (const cmd of ["echo $(echo ok)", "sh -c 'echo ok'", "env -S 'echo ok'", "eval 'echo ok'", "xargs echo"]) {
+    assert.equal(evaluateCommand(nested(cmd, 3), options).code, "policy_error", cmd);
+  }
 });

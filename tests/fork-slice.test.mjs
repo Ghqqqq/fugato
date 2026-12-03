@@ -5,8 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { makeTempDir } from "./helpers.mjs";
-import { sliceClaudeTranscript, snapshotClaudeSession, parseClaudeTranscript } from "../plugins/codex/scripts/lib/claude-session-transfer.mjs";
-
+import { resolveClaudeSessionPath, sliceClaudeTranscript, snapshotClaudeSession, parseClaudeTranscript } from "../plugins/codex/scripts/lib/claude-session-transfer.mjs";
+import { claudeSnapshotFile, recordClaudeTranscript } from "../plugins/codex/scripts/lib/claude-memory.mjs";
 import { fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 
 const row = (type, uuid, parentUuid, extra = {}) => ({ type, uuid, parentUuid,
@@ -137,6 +137,24 @@ test("fork byte caps keep newest context and complete tool exchanges, never orph
   for (const [input, options] of [[['{"type":'], {}], [["null"], {}], [[], { budgetBytes: 0 }], [lines([boundary(), summary()]), { budgetBytes: 100 }]]) {
     assert.throws(() => sliceClaudeTranscript(input, options));
   }
+
+  // Falls back to an older complete exchange or note after repaired-size eviction.
+  const pairEntries = [
+    { type: "assistant", uuid: "12345678-1234-1234-1234-123456789001", parentUuid: null, message: { content: [{ type: "tool_use", id: "sample" }] } },
+    { type: "user", uuid: "12345678-1234-1234-1234-123456789002", parentUuid: "12345678-1234-1234-1234-123456789001",
+      message: { content: [{ type: "tool_result", tool_use_id: "sample", content: "Done" }] } }
+  ];
+  const newestLarge = { type: "assistant", uuid: "12345678-1234-1234-1234-123456789003", parentUuid: null, message: { content: "A".repeat(600) } };
+  const exactBudget = Buffer.byteLength(JSON.stringify(newestLarge));
+  const fallbackLines = lines([...pairEntries, newestLarge]);
+  const fallbackSliced = sliceClaudeTranscript(fallbackLines, { budgetBytes: exactBudget });
+  assert.deepEqual(fallbackSliced.lines.map(JSON.parse), pairEntries);
+  assert.equal(fallbackSliced.meta.droppedEntries, 1);
+  assert.equal(fallbackSliced.meta.slicedBytes, bytes(fallbackSliced.lines));
+  assert.deepEqual(sliceClaudeTranscript(fallbackLines, { budgetBytes: exactBudget + 1 }).lines.map(JSON.parse), [newestLarge]);
+  const note = { type: "system" }, pairedLines = lines(pairEntries);
+  const pairBudget = bytes(pairedLines) - 1;
+  assert.deepEqual(sliceClaudeTranscript([JSON.stringify(note), ...pairedLines], { budgetBytes: pairBudget }).lines.map(JSON.parse), [note]);
 });
 
 test("fork snapshots preserve source identity and private staging, ignore later appends and clean up failed reads", t => {
@@ -167,4 +185,123 @@ test("fork snapshots preserve source identity and private staging, ignore later 
   assert.throws(() => snapshotClaudeSession(home, sourcePath, { HOME: home }), /changed while taking its snapshot/);
   t.mock.restoreAll();
   assert.deepEqual(fs.readdirSync(path.dirname(project)), ["synthetic"]);
+});
+
+function sessionFixture(t) {
+  const dir = makeTempDir("fork-session-"), repo = path.join(dir, "repo");
+  const home = path.join(dir, "home"), projects = path.join(home, ".claude", "projects");
+  const source = path.join(projects, "-repo", "fork-contract.jsonl");
+  const contents = JSON.stringify({ type: "user", message: { content: "Synthetic prior request" } }) + "\n";
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.writeFileSync(source, contents);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: "",
+    CODEX_COMPANION_HOME: path.join(dir, "isolated"), CODEX_COMPANION_SESSION_ID: "fork-contract",
+    CODEX_COMPANION_TRANSCRIPT_PATH: source };
+  return { dir, repo, home, projects, source, contents, env };
+}
+
+test("fork session source priority is explicit, recorded, unique lookup, then matching environment", t => {
+  const f = sessionFixture(t), sessionId = "fork-contract";
+  const put = (directory, name = sessionId) => {
+    const file = path.join(f.projects, directory, `${name}.jsonl`);
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, f.contents);
+    return file;
+  };
+  const explicit = put("explicit"), recorded = put("recorded"), inherited = put("parent", "parent-session");
+  const env = { ...f.env, CODEX_COMPANION_SESSION_ID: "parent-session", CODEX_COMPANION_TRANSCRIPT_PATH: inherited };
+  const resolve = (options = {}, environment = env) => resolveClaudeSessionPath(f.repo, { sessionId, ...options }, environment);
+  recordClaudeTranscript({ sessionId, transcriptPath: recorded }, env);
+  assert.equal(resolve({ source: explicit }), fs.realpathSync(explicit));
+  assert.equal(resolve(), fs.realpathSync(recorded), "SessionStart record wins over ambiguous lookup and inherited env");
+  recordClaudeTranscript({ sessionId, transcriptPath: inherited }, env);
+  assert.throws(() => resolve(), /must be named fork-contract.jsonl/, "wrong recorded path fails closed");
+  fs.unlinkSync(claudeSnapshotFile(sessionId, env));
+  assert.throws(() => resolve(), /Could not identify the current Claude transcript/, "ambiguous lookup cannot pick a project");
+  assert.equal(resolve({}, f.env), fs.realpathSync(f.source), "matching Bash env is allowed after ambiguous lookup");
+  assert.equal(resolveClaudeSessionPath(f.repo, {}, env), fs.realpathSync(inherited), "legacy no-session callers retain env path");
+  fs.unlinkSync(explicit); fs.unlinkSync(recorded);
+  assert.equal(resolve(), fs.realpathSync(f.source), "unique current-session leaf beats parent env");
+  assert.equal(resolve({ source: inherited }), fs.realpathSync(inherited), "explicit source can select another session");
+  const alias = put("alias"); fs.unlinkSync(alias); fs.symlinkSync(inherited, alias);
+  recordClaudeTranscript({ sessionId, transcriptPath: alias }, env);
+  assert.throws(() => resolve(), /must be named fork-contract.jsonl/, "canonical basename checked for implicit sources");
+  fs.unlinkSync(claudeSnapshotFile(sessionId, env));
+  fs.unlinkSync(f.source);
+  assert.throws(() => resolve(), /Could not identify the current Claude transcript/);
+  const disguised = put("nested/deeper");
+  assert.throws(() => resolve({}, { ...env, CODEX_COMPANION_TRANSCRIPT_PATH: disguised }), /Could not identify/);
+});
+
+test("fork session fallback stays one project level deep and honors the Claude config root", t => {
+  const f = sessionFixture(t), sessionId = "fork-contract";
+  const config = path.join(f.dir, "configured-profile"), projects = path.join(config, "projects");
+  const env = { ...f.env, CLAUDE_CONFIG_DIR: config, CODEX_COMPANION_SESSION_ID: "parent", CODEX_COMPANION_TRANSCRIPT_PATH: f.source };
+  const resolve = () => resolveClaudeSessionPath(f.repo, { sessionId }, env);
+  const deep = path.join(projects, "project", "subagents", `${sessionId}.jsonl`);
+  fs.mkdirSync(path.dirname(deep), { recursive: true }); fs.writeFileSync(deep, f.contents);
+  fs.symlinkSync(path.dirname(f.source), path.join(projects, "project-alias"));
+  const staging = path.join(projects, ".duet-import-abcdef"); fs.mkdirSync(staging);
+  fs.writeFileSync(path.join(staging, `${sessionId}.jsonl`), f.contents);
+  assert.throws(resolve, /Could not identify/, "nested transcripts, project aliases and import staging do not count");
+  const current = path.join(projects, "project", `${sessionId}.jsonl`); fs.writeFileSync(current, f.contents);
+  assert.equal(resolve(), fs.realpathSync(current));
+  assert.throws(() => resolveClaudeSessionPath(f.repo, { sessionId, source: f.source }, env), /only from/);
+  assert.equal(resolveClaudeSessionPath(f.repo, { sessionId }, { ...env, CLAUDE_CONFIG_DIR: "relative-profile" }), fs.realpathSync(f.source));
+});
+
+test("fork rejects an implicit session transcript swapped to a parent symlink between resolution and snapshot", t => {
+  const f = sessionFixture(t), parent = path.join(path.dirname(f.source), "parent-session.jsonl");
+  fs.writeFileSync(parent, JSON.stringify({ type: "user", message: { content: "Only the parent conversation." } }) + "\n");
+  const resolved = resolveClaudeSessionPath(f.repo, { sessionId: "fork-contract" }, f.env);
+  fs.unlinkSync(resolved);
+  fs.symlinkSync(parent, resolved);
+  assert.throws(() => snapshotClaudeSession(f.repo, resolved, f.env, { sessionId: "fork-contract", explicitSource: false }), /must be named fork-contract.jsonl/);
+  assert.deepEqual(fs.readdirSync(f.projects), ["-repo"], "no transcript was staged");
+});
+
+test("session snapshots refuse a leaf replaced after validation before reading any content", t => {
+  const f = sessionFixture(t), source = fs.realpathSync(f.source), outside = path.join(f.dir, "outside.jsonl");
+  const open = fs.openSync, read = fs.readSync;
+  fs.writeFileSync(outside, "OUTSIDE_CONTENT");
+  for (const replacement of ["symlink", "regular"]) {
+    let swapped = false, reads = 0;
+    t.mock.method(fs, "readSync", (...args) => { reads++; return read(...args); });
+    t.mock.method(fs, "openSync", (file, ...args) => {
+      if (file === source && !swapped) {
+        swapped = true;
+        fs.renameSync(source, `${source}.validated`);
+        if (replacement === "symlink") fs.symlinkSync(outside, source);
+        else fs.copyFileSync(outside, source);
+      }
+      return open(file, ...args);
+    });
+    try {
+      assert.throws(() => snapshotClaudeSession(f.repo, source, f.env), replacement === "symlink" ? { code: "ELOOP" } : /changed after validation/);
+      assert.equal(swapped, true);
+      assert.equal(reads, 0);
+      assert.deepEqual(fs.readdirSync(f.projects), ["-repo"]);
+    } finally {
+      t.mock.restoreAll();
+      fs.unlinkSync(source); fs.renameSync(`${source}.validated`, source);
+    }
+  }
+  assert.equal(fs.readFileSync(outside, "utf8"), "OUTSIDE_CONTENT");
+});
+
+test("fork filters thinking from structured auxiliary tool results before sizing", () => {
+  for (const data of ["opaque", "X".repeat(20000)]) {
+    const blocks = [{ type: "thinking", thinking: "private" }, { type: "redacted_thinking", data }, { type: "text", text: "keep" }];
+    const call = { type: "assistant", uuid: "call", message: { content: [{ type: "tool_use", id: "id", name: "test", input: {} }] } };
+    const primary = { type: "tool_result", tool_use_id: "id", content: blocks };
+    for (const [aux, filtered] of [[blocks, blocks.slice(-1)], [{ result: { content: blocks } }, { result: { content: blocks.slice(-1) } }]]) {
+      const result = { type: "user", parentUuid: "call", message: { content: [primary] }, toolUseResult: aux };
+      const slice = sliceClaudeTranscript([call, result].map(x => JSON.stringify(x)));
+      const retained = JSON.parse(slice.lines[1]);
+      assert.deepEqual(retained.toolUseResult, filtered);
+      assert.deepEqual(retained.message.content[0].content, blocks.slice(-1));
+      assert.equal(slice.meta.trimmedToolResults, 0);
+    }
+  }
 });

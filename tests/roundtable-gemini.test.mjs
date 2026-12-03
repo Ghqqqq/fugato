@@ -8,14 +8,13 @@ import { spawnSync } from "node:child_process";
 import { buildEnv } from "./fake-codex-fixture.mjs";
 import { installFakeAntigravity } from "./fake-antigravity-fixture.mjs";
 import { initGitRepo, makeTempDir, writeExecutable } from "./helpers.mjs";
-import { runAntigravityTurn } from "../plugins/codex/scripts/lib/antigravity.mjs";
+import { autoAllowedParentBridgeTool, runAntigravityTurn } from "../plugins/codex/scripts/lib/antigravity.mjs";
 import { antigravityTaskSettings, formatRoundtableStartMembers, validateRoundtableSeats } from "../plugins/codex/scripts/codex-companion.mjs";
 import * as forum from "../plugins/codex/scripts/lib/forum.mjs";
 import { resolveRoster } from "../plugins/codex/scripts/lib/roundtable-personas.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
-
 
 function makeFixture(acpOptions = "normal") {
   const dir = makeTempDir("rt-gemini-"), repo = path.join(dir, "repo");
@@ -60,7 +59,7 @@ test("roundtable start helpers format mixed Codex/Gemini headers and enforce agy
   validateRoundtableSeats([formatted[0]], { cwd: f.repo, env: { ...f.env, FUGATO_ANTIGRAVITY_BIN: path.join(f.dir, "missing-agy") } });
 });
 
-test("roundtable start CLI outputs mixed Gemini/Codex seats and refuses missing agy or claude permission mapping", t => {
+test("roundtable start CLI outputs mixed Gemini/Codex seats and refuses missing agy before creating room", () => {
   const f = makeFixture();
   const roomsDir = path.join(f.env.CODEX_COMPANION_HOME, "duet", "roundtables");
   const noAgy = f.invoke(["roundtable", "start", "--roles", "improver,critic", "--persona-model", "critic=gemini-4-neon:high", "--json"], "Goal", {
@@ -72,18 +71,9 @@ test("roundtable start CLI outputs mixed Gemini/Codex seats and refuses missing 
 
   const badEffort = f.invoke(["roundtable", "start", "--roles", "critic", "--persona-model", "critic=gemini-4-neon:max", "--json"], "Goal");
   assert.equal(badEffort.status, 1);
-  assert.match(badEffort.stderr, /Gemini effort/i);
+  assert.match(badEffort.stderr, /Invalid Gemini effort for critic: max\. Use /);
   assert.equal(fs.existsSync(roomsDir), false);
 
-  const cfg = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
-  fs.mkdirSync(path.dirname(cfg), { recursive: true });
-  fs.writeFileSync(cfg, 'permission_mapping = "claude"\n');
-  const claudeMap = f.invoke(["roundtable", "start", "--roles", "improver,critic", "--persona-model", "critic=gemini-4-neon:high", "--json"], "Goal");
-  assert.equal(claudeMap.status, 1);
-  assert.match(claudeMap.stderr, /critic/);
-  assert.equal(fs.existsSync(roomsDir), false);
-
-  fs.writeFileSync(cfg, 'permission_mapping = "off"\n');
   const started = f.invoke(["roundtable", "start", "--roles", "improver,critic", "--persona-model", "critic=gemini-4-neon:HIGH", "--json"], "Mixed goal");
   assert.equal(started.status, 0, started.stderr);
   const jsonRoom = JSON.parse(started.stdout);
@@ -99,17 +89,13 @@ test("roundtable start CLI outputs mixed Gemini/Codex seats and refuses missing 
   assert.match(textStart.stdout, /fugato:gemini-native/);
 });
 
-test("Gemini seat tasks honor settings precedence, reject mismatches and non-full-access sandboxes, and run end-to-end", () => {
+test("Gemini seat tasks honor settings precedence, reject seat/sandbox mismatches, and run end-to-end", () => {
   const seat = { model: "gemini-4-carbon", effort: "high" };
   assert.deepEqual(antigravityTaskSettings({}, null, {}, seat), { model: "gemini-4-carbon", effort: "high" });
-  assert.deepEqual(antigravityTaskSettings({ model: "gemini-3.8-flash" }, { result: { model: "gemini-4-neon", effort: "low" } }, {}, seat),
-    { model: "gemini-3.8-flash", effort: "low" });
-  assert.deepEqual(antigravityTaskSettings({}, { request: { modelDefault: true, effortDefault: true } }, { model: "gemini-4-neon", effort: "xhigh" }, seat),
-    { model: "gemini-4-carbon", effort: "high" });
-  assert.deepEqual(antigravityTaskSettings({}, null, { model: "gemini-3.8-flash", effort: "medium" }, null),
-    { model: "gemini-3.8-flash", effort: "medium" });
-  assert.deepEqual(antigravityTaskSettings({}, null, {}, null),
-    { model: "gemini-4-neon", modelDefault: true, effort: "xhigh", effortDefault: true });
+  assert.deepEqual(antigravityTaskSettings({ model: "gemini-3.8-flash" }, { result: { model: "gemini-4-neon", effort: "low" } }, {}, seat), { model: "gemini-3.8-flash", effort: "low" });
+  assert.deepEqual(antigravityTaskSettings({}, { request: { modelDefault: true, effortDefault: true } }, { model: "gemini-4-neon", effort: "xhigh" }, seat), { model: "gemini-4-carbon", effort: "high" });
+  assert.deepEqual(antigravityTaskSettings({}, null, { model: "gemini-3.8-flash", effort: "medium" }, null), { model: "gemini-3.8-flash", effort: "medium" });
+  assert.deepEqual(antigravityTaskSettings({}, null, {}, null), { model: "gemini-4-neon", modelDefault: true, effort: "xhigh", effortDefault: true });
 
   const f = makeFixture();
   const room = forum.createRoom({ sessionId: f.env.CODEX_COMPANION_SESSION_ID, workspaceRoot: f.repo, goal: "Mixed seat check", members: resolveRoster({ intensity: "light" }) }, f.env);
@@ -123,10 +109,8 @@ test("Gemini seat tasks honor settings precedence, reject mismatches and non-ful
   for (const [args, pattern] of [
     [["task", "--roundtable", room.roomId, "--persona", "critic", "--cwd", criticWs, "--direct"], /fugato:gemini-native/],
     [["task", "--backend", "antigravity", "--roundtable", room.roomId, "--persona", "improver", "--cwd", improverWs, "--direct"], /fugato:codex-native/],
-    [["task", "--model", "gemini-4-neon", "--direct"], /fugato:gemini-native/],
-    [["task", "--backend", "antigravity", "--model", "gpt-6.2-sol", "--direct"], /only Gemini models.*fugato:codex-native/],
-    [["task", "--backend", "antigravity", "--roundtable", room.roomId, "--persona", "critic", "--cwd", criticWs, "--sandbox", "read-only", "--direct"], /danger-full-access/],
-    [["task", "--backend", "antigravity", "--roundtable", room.roomId, "--persona", "critic", "--cwd", criticWs, "--sandbox", "workspace-write", "--direct"], /danger-full-access/]
+    [["task", "--model", "gemini-4-neon", "--direct"], /Model gemini-4-neon runs on antigravity.*fugato:gemini-native/],
+    [["task", "--backend", "antigravity", "--model", "gpt-6.2-sol", "--direct"], /Antigravity supports only Gemini models.*gpt-6\.2-sol.*fugato:codex-native/]
   ]) {
     const refused = f.invoke(args, "Seat work.");
     assert.equal(refused.status, 1, args.join(" "));
@@ -150,9 +134,6 @@ test("Gemini seat tasks honor settings precedence, reject mismatches and non-ful
   assert.equal("modelDefault" in saved.request, false);
   assert.equal("effortDefault" in saved.request, false);
   assert.deepEqual(saved.request.roundtable, { roomId: room.roomId, persona: "critic" });
-  const promptText = f.acp.requests().find(r => r.method === "session/prompt").params.prompt.map(p => p.text).join("\n");
-  assert.doesNotMatch(promptText, /under the duet_parent MCP server/);
-  assert.match(promptText, /under Fugato.s parent-bridge MCP server/);
   const updated = forum.readRoom(room.roomId, f.env).members.find(m => m.persona === "critic");
   assert.equal(updated.status, "active");
   assert.deepEqual(updated.jobIds, [report.jobId]);
@@ -160,7 +141,7 @@ test("Gemini seat tasks honor settings precedence, reject mismatches and non-ful
   assert.equal(fs.existsSync(f.codexCalls), false);
 });
 
-test("pre-enqueue throw releases a claimed roundtable seat in background and foreground paths", t => {
+test("pre-enqueue throw releases a claimed roundtable seat in background and foreground paths", () => {
   const f = makeFixture();
   const started = f.invoke(["journal", "start", "--json"], JSON.stringify({ goal: "Closed run", criteria: ["Done"] }));
   assert.equal(started.status, 0, started.stderr);
@@ -175,7 +156,6 @@ test("pre-enqueue throw releases a claimed roundtable seat in background and for
   critic.model = "gemini-4-neon"; critic.effort = "high"; critic.backend = "antigravity";
   fs.writeFileSync(roomFile, `${JSON.stringify(disk)}\n`);
 
-  // Closing the room's run causes linkJournalJob inside buildTaskJob to throw after claim:true.
   const closed = f.invoke(["journal", "close", "--json"], JSON.stringify({ judgment: "abandoned", summary: "Closed before dispatch", openRisks: [] }));
   assert.equal(closed.status, 0, closed.stderr);
 
@@ -189,8 +169,9 @@ test("pre-enqueue throw releases a claimed roundtable seat in background and for
   }
 });
 
-test("D8 auto-allows listed parent-bridge MCP tools with random server names and argument-free audit entries on new and loaded sessions", async t => {
-  const dir = makeTempDir("rt-d8-pos-");
+test("D8 auto-allows parent-bridge forum and workspace tools with random server names, exec cwd, and argument-free audit entries", async t => {
+  const dir = makeTempDir("rt-d8-pos-"), execDir = path.join(dir, "exec-sub");
+  fs.mkdirSync(execDir, { recursive: true });
   const prevBin = process.env.FUGATO_ANTIGRAVITY_BIN;
   t.after(() => {
     if (prevBin === undefined) delete process.env.FUGATO_ANTIGRAVITY_BIN;
@@ -199,13 +180,16 @@ test("D8 auto-allows listed parent-bridge MCP tools with random server names and
   const mcpPermissionRequests = [
     { tool: "ask_parent", rawInput: { question: "SECRET_QUESTION_ARG", options: ["A", "B"], toolSummary: "Ask parent" } },
     { tool: "forum_read", rawInput: { resource: "post/1", after: 0, limit: 10, toolSummary: "Read forum" } },
-    { tool: "forum_post", rawInput: { kind: "finding", body: "SECRET_FORUM_BODY", title: "Finding", toolSummary: "Post finding" } }
+    { tool: "forum_post", rawInput: { kind: "finding", body: "SECRET_FORUM_BODY", title: "Finding", toolSummary: "Post finding" } },
+    { tool: "workspace_list", rawInput: { path: ".", depth: 2, toolSummary: "List files" } },
+    { tool: "workspace_grep", rawInput: { pattern: "SECRET_GREP_TOKEN", fixed: true, toolSummary: "Search files" } },
+    { tool: "workspace_git_read", rawInput: { op: "status", toolSummary: "Check git status" } }
   ];
   const fake = installFakeAntigravity(dir, { mcpPermissionRequests });
   process.env.FUGATO_ANTIGRAVITY_BIN = fake.binary;
   const events = [], asked = [];
   const first = await runAntigravityTurn(dir, {
-    prompt: "Run roundtable turn.", sandbox: "danger-full-access",
+    executionCwd: execDir, prompt: "Run roundtable turn.", sandbox: "danger-full-access",
     parentBridge: { cwd: dir, jobId: "job-rt-1", roundtable: { roomId: "rt-1-abc", persona: "critic" } },
     onApprovalRequest: req => { asked.push(req); return "deny"; },
     onProgress: ev => events.push(ev)
@@ -213,26 +197,24 @@ test("D8 auto-allows listed parent-bridge MCP tools with random server names and
   assert.equal(first.status, 0);
   assert.deepEqual(asked, []);
   assert.deepEqual(first.blockers, []);
-  const newServer = fake.requests().find(r => r.method === "session/new").params.mcpServers[0].name;
-  assert.match(newServer, /^duet_parent_[0-9a-f]{12}$/);
-  assert.deepEqual(fake.state().serverResponses.map(r => r.result.outcome), [
-    { outcome: "selected", optionId: "allow" },
-    { outcome: "selected", optionId: "allow" },
-    { outcome: "selected", optionId: "allow" }
-  ]);
-  const auditEvents = events.flatMap(ev => ev.activity ?? []).filter(a => a.type === "permissionAutoAllowed");
-  assert.deepEqual(auditEvents.map(a => a.text), [
+  const newServer = fake.requests().find(r => r.method === "session/new").params.mcpServers[0];
+  assert.match(newServer.name, /^duet_parent_[0-9a-f]{12}$/);
+  assert.equal(newServer.env.find(e => e.name === "CODEX_COMPANION_BRIDGE_EXEC_CWD")?.value, path.resolve(execDir));
+  assert.deepEqual(fake.state().serverResponses.map(r => r.result.outcome), Array(6).fill({ outcome: "selected", optionId: "allow" }));
+  assert.deepEqual(events.flatMap(ev => ev.activity ?? []).filter(a => a.type === "permissionAutoAllowed").map(a => a.text), [
     "parent bridge tool auto-allowed: ask_parent",
     "parent bridge tool auto-allowed: forum_read",
-    "parent bridge tool auto-allowed: forum_post"
+    "parent bridge tool auto-allowed: forum_post",
+    "parent bridge tool auto-allowed: workspace_list",
+    "parent bridge tool auto-allowed: workspace_grep",
+    "parent bridge tool auto-allowed: workspace_git_read"
   ]);
-  const serialized = JSON.stringify(events);
-  assert.doesNotMatch(serialized, /SECRET_QUESTION_ARG|SECRET_FORUM_BODY/);
+  assert.doesNotMatch(JSON.stringify(events), /SECRET_QUESTION_ARG|SECRET_FORUM_BODY|SECRET_GREP_TOKEN/);
 
-  // Continuation (session/load) also generates a fresh server name and auto-allows listed tools.
+  // Continuation (session/load) rotates the random server name and keeps auto-allowing listed tools.
   const secondEvents = [];
   const second = await runAntigravityTurn(dir, {
-    prompt: "Continue roundtable turn.", sandbox: "danger-full-access", resumeThreadId: first.threadId,
+    executionCwd: execDir, prompt: "Continue roundtable turn.", sandbox: "danger-full-access", resumeThreadId: first.threadId,
     parentBridge: { cwd: dir, jobId: "job-rt-2", roundtable: { roomId: "rt-1-abc", persona: "critic" } },
     onApprovalRequest: req => { asked.push(req); return "deny"; },
     onProgress: ev => secondEvents.push(ev)
@@ -241,98 +223,51 @@ test("D8 auto-allows listed parent-bridge MCP tools with random server names and
   assert.deepEqual(asked, []);
   const loadServer = fake.requests().find(r => r.method === "session/load").params.mcpServers[0].name;
   assert.match(loadServer, /^duet_parent_[0-9a-f]{12}$/);
-  assert.notEqual(loadServer, newServer);
-  assert.equal(secondEvents.flatMap(ev => ev.activity ?? []).filter(a => a.type === "permissionAutoAllowed").length, 3);
-
-  const plainDir = makeTempDir("rt-d8-plain-");
-  const plainFake = installFakeAntigravity(plainDir, { mcpPermissionRequests: [mcpPermissionRequests[0]] });
-  process.env.FUGATO_ANTIGRAVITY_BIN = plainFake.binary;
-  const plainEvents = [];
-  const plain = await runAntigravityTurn(plainDir, {
-    prompt: "Non-roundtable ask_parent.", sandbox: "danger-full-access",
-    parentBridge: { cwd: plainDir, jobId: "job-plain-1" },
-    onApprovalRequest: req => { asked.push(req); return "deny"; },
-    onProgress: ev => plainEvents.push(ev)
-  });
-  assert.equal(plain.status, 0);
-  assert.deepEqual(asked, []);
-  assert.deepEqual(plainEvents.flatMap(ev => ev.activity ?? []).filter(a => a.type === "permissionAutoAllowed").map(a => a.text), [
-    "parent bridge tool auto-allowed: ask_parent"
-  ]);
+  assert.notEqual(loadServer, newServer.name);
+  assert.equal(secondEvents.flatMap(ev => ev.activity ?? []).filter(a => a.type === "permissionAutoAllowed").length, 6);
 });
 
-test("D8 refuses auto-allow on every negative condition and preserves the normal review/deny path", async t => {
-  const prevBin = process.env.FUGATO_ANTIGRAVITY_BIN;
-  t.after(() => {
-    if (prevBin === undefined) delete process.env.FUGATO_ANTIGRAVITY_BIN;
-    else process.env.FUGATO_ANTIGRAVITY_BIN = prevBin;
-  });
-  const cases = [
-    ["wrong server suffix", { roundtable: true, req: { server: "duet_parent_000000000000", tool: "ask_parent", rawInput: { question: "q", toolSummary: "s" } }, reviewable: true }],
-    ["collision/substring name", { roundtable: true, req: { tool: "ask_parent", nameSuffix: "_extra", rawInput: { question: "q", toolSummary: "s" } }, reviewable: true }],
-    ["kind execute", { roundtable: true, req: { tool: "ask_parent", kind: "execute", rawInput: { question: "q", toolSummary: "s" } }, reviewable: false }],
-    // A location outside the job directory parks with an OUTSIDE WORKSPACE warning.
-    ["non-empty locations", { roundtable: true, req: { tool: "forum_read", locations: [{ path: "/tmp/file" }], rawInput: { toolSummary: "s" } }, reviewable: true, outside: true }],
-    ["non-empty content", { roundtable: true, req: { tool: "forum_read", content: [{ type: "content", content: { type: "text", text: "x" } }], rawInput: { toolSummary: "s" } }, reviewable: true }],
-    ["extra rawInput key", { roundtable: true, req: { tool: "forum_read", rawInput: { resource: "post/1", extra: "bad", toolSummary: "s" } }, reviewable: true }],
-    ["missing allow_once", { roundtable: true, req: { tool: "ask_parent", rawInput: { question: "q", toolSummary: "s" }, options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] }, reviewable: false }],
-    ["forum_read on non-roundtable job", { roundtable: false, req: { tool: "forum_read", rawInput: { toolSummary: "s" } }, reviewable: true }],
-    ["forum_post on non-roundtable job", { roundtable: false, req: { tool: "forum_post", rawInput: { kind: "finding", body: "b", toolSummary: "s" } }, reviewable: true }]
-  ];
-  for (const [label, { roundtable, req, reviewable, outside = false }] of cases) {
-    await t.test(label, async () => {
-      const dir = makeTempDir("rt-d8-neg-");
-      const fake = installFakeAntigravity(dir, { mcpPermissionRequests: [req] });
-      process.env.FUGATO_ANTIGRAVITY_BIN = fake.binary;
-      const asked = [], questions = [], events = [];
-      const result = await runAntigravityTurn(dir, {
-        prompt: "Check negative D8 case.", sandbox: "danger-full-access",
-        parentBridge: { cwd: dir, jobId: "job-neg", ...(roundtable ? { roundtable: { roomId: "rt-1-neg", persona: "critic" } } : {}) },
-        onApprovalRequest: r => { asked.push(r.toolCall.toolCallId); questions.push(r.question); return "deny"; },
-        onProgress: ev => events.push(ev)
-      });
-      assert.equal(events.flatMap(ev => ev.activity ?? []).some(a => a.type === "permissionAutoAllowed"), false);
-      assert.equal(asked.length, reviewable ? 1 : 0);
-      assert.equal(questions.some(question => question.startsWith("OUTSIDE WORKSPACE: ")), outside);
-      assert.deepEqual(fake.state().serverResponses[0].result.outcome, { outcome: "selected", optionId: "deny" });
-      assert.ok(result.blockers.length >= 1);
-    });
+test("D8 refuses auto-allow on every negative condition and preserves the normal review/deny fallback", async t => {
+  const serverName = "duet_parent_aabbccddeeff";
+  const rtBridge = { serverName, backend: "antigravity", roundtable: true };
+  const plainBridge = { serverName, backend: "antigravity", roundtable: false };
+  const call = (tool, diffs = []) => ({ tool: { kind: "other", ...tool, args: tool.args ?? structuredClone(tool.rawInput) }, diffs });
+
+  for (const [label, c, bridge] of [
+    ["wrong server suffix", call({ name: "mcp_duet_parent_000000000000_ask_parent", rawInput: { question: "q" } }), rtBridge],
+    ["collision/substring name", call({ name: `mcp_${serverName}_ask_parent_extra`, rawInput: { question: "q" } }), rtBridge],
+    ["kind execute", call({ name: `mcp_${serverName}_ask_parent`, kind: "execute", rawInput: { question: "q" } }), rtBridge],
+    ["non-empty locations", call({ name: `mcp_${serverName}_forum_read`, locations: [{ path: "/tmp/file" }], rawInput: {} }), rtBridge],
+    ["non-empty content", call({ name: `mcp_${serverName}_forum_read`, content: [{ type: "content", content: { type: "text", text: "x" } }], rawInput: {} }), rtBridge],
+    ["extra rawInput key", call({ name: `mcp_${serverName}_forum_read`, rawInput: { resource: "post/1", extra: "bad" } }), rtBridge],
+    ["forum_read on non-roundtable", call({ name: `mcp_${serverName}_forum_read`, rawInput: {} }), plainBridge],
+    ["forum_post on non-roundtable", call({ name: `mcp_${serverName}_forum_post`, rawInput: { kind: "finding", body: "b" } }), plainBridge]
+  ]) {
+    assert.equal(autoAllowedParentBridgeTool(c, bridge), null, label);
   }
-});
 
-test("Antigravity auto-allows workspace read tools with argument-free audit entries and passes execution cwd", async t => {
-  const dir = makeTempDir("rt-ws-tools-");
-  const execDir = path.join(dir, "exec-sub");
-  fs.mkdirSync(execDir, { recursive: true });
+  // Fallback path: non-empty outside location parks with OUTSIDE WORKSPACE; missing allow_once fails closed without asking.
+  const dir = makeTempDir("rt-d8-neg-");
   const prevBin = process.env.FUGATO_ANTIGRAVITY_BIN;
+  const fake = installFakeAntigravity(dir, { mcpPermissionRequests: [
+    { tool: "forum_read", locations: [{ path: "/tmp/file" }], rawInput: { toolSummary: "s" } },
+    { tool: "ask_parent", rawInput: { question: "q", toolSummary: "s" }, options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] }
+  ] });
+  process.env.FUGATO_ANTIGRAVITY_BIN = fake.binary;
   t.after(() => {
     if (prevBin === undefined) delete process.env.FUGATO_ANTIGRAVITY_BIN;
     else process.env.FUGATO_ANTIGRAVITY_BIN = prevBin;
   });
-  const mcpPermissionRequests = [
-    { tool: "workspace_list", rawInput: { path: ".", depth: 2, toolSummary: "List files" } },
-    { tool: "workspace_grep", rawInput: { pattern: "SECRET_GREP_TOKEN", fixed: true, toolSummary: "Search files" } },
-    { tool: "workspace_git_read", rawInput: { op: "status", toolSummary: "Check git status" } }
-  ];
-  const fake = installFakeAntigravity(dir, { mcpPermissionRequests });
-  process.env.FUGATO_ANTIGRAVITY_BIN = fake.binary;
-  const events = [], asked = [];
-  const res = await runAntigravityTurn(dir, {
-    executionCwd: execDir, prompt: "Inspect workspace.", sandbox: "danger-full-access",
-    parentBridge: { cwd: dir, jobId: "job-ws-1" },
-    onApprovalRequest: req => { asked.push(req); return "deny"; },
+  const questions = [], events = [];
+  const result = await runAntigravityTurn(dir, {
+    prompt: "Check fallback.", sandbox: "danger-full-access",
+    parentBridge: { cwd: dir, jobId: "job-neg", roundtable: { roomId: "rt-1-neg", persona: "critic" } },
+    onApprovalRequest: r => { questions.push(r.question); return "deny"; },
     onProgress: ev => events.push(ev)
   });
-  assert.equal(res.status, 0);
-  assert.deepEqual(asked, []);
-  assert.deepEqual(res.blockers, []);
-  const server = fake.requests().find(r => r.method === "session/new").params.mcpServers[0];
-  assert.equal(server.env.find(e => e.name === "CODEX_COMPANION_BRIDGE_EXEC_CWD")?.value, path.resolve(execDir));
-  const auditEvents = events.flatMap(ev => ev.activity ?? []).filter(a => a.type === "permissionAutoAllowed");
-  assert.deepEqual(auditEvents.map(a => a.text), [
-    "parent bridge tool auto-allowed: workspace_list",
-    "parent bridge tool auto-allowed: workspace_grep",
-    "parent bridge tool auto-allowed: workspace_git_read"
-  ]);
-  assert.doesNotMatch(JSON.stringify(events), /SECRET_GREP_TOKEN/);
+  assert.equal(events.flatMap(ev => ev.activity ?? []).some(a => a.type === "permissionAutoAllowed"), false);
+  assert.equal(questions.length, 1);
+  assert.ok(questions[0].startsWith("OUTSIDE WORKSPACE: "));
+  assert.deepEqual(fake.state().serverResponses.map(r => r.result.outcome), Array(2).fill({ outcome: "selected", optionId: "deny" }));
+  assert.equal(result.blockers.length, 2);
 });

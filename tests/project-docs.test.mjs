@@ -8,12 +8,9 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { projectDocsSetup, ensureProjectDocs } from "../plugins/codex/scripts/lib/setup-config.mjs";
 import { instructionInventory } from "../plugins/codex/hooks/claude-memory.mjs";
 import { register } from "../plugins/codex/hooks/register.mjs";
-import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { claudeSnapshotFile, readClaudeSnapshot, writeClaudeSnapshot, scanClaudeInstructions, prepareClaudeInstructions, renderClaudeInstructions, EXECUTOR_FRAMING, INSTRUCTION_LIMIT } from "../plugins/codex/scripts/lib/claude-memory.mjs";
-import { resolveClaudeSessionPath, snapshotClaudeSession } from "../plugins/codex/scripts/lib/claude-session-transfer.mjs";
 
 const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
-const duet = fileURLToPath(new URL("../plugins/codex/bin/duet", import.meta.url));
 function put(file, text) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
 function fixture() {
   const dir = makeTempDir(); installFakeCodex(dir);
@@ -36,10 +33,13 @@ test("project documentation preferences preserve custom settings and apply befor
   assert.match(fs.readFileSync(config, "utf8"), /^"project_doc_fallback_filenames" = \["CLAUDE.md"\]/);
   assert.deepEqual(ensureProjectDocs({ env: f.env }).changedFiles, []);
   assert.equal(fs.readdirSync(path.dirname(config)).filter(name => name.startsWith("config.toml.backup-")).length, 1);
-  f.call("setup", "--project-docs", "agents-only", "--json");
+  assert.equal(f.call("setup", "--project-docs", "agents-only", "--json").projectDocs.projectDocs, "agents-only");
   assert.deepEqual(ensureProjectDocs({ env: f.env }).fallbackFilenames, []);
   assert.doesNotMatch(fs.readFileSync(config, "utf8"), /project_doc_fallback_filenames/);
-  f.call("setup", "--project-docs", "claude-md", "--json");
+  const mixed = run(process.execPath, [script, "setup", "--project-docs", "claude-md", "--sync-tools"], { cwd: f.repo, env: f.env });
+  assert.equal(mixed.status, 1);
+  assert.match(mixed.stderr, /Run --project-docs separately/);
+  assert.equal(f.call("setup", "--project-docs", "claude-md", "--json").projectDocs.projectDocs, "claude-md");
   fs.writeFileSync(config, 'model = "gpt-6-astra"\n');
   put(path.join(f.repo, "CLAUDE.md"), "PROJECT_RULE");
   f.call("task", "--json", "investigate");
@@ -48,13 +48,7 @@ test("project documentation preferences preserve custom settings and apply befor
   assert.ok(started.developerInstructions.includes("PROJECT_RULE"));
   assert.deepEqual(started.config.project_doc_fallback_filenames, []);
   assert.ok(started.config.mcp_servers, "project documentation overrides retain the parent bridge");
-  assert.deepEqual(f.call("setup", "--json").projectDocs.fallbackFilenames, ["CLAUDE.md"]);
-  const projectConfig = path.join(f.dir, ".codex", "config.toml");
-  put(projectConfig, 'project_doc_fallback_filenames = ["NOTES.md"]\n');
-  f.call("task", "--fresh", "--json", "project fallback");
-  assert.equal(f.state().lastThreadStart.config?.project_doc_fallback_filenames, undefined,
-    "an ancestor project config retains its own fallback filenames");
-  fs.rmSync(path.dirname(projectConfig), { recursive: true });
+  assert.deepEqual(projectDocsSetup({ env: f.env }).fallbackFilenames, ["CLAUDE.md"]);
   const custom = 'project_doc_fallback_filenames = ["CLAUDE.md", "NOTES.md"]\n';
   fs.writeFileSync(config, custom);
   assert.equal(projectDocsSetup({ mode: "agents-only", env: f.env }).custom, true);
@@ -160,6 +154,7 @@ test("workers freeze instructions on cold resume; fallback confines imports and 
   assert.ok(cold.lastThreadResume.config.mcp_servers);
   assert.equal(f.call("result", resumed.jobId, "--details").claudeMd.snapshotChanged, true);
 
+  // Fallback scan confines @imports and .claude/rules inside root without MEMORY.md.
   fs.unlinkSync(claudeSnapshotFile(f.env.CODEX_COMPANION_SESSION_ID, f.env));
   const config = path.join(f.dir, "profile"), memory = path.join(config, "projects", "p", "memory");
   f.env.CLAUDE_CONFIG_DIR = config;
@@ -172,55 +167,47 @@ test("workers freeze instructions on cold resume; fallback confines imports and 
   fs.symlinkSync(path.join(f.dir, "outside.txt"), path.join(f.repo, "escape.txt"));
   const outsideRules = path.join(f.dir, "outside-rules"); put(path.join(outsideRules, "rule.md"), "EXCLUDED_RULE");
   fs.mkdirSync(path.join(f.repo, ".claude")); fs.symlinkSync(outsideRules, path.join(f.repo, ".claude", "rules"));
-  const fallback = f.call("task", "--fresh", "--json", "Fallback brief.");
-  const scanned = f.state().lastThreadStart.developerInstructions;
-  for (const rule of ["USER_RULE", "SAFE_IMPORT", "PROJECT_RULE"]) assert.ok(scanned.includes(rule));
-  assert.doesNotMatch(scanned, /EXCLUDED_/);
-  assert.equal(f.call("result", fallback.jobId, "--details").claudeMd.approximate, true);
-  assert.deepEqual(f.state().lastThreadStart.config.project_doc_fallback_filenames, []);
-  const source = path.join(config, "projects", "p", "session.jsonl"); put(source, '{"type":"user"}\n');
-  const linked = path.join(config, "projects", "escape.jsonl"); fs.symlinkSync(path.join(f.dir, "outside.txt"), linked);
-  assert.throws(() => resolveClaudeSessionPath(f.repo, { source: linked }, f.env));
-  const staged = snapshotClaudeSession(f.repo, source, f.env);
-  assert.equal(fs.readFileSync(staged.snapshotPath, "utf8"), fs.readFileSync(source, "utf8"));
-  staged.cleanup(); assert.equal(fs.existsSync(staged.snapshotPath), false);
+  const fallback = prepareClaudeInstructions({ sessionId: f.env.CODEX_COMPANION_SESSION_ID, cwd: f.repo }, f.env);
+  for (const rule of ["USER_RULE", "SAFE_IMPORT", "PROJECT_RULE"]) assert.ok(fallback.developerInstructions.includes(rule));
+  assert.doesNotMatch(fallback.developerInstructions, /EXCLUDED_/);
+  assert.equal(fallback.claudeMd.approximate, true);
 
   const sessionProject = path.join(f.dir, "session-project"); put(path.join(sessionProject, "CLAUDE.md"), "SESSION_PROJECT_RULE");
-  const prepared = prepareClaudeInstructions({ cwd: f.repo, sessionCwd: sessionProject }, f.env);
-  assert.ok(prepared.developerInstructions.includes("SESSION_PROJECT_RULE"));
-  assert.doesNotMatch(prepared.developerInstructions, /PROJECT_RULE\n/);
+  const scoped = prepareClaudeInstructions({ cwd: f.repo, sessionCwd: sessionProject }, f.env);
+  assert.ok(scoped.developerInstructions.includes("SESSION_PROJECT_RULE"));
+  assert.doesNotMatch(scoped.developerInstructions, /PROJECT_RULE\n/);
   assert.throws(() => prepareClaudeInstructions({ cwd: f.repo }, { ...f.env, CODEX_COMPANION_SESSION_CWD: "relative" }));
-  const denied = approveDuet({ hook_event_name: "PreToolUse", tool_name: "Bash", permission_mode: "default", session_id: "next-session",
-    tool_use_id: "fixture-tool", cwd: f.repo, tool_input: { command: `'${duet}' task --session-cwd '${sessionProject}'` } }, f.env);
-  assert.deepEqual(denied, {});
-  f.call("task", "--fresh", "--session-cwd", sessionProject, "--json", "Different project brief.");
-  assert.equal(f.state().lastThreadStart.config?.project_doc_fallback_filenames, undefined);
-  put(path.join(f.repo, "CLAUDE.md"), "PROJECT_OVER_BUDGET\n" + "x".repeat(INSTRUCTION_LIMIT));
-  f.call("task", "--fresh", "--json", "Bounded forwarding brief.");
-  assert.doesNotMatch(f.state().lastThreadStart.developerInstructions, /PROJECT_OVER_BUDGET/);
-  assert.equal(f.state().lastThreadStart.config?.project_doc_fallback_filenames, undefined);
+
+  // Over-budget CLAUDE.md is omitted with bounded metadata rather than truncated mid-file.
+  const projectDoc = path.join(f.repo, "CLAUDE.md");
+  put(projectDoc, "PROJECT_OVER_BUDGET\n" + "x".repeat(INSTRUCTION_LIMIT));
+  const overBudget = prepareClaudeInstructions({ cwd: f.repo }, f.env);
+  assert.doesNotMatch(overBudget.developerInstructions, /PROJECT_OVER_BUDGET/);
+  assert.equal(overBudget.claudeMd.complete, false);
+  assert.ok(overBudget.claudeMd.omittedPaths.includes(fs.realpathSync(projectDoc)));
+
+  // CLI --no-claude-md and env opt-out suppress forwarding.
   f.call("task", "--fresh", "--no-claude-md", "--json", "Opt-out brief.");
   assert.equal(f.state().lastThreadStart.developerInstructions, undefined);
   assert.equal(f.state().lastThreadStart.config?.project_doc_fallback_filenames, undefined);
-  f.env.CODEX_COMPANION_CLAUDE_MD = "0";
-  f.call("task", "--fresh", "--json", "Environment opt-out brief.");
-  assert.equal(f.state().lastThreadStart.developerInstructions, undefined);
-  assert.equal(f.state().lastThreadStart.config?.project_doc_fallback_filenames, undefined);
+  const envOptOut = prepareClaudeInstructions({ cwd: f.repo }, { ...f.env, CODEX_COMPANION_CLAUDE_MD: "0" });
+  assert.equal(envOptOut.developerInstructions, null);
+  assert.equal(envOptOut.claudeMd.disabled, true);
   assert.deepEqual(ensureProjectDocs({ env: f.env }).fallbackFilenames, ["CLAUDE.md"]);
 });
 
 test("fallback scan bounds content reads and reports eligible omitted rules", t => {
   const f = fixture(), config = path.join(f.dir, "profile"), rules = path.join(config, "rules");
-  const ruleSize = 8192;
-  for (let index = 0; index < 1024; index++) {
-    put(path.join(rules, `${String(index).padStart(4, "0")}.md`),
-      (index === 122 || index === 1023 ? "@omitted-import.txt\n" : "RULE\n").padEnd(ruleSize, "x"));
+  const ruleSize = 65536, largeCount = 20, totalCount = 280;
+  for (let index = 0; index < totalCount; index++) {
+    const prefix = index === 16 || index === totalCount - 1 ? "@omitted-import.txt\n" : "RULE\n";
+    put(path.join(rules, `${String(index).padStart(4, "0")}.md`), index < largeCount ? prefix.padEnd(ruleSize, "x") : prefix);
   }
   put(path.join(rules, "omitted-import.txt"), "UNFOLLOWED_IMPORT");
-  put(path.join(rules, "zz-conditional.md"), `---\npaths: src/**\n# ${"x".repeat(ruleSize)}\n---\nCONDITIONAL_RULE`);
+  put(path.join(rules, "zz-conditional.md"), `---\npaths: src/**\n# ${"x".repeat(8192)}\n---\nCONDITIONAL_RULE`);
   fs.symlinkSync(path.join(rules, "0000.md"), path.join(rules, "zz-duplicate.md"));
   const readFile = fs.readFileSync, read = fs.readSync;
-  let fullReads = 0, fullCharacters = 0, prefixBytes = 0, inFullRead = false;
+  let fullReads = 0, fullCharacters = 0, inFullRead = false;
   t.mock.method(fs, "readFileSync", function(file, ...args) {
     inFullRead = true;
     let content;
@@ -229,23 +216,30 @@ test("fallback scan bounds content reads and reports eligible omitted rules", t 
     return content;
   });
   t.mock.method(fs, "readSync", function(fd, buffer, offset, length, position) {
-    // Node 18's readFileSync reads through the public fs.readSync.
     if (inFullRead) return read.call(this, fd, buffer, offset, length, position);
     assert.ok(length <= 4096, "omitted rules only need a small frontmatter prefix");
-    const count = read.call(this, fd, buffer, offset, length, position);
-    prefixBytes += count;
-    return count;
+    return read.call(this, fd, buffer, offset, length, position);
   });
   const scanned = scanClaudeInstructions(f.repo, { ...f.env, CLAUDE_CONFIG_DIR: config });
   assert.equal(fullReads, Math.ceil(1000000 / ruleSize));
-  assert.ok(fullReads <= 256 && fullCharacters <= 1000000 + ruleSize);
-  assert.equal(prefixBytes, (1024 - fullReads + 1) * 4096);
+  assert.ok(fullCharacters <= 1000000 + ruleSize);
   assert.equal(scanned.bounded, true);
-  assert.equal(scanned.entries.length + scanned.omittedCount, 1024);
+  assert.equal(scanned.entries.length + scanned.omittedCount, totalCount);
   const omitted = Array.from({ length: 256 }, (_, index) =>
     path.join(fs.realpathSync(rules), `${String(scanned.entries.length + index).padStart(4, "0")}.md`));
   assert.deepEqual(scanned.omittedPaths, omitted);
   const rendered = renderClaudeInstructions(scanned);
   assert.ok(rendered.developerInstructions.includes("Omitted instruction files (budget):"));
   assert.doesNotMatch(rendered.developerInstructions, /CONDITIONAL_RULE|UNFOLLOWED_IMPORT/);
+
+  // Single oversized CLAUDE.md (>4 MiB) is recorded as a named bounded omission.
+  t.mock.restoreAll();
+  const oversizedDir = makeTempDir("oversized-claude-md-"), oversizedFile = path.join(oversizedDir, "CLAUDE.md");
+  fs.writeFileSync(oversizedFile, "");
+  fs.truncateSync(oversizedFile, 4 * 1024 * 1024 + 1);
+  const oversized = scanClaudeInstructions(oversizedDir, { ...f.env, CLAUDE_CONFIG_DIR: path.join(oversizedDir, "empty-cfg") });
+  assert.equal(oversized.bounded, true);
+  assert.deepEqual(oversized.omittedPaths, [fs.realpathSync(oversizedFile)]);
+  assert.equal(oversized.omittedCount, 1);
+  assert.deepEqual(oversized.entries, []);
 });

@@ -13,10 +13,8 @@ import { skillInventory } from "../plugins/codex/hooks/claude-memory.mjs";
 import { buildTurnInput } from "../plugins/codex/scripts/lib/codex.mjs";
 import { contextSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 import { tryAcquireConcurrency, acquireConcurrency } from "../plugins/codex/scripts/lib/concurrency.mjs";
-import { spawnOwned } from "../plugins/codex/scripts/lib/process.mjs";
-import { once } from "node:events";
-
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { JobRuntime } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { readJobFile, resolveStateDir, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 
 const script = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
@@ -54,48 +52,40 @@ test("git context precedes the task, bounds changed paths and skips non-git/opt-
 });
 
 test("only declared agent skills cross over as supported items or bounded fallback text", t => {
-  const f = fixture(t), pluginRoot = path.join(f.root, "plugin");
+  const root = makeTempDir("duet-skills-"), repo = path.join(root, "repo"), pluginRoot = path.join(root, "plugin");
+  const env = { ...process.env, HOME: path.join(root, "home"), USERPROFILE: path.join(root, "home"), CLAUDE_CONFIG_DIR: path.join(root, "home", ".claude") };
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(repo);
   const file = path.join(pluginRoot, "skills", "review", "SKILL.md");
   put(path.join(pluginRoot, "agents", "codex-native.md"), "---\nname: codex-native\nskills:\n  - fugato:review\n---\nAgent.");
   put(file, "# Review\nFollow the review contract.");
-  const options = { agentType: "fugato:codex-native", pluginRoot, cwd: f.repo };
-  const fallback = prepareClaudeSkills(options, f.env);
+  put(path.join(env.HOME, ".claude", "skills", "private", "SKILL.md"), "PARENT_ONLY_SKILL");
+  const options = { agentType: "fugato:codex-native", pluginRoot, cwd: repo };
+  const fallback = prepareClaudeSkills(options, env);
   assert.match(fallback.text, /Follow the review contract/);
+  assert.doesNotMatch(fallback.text, /PARENT_ONLY_SKILL/);
   assert.deepEqual(fallback.skills, []);
-  const supported = prepareClaudeSkills({ ...options, skillItemsSupported: true }, f.env);
+  const supported = prepareClaudeSkills({ ...options, skillItemsSupported: true }, env);
   assert.equal(supported.text, "");
   assert.deepEqual(buildTurnInput("brief", supported.skills).at(-1), { type: "skill", name: "fugato:review", path: file });
-  assert.deepEqual(prepareClaudeSkills({ agentType: "unknown", pluginRoot, cwd: f.repo }, f.env), { text: "", skills: [] });
-  assert.deepEqual(prepareClaudeSkills({ ...options, skills: [] }, f.env), { text: "", skills: [] });
+  // Shipped worker declares no skills; parent ~/.claude/skills is never consulted.
+  assert.deepEqual(prepareClaudeSkills({ agentType: "fugato:codex-native", cwd: repo }, env), { text: "", skills: [] });
+  assert.deepEqual(prepareClaudeSkills({ agentType: "unknown", pluginRoot, cwd: repo }, env), { text: "", skills: [] });
+  assert.deepEqual(prepareClaudeSkills({ ...options, skills: [] }, env), { text: "", skills: [] });
   assert.deepEqual(skillInventory([{ name: "bad", text: "x".repeat(30001) }]), []);
   const many = Array.from({ length: 40 }, (_, i) => ({ name: `skill-${i}`, text: "x".repeat(4000) }));
-  assert.ok(prepareClaudeSkills({ skills: many }, f.env).text.length < 31000);
+  assert.ok(prepareClaudeSkills({ skills: many }, env).text.length < 31000);
   assert.equal(buildTurnInput("brief").length, 1);
-  for (const directory of ["scripts", "hooks", "bin", "prompts", "schemas", ".claude-plugin"]) {
-    const source = new URL(`../plugins/codex/${directory}`, import.meta.url);
-    if (fs.existsSync(source)) fs.cpSync(source, path.join(pluginRoot, directory), { recursive: true });
-  }
-  const known = run(process.execPath, [path.join(pluginRoot, "scripts", "codex-companion.mjs"), "task", "--agent-name", "Ada", "--json", "Known skill."], { cwd: f.repo, env: f.env });
-  assert.equal(known.status, 0, known.stderr + known.stdout);
-  assert.match(f.state().lastThreadStart.developerInstructions, /Follow the review contract/);
-  const first = f.state().lastThreadStart;
-  put(file, "# Review\nChanged skill text for fresh threads only.");
-  const resumed = run(process.execPath, [path.join(pluginRoot, "scripts", "codex-companion.mjs"), "task", "--thread", f.state().threads[0].id, "--json", "Continue skill."], { cwd: f.repo, env: f.env });
-  assert.equal(resumed.status, 0, resumed.stderr + resumed.stdout);
-  assert.equal(f.state().lastThreadResume.developerInstructions, first.developerInstructions);
-  // No agent skills are declared by the shipped worker; parent session skills
-  // and inventories are not consulted even when their files exist.
-  put(path.join(f.env.HOME, ".claude", "skills", "private", "SKILL.md"), "PARENT_ONLY_SKILL");
-  f.call("task", "--agent-name", "Curie", "--json", "Scoped skills.");
-  assert.doesNotMatch(f.state().lastThreadStart.developerInstructions, /PARENT_ONLY_SKILL/);
 });
 
 test("agent memory is opt-in, scoped by workspace/role, bounded and injected without sandbox changes", t => {
   const f = fixture(t), options = { workspace: f.repo, role: "worker" };
   assert.deepEqual(prepareAgentMemory(options, f.env), { text: "", agentMemory: { enabled: false } });
   assert.equal(fs.existsSync(path.join(f.env.CODEX_COMPANION_HOME, "duet", "agent-memory")), false);
-  const setup = f.call("setup", "--agent-memory", "on", "--json");
-  assert.equal(setup.agentMemory, "on");
+  assert.equal(f.call("setup", "--agent-memory", "on", "--json").agentMemory, "on");
+  const mixed = run(process.execPath, [script, "setup", "--agent-memory", "on", "--sync-tools"], { cwd: f.repo, env: f.env });
+  assert.equal(mixed.status, 1);
+  assert.match(mixed.stderr, /Run context\/concurrency setup separately/);
   assert.equal(prepareAgentMemory({ workspace: f.repo, role: "fugato:codex-native" }, f.env).agentMemory.path,
     agentMemoryFile(f.repo, "codex:codex-native", f.env), "native workers retain their 1.6.0 memory path");
   const file = agentMemoryFile(f.repo, "worker", f.env);
@@ -113,40 +103,17 @@ test("agent memory is opt-in, scoped by workspace/role, bounded and injected wit
   assert.equal(first.sandbox, "read-only");
   const firstJob = JSON.parse(fs.readFileSync(path.join(resolveStateDir(f.repo, f.env), "jobs", `${launched.jobId}.json`)));
   put(file, "Memory changed after dispatch.");
-  f.call("setup", "--agent-memory", "off", "--json");
+  contextSetup({ agentMemory: "off", env: f.env });
   const continuation = f.call("task", "--continue", firstJob.id, "--json", "Continue memory.");
   assert.equal(f.state().lastThreadResume.developerInstructions, first.developerInstructions);
   const resumedJob = JSON.parse(fs.readFileSync(path.join(resolveStateDir(f.repo, f.env), "jobs", `${continuation.jobId}.json`)));
   assert.deepEqual(resumedJob.request.agentMemory, firstJob.request.agentMemory);
   assert.deepEqual(resumedJob.request.skills, firstJob.request.skills);
-  f.call("setup", "--agent-memory", "on", "--json");
+  contextSetup({ agentMemory: "on", env: f.env });
   put(file, "x".repeat(50000));
   assert.ok(prepareAgentMemory(options, f.env).text.length < 27 * 1024);
   fs.unlinkSync(file); fs.symlinkSync(path.join(f.repo, "secret"), file);
   assert.equal(prepareAgentMemory(options, f.env).agentMemory.unavailable, true);
-});
-
-test("review reservations expire with their wrapper after review/start", async t => {
-  const f = fixture(t);
-  installFakeCodex(f.root, "w5-review");
-  put(path.join(f.repo, "review.txt"), "Review fixture.");
-  f.call("setup", "--max-concurrent", "1", "--json");
-  const child = spawnOwned(process.execPath, [script, "review", "--scope", "working-tree", "--json"], { cwd: f.repo, env: f.env, stdio: "ignore" });
-  const exited = once(child, "exit");
-  t.after(() => { if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL"); });
-  await waitForCondition(() => {
-    const file = path.join(f.root, "fake-codex-state.json.requests.jsonl");
-    return fs.existsSync(file) && fs.readFileSync(file, "utf8").includes('"method":"review/start"');
-  }, "accepted review");
-  const slotsFile = path.join(f.env.CODEX_COMPANION_HOME, "duet", "concurrency", "slots.json");
-  const slots = JSON.parse(fs.readFileSync(slotsFile));
-  child.kill("SIGKILL");
-  await exited;
-  const next = tryAcquireConcurrency({ limit: 1, env: f.env });
-  try {
-    assert.equal(slots[0].submitted, false);
-    assert.ok(next, "a dead review wrapper must not strand the only slot");
-  } finally { next?.release(); }
 });
 
 test("Fugato concurrency is off by default and atomically queues across processes until confirmed end", async t => {
@@ -177,7 +144,8 @@ test("Fugato concurrency is off by default and atomically queues across processe
   assert.equal(queuedJob.status, "queued");
   assert.equal(fs.existsSync(path.join(f.root, "fake-codex-state.json")), false, "a queued worker does not admit a broker/thread turn");
   held.release();
-  f.call("wait", waiting.jobId, "--owner", waiting.ownerId, "--timeout-sec", "30", "--json");
+  await waitForCondition(() => JSON.parse(fs.readFileSync(jobFile)).status === "completed", "admitted job completion");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, "slots.json"))), []);
   assert.equal(attempt(false).stdout.trim(), "true");
   f.env.FIXTURE_JOB = path.join(f.root, "held-job.json");
   put(f.env.FIXTURE_JOB, JSON.stringify({ result: { turnEnded: false } }));
@@ -189,11 +157,74 @@ test("Fugato concurrency is off by default and atomically queues across processe
   await assert.rejects(acquireConcurrency({ env: f.env, jobFile: f.env.FIXTURE_JOB, signal: AbortSignal.abort() }), /queue interrupted/);
   put(f.env.FIXTURE_JOB, JSON.stringify({ leaseExpiresAt: Date.now() - 1 }));
   await assert.rejects(acquireConcurrency({ env: f.env, jobFile: f.env.FIXTURE_JOB }), /lease expired/);
-  // Exercise the real worker turn boundaries against the fake broker/runtime.
-  const first = f.call("task", "--json", "Limited first turn.");
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, "slots.json"))), []);
-  f.call("task", "--thread", first.threadId, "--json", "Limited continuation.");
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, "slots.json"))), []);
-  assert.equal(f.call("setup", "--json").maxConcurrent, 1);
-  assert.equal(f.call("setup", "--max-concurrent", "off", "--json").maxConcurrent, "off");
+  assert.equal(contextSetup({ maxConcurrent: "off", env: f.env }).maxConcurrent, "off");
+});
+
+test("adversarial submissions and previously stranded review slots belong to the wrapper", () => {
+  const root = makeTempDir("duet-review-slot-");
+  const env = { ...process.env, CODEX_COMPANION_HOME: path.join(root, "isolated") };
+  const ledger = path.join(env.CODEX_COMPANION_HOME, "duet", "concurrency", "slots.json");
+  const jobFile = path.join(root, "review.json");
+  fs.writeFileSync(jobFile, JSON.stringify({ jobClass: "review", turnId: "adversarial" }));
+  const acquire = () => tryAcquireConcurrency({ limit: 1, jobFile, env });
+  const review = acquire();
+  review.submitted();
+  const [slot] = JSON.parse(fs.readFileSync(ledger));
+  assert.equal(slot.submitted, false);
+  assert.equal(acquire(), null);
+  fs.writeFileSync(ledger, JSON.stringify([{ ...slot, pid: 2147483647, submitted: true }]));
+  const next = acquire();
+  assert.ok(next);
+  next.release();
+});
+
+test("a queued watchdog handles a wake before admission and an ordinary expiry still aborts", async t => {
+  const time = { now: 100000, tick: null };
+  t.mock.method(Date, "now", () => time.now);
+  t.mock.method(globalThis, "setInterval", callback => { time.tick = callback; return { unref() {} }; });
+  const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
+  const root = makeTempDir("duet-queued-wake-");
+  const env = { ...process.env, CODEX_COMPANION_HOME: path.join(root, "isolated") };
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  contextSetup({ env, maxConcurrent: 1 });
+  for (const wake of [true, false]) {
+    const holder = tryAcquireConcurrency({ limit: 1, env });
+    const cwd = makeTempDir("duet-queued-job-");
+    const file = writeJobFile(cwd, "runtime", { id: "runtime", workspaceRoot: cwd, jobClass: "task", status: "queued", leaseSec: 1, leaseExpiresAt: time.now + 1000 });
+    const runtime = new JobRuntime(cwd, "runtime");
+    let polls = 0;
+    const timeoutMock = t.mock.method(globalThis, "setTimeout", (cb, delay, ...args) => {
+      if (delay !== 100) return realSetTimeout(cb, delay, ...args);
+      const token = { cancelled: false };
+      polls++;
+      // Poll 1 lets acquireConcurrency observe the expired deadline first; poll 2 runs the watchdog tick.
+      const runTick = polls === 2;
+      queueMicrotask(() => {
+        if (token.cancelled) return;
+        if (runTick) time.tick();
+        if (!token.cancelled) cb(...args);
+      });
+      return token;
+    });
+    const clearMock = t.mock.method(globalThis, "clearTimeout", token => {
+      if (token && typeof token === "object" && "cancelled" in token) token.cancelled = true;
+      else realClearTimeout(token);
+    });
+    try {
+      const queued = acquireConcurrency({ jobFile: file, signal: runtime.abort.signal, env, onQueued() {
+        holder.release();
+        time.now += wake ? 210000 : 1001;
+      } });
+      if (wake) {
+        (await queued).release();
+        assert.ok(polls >= 2);
+        assert.equal(readJobFile(file).leaseExpiresAt, time.now + 1000);
+        assert.equal(runtime.reason, null);
+      } else {
+        await assert.rejects(queued, { turnStatus: "notStarted" });
+        assert.ok(polls >= 2);
+        assert.equal(runtime.reason, "lease_expired");
+      }
+    } finally { timeoutMock.mock.restore(); clearMock.mock.restore(); holder.release(); runtime.close(); }
+  }
 });

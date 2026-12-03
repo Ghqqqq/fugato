@@ -1,9 +1,12 @@
 import "./test-environment.mjs";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { hostname } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
+import { callWorkspaceReadTool, resolveWorkspaceExecRoot, workspaceList } from "../plugins/codex/scripts/lib/workspace-read-tools.mjs";
 import {
   WORKSPACE_WRITE_MAX_BYTES,
   WORKSPACE_WRITE_TOOLS,
@@ -111,14 +114,9 @@ test("workspace_edit handles replace_all and expected_occurrences as specified",
   const file = path.join(repo, "repeat.txt");
   const initial = "foo 1\nkeep\nfoo 2\nfoo 3\n";
   fs.writeFileSync(file, initial);
+  const edit = args => callWorkspaceWriteTool("workspace_edit", { path: "repeat.txt", ...args }, repo, { env });
 
-  // expected_occurrences mismatch returns isError with count + line numbers and leaves file unchanged.
-  const wrongCount = callWorkspaceWriteTool(
-    "workspace_edit",
-    { path: "repeat.txt", target: "foo", replacement: "bar", replace_all: true, expected_occurrences: 2 },
-    repo,
-    { env }
-  );
+  const wrongCount = edit({ target: "foo", replacement: "bar", replace_all: true, expected_occurrences: 2 });
   assert.equal(wrongCount.result.isError, true);
   assert.equal(wrongCount.fileChange, undefined);
   assert.match(wrongCount.result.content[0].text, /3 occurrences/i);
@@ -126,34 +124,15 @@ test("workspace_edit handles replace_all and expected_occurrences as specified",
   assert.match(wrongCount.result.content[0].text, /1,\s*3,\s*4/);
   assert.equal(fs.readFileSync(file, "utf8"), initial);
 
-  // replace_all on 0 matches still errors.
-  const zeroAll = callWorkspaceWriteTool(
-    "workspace_edit",
-    { path: "repeat.txt", target: "missing", replacement: "bar", replace_all: true },
-    repo,
-    { env }
-  );
-  assert.equal(zeroAll.result.isError, true);
+  assert.equal(edit({ target: "missing", replacement: "bar", replace_all: true }).result.isError, true);
   assert.equal(fs.readFileSync(file, "utf8"), initial);
 
-  // expected_occurrences matching actual count succeeds.
-  const exactExpected = callWorkspaceWriteTool(
-    "workspace_edit",
-    { path: "repeat.txt", target: "foo", replacement: "baz", expected_occurrences: 3 },
-    repo,
-    { env }
-  );
+  const exactExpected = edit({ target: "foo", replacement: "baz", expected_occurrences: 3 });
   assert.equal(exactExpected.result.isError, false);
   assert.deepEqual(exactExpected.fileChange, { path: "repeat.txt", kind: "edit", added: 3, removed: 3 });
   assert.equal(fs.readFileSync(file, "utf8"), "baz 1\nkeep\nbaz 2\nbaz 3\n");
 
-  // replace_all: true replaces every match.
-  const allRes = callWorkspaceWriteTool(
-    "workspace_edit",
-    { path: "repeat.txt", target: "baz", replacement: "qux", replace_all: true },
-    repo,
-    { env }
-  );
+  const allRes = edit({ target: "baz", replacement: "qux", replace_all: true });
   assert.equal(allRes.result.isError, false);
   assert.deepEqual(allRes.fileChange, { path: "repeat.txt", kind: "edit", added: 3, removed: 3 });
   assert.equal(fs.readFileSync(file, "utf8"), "qux 1\nkeep\nqux 2\nqux 3\n");
@@ -161,59 +140,31 @@ test("workspace_edit handles replace_all and expected_occurrences as specified",
 
 test("workspace_write supports create, overwrite, and append, and rejects create on existing files", () => {
   const { repo, env } = makeWorkspaceFixture("ws-write-modes-");
+  const write = args => callWorkspaceWriteTool("workspace_write", args, repo, { env });
+  const notes = path.join(repo, "nested", "dir", "notes.txt");
 
-  // Default mode is create; creates nested parent directories inside root.
-  const created = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "nested/dir/notes.txt", content: "line 1\nline 2\n" },
-    repo,
-    { env }
-  );
+  const created = write({ path: "nested/dir/notes.txt", content: "line 1\nline 2\n" });
   assert.equal(created.result.isError, false);
   assert.deepEqual(created.fileChange, { path: "nested/dir/notes.txt", kind: "create", added: 2, removed: 0 });
-  assert.equal(fs.readFileSync(path.join(repo, "nested", "dir", "notes.txt"), "utf8"), "line 1\nline 2\n");
+  assert.equal(fs.readFileSync(notes, "utf8"), "line 1\nline 2\n");
 
-  // create on an existing file errors and leaves content intact.
-  const duplicate = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "nested/dir/notes.txt", content: "clobber\n", mode: "create" },
-    repo,
-    { env }
-  );
+  const duplicate = write({ path: "nested/dir/notes.txt", content: "clobber\n", mode: "create" });
   assert.equal(duplicate.result.isError, true);
   assert.equal(duplicate.fileChange, undefined);
   assert.match(duplicate.result.content[0].text, /already exists/i);
-  assert.equal(fs.readFileSync(path.join(repo, "nested", "dir", "notes.txt"), "utf8"), "line 1\nline 2\n");
+  assert.equal(fs.readFileSync(notes, "utf8"), "line 1\nline 2\n");
 
-  // append adds lines to existing file.
-  const appended = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "nested/dir/notes.txt", content: "line 3\nline 4\n", mode: "append" },
-    repo,
-    { env }
-  );
+  const appended = write({ path: "nested/dir/notes.txt", content: "line 3\nline 4\n", mode: "append" });
   assert.equal(appended.result.isError, false);
   assert.deepEqual(appended.fileChange, { path: "nested/dir/notes.txt", kind: "append", added: 2, removed: 0 });
-  assert.equal(fs.readFileSync(path.join(repo, "nested", "dir", "notes.txt"), "utf8"), "line 1\nline 2\nline 3\nline 4\n");
+  assert.equal(fs.readFileSync(notes, "utf8"), "line 1\nline 2\nline 3\nline 4\n");
 
-  // overwrite replaces existing file with exact diff counts.
-  const overwritten = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "nested/dir/notes.txt", content: "line 1\nreplaced\n", mode: "overwrite" },
-    repo,
-    { env }
-  );
+  const overwritten = write({ path: "nested/dir/notes.txt", content: "line 1\nreplaced\n", mode: "overwrite" });
   assert.equal(overwritten.result.isError, false);
   assert.deepEqual(overwritten.fileChange, { path: "nested/dir/notes.txt", kind: "overwrite", added: 1, removed: 3 });
-  assert.equal(fs.readFileSync(path.join(repo, "nested", "dir", "notes.txt"), "utf8"), "line 1\nreplaced\n");
+  assert.equal(fs.readFileSync(notes, "utf8"), "line 1\nreplaced\n");
 
-  // append on a non-existent file creates it.
-  const appendNew = callWorkspaceWriteTool(
-    "workspace_write",
-    { path: "fresh/log.txt", content: "first\n", mode: "append" },
-    repo,
-    { env }
-  );
+  const appendNew = write({ path: "fresh/log.txt", content: "first\n", mode: "append" });
   assert.equal(appendNew.result.isError, false);
   assert.deepEqual(appendNew.fileChange, { path: "fresh/log.txt", kind: "append", added: 1, removed: 0 });
   assert.deepEqual(listTempArtifacts(repo), []);
@@ -248,6 +199,20 @@ test("256 KiB size cap holds across create, overwrite, append, and workspace_edi
   const bigOverwrite = callWorkspaceWriteTool("workspace_write", { path: "exact.txt", content: tooBig, mode: "overwrite" }, repo, { env });
   assert.equal(bigOverwrite.result.isError, true);
   assert.deepEqual(listTempArtifacts(repo), []);
+
+  // Edit validates target/replacement byte caps and expected_occurrences <= 10000 before file lookup.
+  const cap = WORKSPACE_WRITE_MAX_BYTES;
+  const missingEdit = args => callWorkspaceWriteTool("workspace_edit", { path: "missing", target: "x", replacement: "", ...args }, repo, { env }).result;
+  for (const [args, message] of [
+    [{ target: "x".repeat(cap + 1) }, /target.*limit/i],
+    [{ replacement: "x".repeat(cap + 1) }, /replacement.*limit/i],
+    [{ expected_occurrences: 10001 }, /expected_occurrences.*10000/]
+  ]) {
+    const result = missingEdit(args);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, message);
+  }
+  assert.match(missingEdit({ target: "🍊".repeat(cap), expected_occurrences: 10000 }).content[0].text, /does not exist/i);
 });
 
 test("symlinks, .git paths, absolute paths, and '..' escapes are refused for both tools", () => {
@@ -327,4 +292,236 @@ test("existing file permissions are preserved across edits and writes and no tem
   assert.equal(callWorkspaceWriteTool("unknown_tool", {}, repo, { env }).result.isError, true);
   assert.equal(callWorkspaceWriteTool("workspace_edit", { path: "run.sh", target: "v2", replacement: "v3", extra: 1 }, repo, { env }).result.isError, true);
   assert.equal(callWorkspaceWriteTool("workspace_write", { path: "a.txt", content: "x" }, path.join(repo, "missing"), { env }).result.isError, true);
+});
+
+function writeFixture(t) {
+  const root = fs.realpathSync.native(makeTempDir("ws-write-edge-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const write = (args, tool = "workspace_write") => callWorkspaceWriteTool(tool, args, root);
+  return { root, write };
+}
+
+function okWrite(result) {
+  assert.equal(result.isError, false, result.content[0].text);
+  return result.content[0].text;
+}
+
+test("create preserves a competing publication at the destination", t => {
+  const { root, write } = writeFixture(t);
+  const target = path.join(root, "notes");
+  for (const method of ["linkSync", "renameSync"]) {
+    const publish = fs[method];
+    t.mock.method(fs, method, function (from, to) {
+      if (to === target) fs.writeFileSync(target, "first writer", { flag: "wx" });
+      return publish(from, to);
+    });
+  }
+  const result = write({ path: "notes", content: "second writer" }).result;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /already exists/i);
+  assert.equal(fs.readFileSync(target, "utf8"), "first writer");
+  assert.deepEqual(fs.readdirSync(root), ["notes"]);
+});
+
+test("overlapping append publishers retain every successful append", t => {
+  const { root, write } = writeFixture(t);
+  fs.writeFileSync(path.join(root, "notes"), "start\n");
+  const append = content => write({ path: "notes", mode: "append", content }).result;
+  const rename = fs.renameSync;
+  let peer;
+  t.mock.method(fs, "renameSync", function (from, to) {
+    if (to === path.join(root, "notes") && peer === undefined) {
+      peer = null;
+      peer = append("second\n");
+    }
+    return rename(from, to);
+  });
+  okWrite(append("first\n"));
+  const file = path.join(root, "notes");
+  if (peer.isError) {
+    assert.match(peer.content[0].text, /retry/i);
+    okWrite(append("second\n"));
+  }
+  assert.match(fs.readFileSync(file, "utf8"), /second\n/);
+  assert.match(fs.readFileSync(file, "utf8"), /first\n/);
+  assert.deepEqual(fs.readdirSync(root), ["notes"]);
+});
+
+test("append refuses a snapshot changed by a regular file writer", t => {
+  const { root, write } = writeFixture(t);
+  const target = path.join(root, "notes");
+  fs.writeFileSync(target, "initial\n");
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", function (file, flags, ...args) {
+    if (file !== target && typeof flags === "number" && (flags & fs.constants.O_EXCL)) {
+      fs.appendFileSync(target, "peer\n");
+    }
+    return open(file, flags, ...args);
+  });
+  const result = write({ path: "notes", mode: "append", content: "attempt\n" }).result;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /changed.*retry/i);
+  assert.equal(fs.readFileSync(target, "utf8"), "initial\npeer\n");
+});
+
+test("the original root identity is required even before the first write or list", async t => {
+  const { root } = writeFixture(t);
+  const dir = path.join(root, "project");
+  fs.mkdirSync(dir);
+  const binding = resolveWorkspaceExecRoot(dir);
+  fs.renameSync(dir, path.join(root, "original"));
+  fs.mkdirSync(dir);
+  const { result } = callWorkspaceWriteTool("workspace_write", { path: "note", content: "x" }, binding);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /identity changed/i);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal((await callWorkspaceReadTool("workspace_list", {}, binding)).isError, true);
+  assert.equal((await callWorkspaceReadTool("workspace_grep", { pattern: "x" }, binding)).isError, true);
+  const gitRead = await callWorkspaceReadTool("workspace_git_read", { op: "status" }, binding);
+  assert.match(gitRead.content[0].text, /identity changed/i);
+});
+
+test("write and list refuse a parent whose identity check changes mid-operation", t => {
+  const { root, write } = writeFixture(t), sub = path.join(root, "sub");
+  fs.mkdirSync(sub);
+  let changed = false;
+  const lstat = fs.lstatSync, open = fs.openSync, opendir = fs.opendirSync;
+  t.mock.method(fs, "lstatSync", (file, ...opts) => {
+    const stat = lstat(file, ...opts);
+    if (file === sub && changed) stat.ino += typeof stat.ino === "bigint" ? 1n : 1;
+    return stat;
+  });
+  t.mock.method(fs, "openSync", (file, flags, ...args) => {
+    const fd = open(file, flags, ...args);
+    if (typeof flags === "number" && (flags & fs.constants.O_EXCL)) changed = true;
+    return fd;
+  });
+  const result = write({ path: "sub/notes", content: "note" }).result;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /identity changed/i);
+  assert.equal(fs.existsSync(path.join(sub, "notes")), false);
+
+  changed = false;
+  t.mock.method(fs, "opendirSync", (dir, ...opts) => {
+    const handle = opendir(dir, ...opts);
+    if (dir === sub) changed = true;
+    return handle;
+  });
+  assert.throws(() => workspaceList({ path: "sub" }, root), /identity changed/i);
+});
+
+test("append preserves arbitrary original bytes, edit requires valid UTF-8 and preserves BOM", t => {
+  const { root, write } = writeFixture(t);
+  const file = path.join(root, "note");
+  const bytes = Buffer.from([0x61, 0x80, 0x0a]);
+  fs.writeFileSync(file, bytes);
+  okWrite(write({ path: "note", mode: "append", content: "!" }).result);
+  const expected = Buffer.concat([bytes, Buffer.from("!")]);
+  assert.deepEqual(fs.readFileSync(file), expected);
+  const edit = () => write({ path: "note", target: "a", replacement: "b" }, "workspace_edit").result;
+  assert.equal(edit().isError, true);
+  assert.deepEqual(fs.readFileSync(file), expected);
+  fs.writeFileSync(file, "\uFEFFa");
+  okWrite(edit());
+  assert.equal(fs.readFileSync(file, "utf8"), "\uFEFFb");
+});
+
+test("write cleanup removes its lock and staged file after verification fails and preserves the first error", t => {
+  const { root, write } = writeFixture(t);
+  const sub = path.join(root, "sub");
+  const file = path.join(sub, "notes");
+  fs.mkdirSync(sub);
+  fs.writeFileSync(file, "original");
+  let verifyFails = false;
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === file) {
+      verifyFails = true;
+      throw new Error("publication interrupted");
+    }
+    return rename(from, to);
+  });
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (name, options) => {
+    const stat = lstat(name, options);
+    if (name === sub && verifyFails) stat.ino += options?.bigint ? 1n : 1;
+    return stat;
+  });
+  const result = write({ path: "sub/notes", mode: "overwrite", content: "new" }).result;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /^publication interrupted[\s\S]*identity changed/i);
+  assert.deepEqual(fs.readdirSync(sub), ["notes"]);
+  assert.equal(fs.readFileSync(file, "utf8"), "original");
+});
+
+test("an append reclaims a crashed writer's lock", t => {
+  const { root, write } = writeFixture(t);
+  const target = path.join(root, "notes");
+  fs.writeFileSync(target, "original\n");
+  const lockDir = path.join(root, ".notes.fugato-write-lock");
+  const lockHost = createHash("sha256").update(hostname()).digest("hex").slice(0, 16);
+  fs.mkdirSync(lockDir);
+  fs.writeFileSync(path.join(lockDir, `owner-2147483647-${lockHost}-0123456789ab`), "");
+  okWrite(write({ path: "notes", mode: "append", content: "recovered\n" }).result);
+  assert.equal(fs.readFileSync(target, "utf8"), "original\nrecovered\n");
+  assert.deepEqual(fs.readdirSync(root), ["notes"]);
+});
+
+test("fresh empty locks and unrelated lock entries are preserved, abandoned empty locks are reclaimed", t => {
+  const { root, write } = writeFixture(t);
+  const lock = path.join(root, ".notes.fugato-write-lock");
+  fs.writeFileSync(path.join(root, "notes"), "one");
+  const append = () => write({ path: "notes", mode: "append", content: " two" }).result;
+  fs.mkdirSync(lock);
+  assert.match(append().content[0].text, /locked for writing/i);
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, old, old);
+  okWrite(append());
+  fs.mkdirSync(lock);
+  const other = path.join(lock, "unrelated");
+  fs.writeFileSync(other, "keep");
+  fs.utimesSync(lock, old, old);
+  assert.match(append().content[0].text, /locked for writing/i);
+  assert.equal(fs.readFileSync(other, "utf8"), "keep");
+});
+
+test("create falls back to exclusive no-follow publication on unsupported hard links and cleans up on interruption", t => {
+  const { root, write } = writeFixture(t);
+  let code, racing = false, failTarget = null, destinationFd;
+  t.mock.method(fs, "linkSync", (_from, to) => {
+    if (racing) fs.writeFileSync(to, "first", { flag: "wx" });
+    throw Object.assign(new Error("link unavailable"), { code });
+  });
+  const open = fs.openSync, writeFile = fs.writeFileSync, opens = [];
+  t.mock.method(fs, "openSync", (name, flags, mode) => {
+    const fd = open(name, flags, mode);
+    if (path.dirname(name) === root && typeof flags === "number") opens.push({ name, flags });
+    if (name === failTarget) destinationFd = fd;
+    return fd;
+  });
+  t.mock.method(fs, "writeFileSync", (target, ...args) => {
+    if (destinationFd !== undefined && target === destinationFd) {
+      writeFile(target, ...args);
+      throw new Error("interrupted fallback");
+    }
+    return writeFile(target, ...args);
+  });
+  for (code of ["EPERM", "ENOTSUP", "EXDEV"]) {
+    const target = path.join(root, code);
+    okWrite(write({ path: code, content: "完整\n" }).result);
+    assert.equal(fs.readFileSync(target, "utf8"), "完整\n");
+    const required = fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+    assert.ok(opens.some(({ name, flags }) => name === target && (flags & required) === required));
+  }
+  racing = true;
+  const raced = write({ path: "race", content: "second" }).result;
+  assert.equal(raced.isError, true);
+  assert.match(raced.content[0].text, /already exists/i);
+  assert.equal(fs.readFileSync(path.join(root, "race"), "utf8"), "first");
+
+  racing = false;
+  code = "ENOTSUP";
+  failTarget = path.join(root, "interrupted");
+  assert.match(write({ path: "interrupted", content: "complete" }).result.content[0].text, /interrupted fallback/);
+  assert.deepEqual(fs.readdirSync(root).sort(), ["ENOTSUP", "EPERM", "EXDEV", "race"]);
 });

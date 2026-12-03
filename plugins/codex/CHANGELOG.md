@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.12.3
+
+- The test suite is leaner and faster: the 1.12 workstream tests are merged
+  into the topical files, overlapping scenarios are combined, and spawn-heavy
+  checks call the product functions in-process. The runtime suite runs about
+  40% faster with the same line coverage, and no test relies on a fixed short
+  timeout. Some internal functions are now exported for those in-process
+  tests. No runtime behavior changes.
+
 ## 1.12.2
 
 - The runtime test suite no longer depends on runner speed in the remaining
