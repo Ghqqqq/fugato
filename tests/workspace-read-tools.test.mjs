@@ -448,3 +448,70 @@ test("absolute root prefixes use the filesystem's case semantics", async t => {
   if (alias) assert.match(readSuccess(result), /note/);
   else assert.equal(result.isError, true);
 });
+
+for (const key of ["base", "rev"]) {
+  test(`workspace_git_read refuses non-worktree diff with an outside ${key} even above the cap`, async t => {
+    const { root } = readFixture(t), plain = path.join(root, "plain");
+    fs.mkdirSync(plain);
+    fs.writeFileSync(path.join(plain, "inside"), "local\n");
+    fs.writeFileSync(path.join(root, "outside"), "outside-marker\n" + "content\n".repeat(10000));
+    const result = await callWorkspaceReadTool("workspace_git_read", { op: "diff", [key]: "../outside", path: "inside" }, plain);
+    assert.equal(result.isError, true);
+    assert.doesNotMatch(result.content[0].text, /outside-marker/);
+    const local = await callWorkspaceReadTool("workspace_git_read", { op: "diff", [key]: "inside", path: "inside" }, plain);
+    assert.equal(local.isError, true);
+    assert.match(local.content[0].text, /work.?tree/i);
+  });
+}
+
+test("workspace_git_read resolves Git ranges and single operands before diff and log", async t => {
+  const { root, git, read } = readFixture(t, true);
+  fs.writeFileSync(path.join(root, "note"), "first\n");
+  git("add", "note");
+  git("commit", "-qm", "seed");
+  git("tag", "-a", "release", "-m", "release tag");
+  git("branch", "team/topic");
+  git("switch", "-qc", "feature");
+  fs.appendFileSync(path.join(root, "note"), "second\n");
+  git("commit", "-qam", "second");
+  const short = git("rev-parse", "--short", "HEAD~1"), trace = gitTrace(t);
+  for (const op of ["diff", "log"]) {
+    for (const args of [{ base: "HEAD~1", rev: "HEAD" }, { rev: "main...HEAD" }, { rev: "release..HEAD" },
+      { base: short, rev: "HEAD" }, { base: "team/topic" }, { base: "release" }]) {
+      assert.match(readSuccess(await read("workspace_git_read", { op, ...args })), /second/);
+    }
+    for (const key of ["base", "rev"]) {
+      for (const value of ["../outside", "/tmp/file", "note", "--no-index", "main..--output", "main.../tmp/file", "HEAD:note"]) {
+        assert.equal((await read("workspace_git_read", { op, [key]: value })).isError, true, value);
+      }
+    }
+    const starts = trace().filter(e => e.event === "start" && e.argv.includes(op));
+    assert.equal(starts.length, 6, "bad revisions must never reach the read command");
+    for (const { argv } of starts) {
+      const operands = argv.slice(argv.indexOf(op) + 1, argv.indexOf("--")).filter(arg => !arg.startsWith("-") && arg !== "20");
+      assert.ok(operands.length > 0);
+      for (const operand of operands) assert.match(operand, /^[0-9a-f]{40,64}(?:\.{2,3}[0-9a-f]{40,64})?$/);
+    }
+  }
+});
+
+test("workspace_git_read and workspace_grep discard capped output on unsuccessful exit", async t => {
+  const { root, read } = readFixture(t, true);
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  writeExecutable(path.join(root, "git"), `#!/bin/sh
+case " $* " in
+  *" diff "*|*" grep "*|*" status "*|*" log "*)
+    awk 'BEGIN { for (i = 0; i < 20000; i++) print "file:1: failure-marker" }'
+    exit 2 ;;
+esac
+exec "${realGit}" "$@"
+`);
+  const previous = process.env.PATH;
+  process.env.PATH = `${root}${path.delimiter}${previous}`;
+  t.after(() => { process.env.PATH = previous; });
+  for (const op of ["diff", "log", "status", "grep"]) {
+    const result = op === "grep" ? await read("workspace_grep", { pattern: "marker" }) : await read("workspace_git_read", { op });
+    assert.equal(result.isError, true, op);
+    assert.doesNotMatch(result.content[0].text, /failure-marker/);
+  }
+});

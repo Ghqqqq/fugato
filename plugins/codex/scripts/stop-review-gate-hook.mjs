@@ -215,15 +215,17 @@ async function main() {
     return;
   }
 
-  // Read private records only for active writable tasks and recent ones within
-  // their lease; an active job with a live process is a writer whatever its lease.
+  // Check active and recent writers, plus indexed evidence of an inferred
+  // outcome without a turn end even after its lease expires.
   // An unreadable record is not evidence of a writer, so the review still runs.
   const writer = workspaceJobs.find(job => {
     const active = job.status === "queued" || job.status === "running";
-    if (!isWritableTask(job) || !(active || hasValidOwnerLease(job)) ||
-        !["queued", "running", "completed", "failed", "interrupted", "cancelled"].includes(job.status)) return false;
+    const inferred = job.inferredCompletion === true && job.turnEnded === false;
+    if (!isWritableTask(job) || !(active || inferred || hasValidOwnerLease(job)) ||
+        !["queued", "running", "completed", "blocked", "needs_input", "failed", "interrupted", "cancelled"].includes(job.status)) return false;
     let stored;
     try { stored = readStoredJob(workspaceRoot, job.id); } catch { return false; }
+    if (!active && !stored) return false;
     return isRunningWriter({ ...job, ...stored });
   });
   if (writer) {

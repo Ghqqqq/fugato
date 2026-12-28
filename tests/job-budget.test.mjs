@@ -6,7 +6,7 @@ import { budgetDefaultsSetup } from "../plugins/codex/scripts/lib/setup-config.m
 import { unresolvedTask, writeJobFile, resolveJobFile, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
-import { JobRuntime, directReport, fullReport, pauseAdjustment, progressSnapshot, recordTurnBudgetEnd } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { JobRuntime, askParentQuestion, directReport, fullReport, pauseAdjustment, progressSnapshot, recordTurnBudgetEnd, recordTurnTokenUsage, requestCancel } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { makeTempDir } from "./helpers.mjs";
@@ -255,6 +255,49 @@ test("an abandoned question resumes wall time at its deadline exactly once", t =
   } finally { runtime.close(); }
 });
 
+for (const first of ["watchdog", "usage", "completion", "close", "cancel", "question"]) {
+  test(`wake before ${first} excludes sleep once from budget and lease accounting`, async t => {
+    let now = 100000, tick;
+    t.mock.method(Date, "now", () => now);
+    t.mock.method(globalThis, "setInterval", cb => { tick = cb; return null; });
+    const cwd = makeTempDir("budget-wake-"), id = "wake";
+    const gap = 120000, threadId = "root", turnId = "one";
+    const file = writeJobFile(cwd, id, { id, workspaceRoot: cwd, jobClass: "task", status: "running",
+      leaseSec: 20, leaseRenewedAt: now, leaseExpiresAt: now + 20000, questionTimeoutSec: 1,
+      threadId, turnId, budget: { ...newJobBudget(1, 100), runningSince: now } });
+    const runtime = new JobRuntime(cwd, id), signal = runtime.abort.signal;
+    try {
+      now += 250;
+      tick();
+      let pending, wakeQuestion;
+      if (first === "question") {
+        t.mock.method(globalThis, "setTimeout", cb => { wakeQuestion = cb; return null; });
+        pending = askParentQuestion(cwd, id, { question: "Choose scope?" }, { signal });
+      }
+      now += gap;
+      if (first === "watchdog") tick();
+      if (first === "completion") recordTurnBudgetEnd(signal, threadId, turnId);
+      if (first === "close") runtime.close();
+      if (first === "cancel") requestCancel(cwd, id);
+      if (pending) { wakeQuestion(); assert.equal((await pending).resolution, "timeout"); }
+      if (first !== "close") {
+        recordTurnTokenUsage(threadId, turnId, { totalTokens: 20 });
+        tick();
+        now += 100;
+        recordTurnBudgetEnd(signal, threadId, turnId);
+      }
+      const saved = readJobFile(file);
+      assert.equal(runtime.reason, first === "cancel" ? "cancelled_by_user" : null);
+      assert.equal(saved.budget.exceeded, undefined);
+      assert.equal(saved.budget.consumedMs, ["watchdog", "usage", "question"].includes(first) ? 350 : 250);
+      if (["watchdog", "usage", "question"].includes(first)) assert.equal(saved.budget.consumedTokens, 20);
+      assert.equal(saved.lastPauseMs, gap);
+      assert.equal(saved.leaseExpiresAt, 120000 + gap);
+      assert.equal(saved.leaseRenewedAt, 100000 + gap);
+    } finally { if (first !== "close") runtime.close(); }
+  });
+}
+
 test("confirmed root end freezes the budget before cleanup and preserves later cancellation", t => {
   let now = 100000, tick = null;
   t.mock.method(Date, "now", () => now);
@@ -265,7 +308,9 @@ test("confirmed root end freezes the budget before cleanup and preserves later c
   const runtime = new JobRuntime(cwd, id);
   const end = (threadId, turnId) => recordTurnBudgetEnd(runtime.abort.signal, threadId, turnId);
   try {
-    now += 59500;
+    // Simulate an awake minute with regular heartbeats, distinct from a suspend.
+    for (let i = 0; i < 59; i++) { now += 1000; tick(); }
+    now += 500;
     end("subagent", "turn");
     end("root", "older");
     assert.equal(readJobFile(file).budget.turnEndedAt, undefined);
@@ -284,6 +329,35 @@ test("confirmed root end freezes the budget before cleanup and preserves later c
     assert.equal(runtime.reason, "cancelled_by_user");
   } finally { runtime.close(); }
   assert.equal(readJobFile(file).budget.consumedMs, 59950);
+});
+
+test("a bridge timeout before the worker wakes shifts the parked budget and lease only once", async t => {
+  // A separate module instance has the bridge's empty runtime registry.
+  const bridge = await import("../plugins/codex/scripts/lib/job-runtime.mjs?bridge");
+  let now = 100000, monotonic = 50000, tick, wake;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(process.hrtime, "bigint", () => BigInt(monotonic) * 1000000n);
+  t.mock.method(globalThis, "setInterval", cb => { tick = cb; return null; });
+  t.mock.method(globalThis, "setTimeout", cb => { wake = cb; return null; });
+  const cwd = makeTempDir("budget-bridge-wake-"), id = "wake";
+  const file = writeJobFile(cwd, id, { id, workspaceRoot: cwd, status: "running", threadId: "root", turnId: "one",
+    leaseSec: 20, leaseRenewedAt: now, leaseExpiresAt: now + 20000, questionTimeoutSec: 1, budget: newJobBudget(1) });
+  const runtime = new JobRuntime(cwd, id);
+  try {
+    now += 250; monotonic += 250; tick();
+    const pending = bridge.askParentQuestion(cwd, id, { question: "Choose scope?" });
+    now += 120000;
+    wake();
+    assert.equal((await pending).resolution, "timeout");
+    now += 100; monotonic += 100;
+    tick();
+    runtime.recordTurnBudgetEnd("root", "one");
+    const saved = readJobFile(file);
+    assert.equal(runtime.reason, null);
+    assert.equal(saved.budget.consumedMs, 350);
+    assert.equal(saved.leaseExpiresAt, 240000);
+    assert.equal(saved.lastPauseMs, 120000);
+  } finally { runtime.close(); }
 });
 
 test("runAppServerTurn freezes the wall budget before slow client.close cleanup", async t => {

@@ -52,7 +52,7 @@ import { bestEffortDiagnostic } from "./tracked-jobs.mjs";
  *   signal: AbortSignal | null
  * }} TurnCaptureState
  */
-import { ACTIVE, ASK_PARENT, PARENT_BRIDGE_ENV, PARENT_BRIDGE_SERVER, recordBackgroundTerminals, recordTurnBudgetEnd, recordTurnTokenUsage, runtimeStopRequested, recordedThreadJobs, turnInJobStartWindow, uniqueTurnAttribution, safeItem } from "./job-runtime.mjs";
+import { ACTIVE, ASK_PARENT, PARENT_BRIDGE_ENV, PARENT_BRIDGE_SERVER, admitTurnSubmission, recordBackgroundTerminals, recordTurnBudgetEnd, recordTurnTokenUsage, recordedThreadJobs, turnInJobStartWindow, uniqueTurnAttribution, safeItem, updateBudgetJob } from "./job-runtime.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { resolveIsolatedCodexHome, resolveCodexBinary, isolatedCodexEnv } from "./codex-home.mjs";
@@ -1516,13 +1516,14 @@ export async function getCodexAuthStatus(cwd, options = {}) {
  * @param {string} threadId
  * @returns {Promise<{ cleaned: boolean, detail: string | null }>}
  */
-async function cleanBackgroundTerminals(client, threadId) {
+async function cleanBackgroundTerminals(client, threadId, deadline = null) {
   let timeout;
   try {
+    if (deadline !== null && Date.now() >= deadline) throw new Error("Background terminal cleanup deadline expired.");
     await Promise.race([
       // Experimental in Codex 0.146.0; the generated stable request map omits it.
       client.request(/** @type {any} */ ("thread/backgroundTerminals/clean"), { threadId }),
-      new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("Background terminal cleanup timed out.")), 3000); })
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("Background terminal cleanup timed out.")), probeBudget(deadline ?? Infinity, 3000)); })
     ]);
     return { cleaned: true, detail: null };
   } catch (error) {
@@ -1534,17 +1535,17 @@ async function cleanBackgroundTerminals(client, threadId) {
   }
 }
 
-export async function cleanAppServerBackgroundTerminals(cwd, threadId) {
+export async function cleanAppServerBackgroundTerminals(cwd, threadId, deadline = null) {
   const abort = new AbortController(), timeout = setTimeout(() => abort.abort(), 10000);
   let client;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true, signal: abort.signal });
-    return await cleanBackgroundTerminals(client, threadId);
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true, signal: abort.signal, connectDeadline: deadline });
+    return await cleanBackgroundTerminals(client, threadId, deadline);
   } catch (error) { return { cleaned: false, detail: error.message }; }
   finally { clearTimeout(timeout); await client?.close(); }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
+export async function interruptAppServerTurn(cwd, { threadId, turnId }, deadline = null) {
   const backgroundTerminals = { cleaned: false, detail: "No turn interrupt was sent." };
   if (!threadId || !turnId) {
     return {
@@ -1556,7 +1557,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     };
   }
 
-  const availability = getCodexAvailability(cwd);
+  const availability = getCodexAvailability(cwd, deadline === null ? {} : { deadline });
   if (!availability.available) {
     return {
       attempted: false,
@@ -1569,9 +1570,12 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
 
   let client = null, interruptSent = false;
   const abort = new AbortController();
-  const timeout = setTimeout(() => abort.abort(), 10000);
+  const timeout = setTimeout(() => {
+    abort.abort();
+    if (deadline !== null) void client?.close().catch(() => {});
+  }, probeBudget(deadline ?? Infinity, 10000));
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true, signal: abort.signal });
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true, signal: abort.signal, connectDeadline: deadline });
     let interruptError = null;
     try {
       try {
@@ -1593,7 +1597,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     // RPC acknowledgement is not proof that the turn stopped. Read the exact
     // handle until terminal; never resolve from a later turn on this thread.
     let result = null;
-    for (const deadline = Date.now() + 5000; Date.now() < deadline;) {
+    for (const until = Math.min(deadline ?? Infinity, Date.now() + 5000); Date.now() < until;) {
       const response = await client.request("thread/read", { threadId, includeTurns: true });
       result = appServerTurnResult(response, threadId, turnId);
       if (!result || result.turnEnded) break;
@@ -1620,7 +1624,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     clearTimeout(timeout);
     // Also clean when the exact-turn poll times out or fails. Cleanup is a
     // separate outcome and never changes interruption confirmation or errors.
-    if (client && interruptSent) Object.assign(backgroundTerminals, await cleanBackgroundTerminals(client, threadId));
+    if (client && interruptSent) Object.assign(backgroundTerminals, await cleanBackgroundTerminals(client, threadId, deadline));
     await client?.close().catch(() => {});
   }
 }
@@ -1663,6 +1667,9 @@ export async function runAppServerReview(cwd, options = {}) {
       client,
       sourceThreadId,
       () => {
+        if (!admitTurnSubmission(cwd, options, sourceThreadId, client.transport)) {
+          throw Object.assign(new Error("Review stopped before submission."), { turnStatus: "notStarted", turnEnded: true });
+        }
         // Reviews have no durable turn-end recovery; their slot follows the wrapper.
         return client.request("review/start", {
           threadId: sourceThreadId,
@@ -1776,7 +1783,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       emitProgress(options.onProgress, startupWarning, null, { startupWarning });
     }
   };
-  const availability = getCodexAvailability(cwd);
+  const availability = options.availability ?? getCodexAvailability(cwd);
   if (!availability.available) {
     throw Object.assign(new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/fugato:setup`."), { turnStatus: "notStarted" });
   }
@@ -1936,15 +1943,9 @@ export async function runAppServerTurn(cwd, options = {}) {
         client,
         threadId,
         () => {
-          // An owner stop or cancellation recorded before submission wins:
-          // never start a turn the user has already stopped.
-          if (runtimeStopRequested(options.signal)) {
+          if (!admitTurnSubmission(cwd, options, threadId, client.transport)) {
             throw Object.assign(new Error("Turn not started: the job was stopped before submission."), { code: "TURN_NOT_STARTED_STOPPED" });
           }
-          // This is required state, not best-effort progress: a lost reply must
-          // never make a submitted turn look like one that was never sent.
-          if (options.jobId) updateJob(cwd, options.jobId, () => ({ threadId,
-            turnSubmission: { at: new Date().toISOString(), transport: client.transport, threadId } }));
           reservation.submitted();
           concurrencySubmitted = true;
           return requestAcceptance(client, "turn/start", {
@@ -1964,8 +1965,8 @@ export async function runAppServerTurn(cwd, options = {}) {
         { onProgress: options.onProgress, safeProgress: true, onTiming, signal: options.signal,
           onStarted: turnId => {
             if (!turnId) throw new Error("Codex did not return a turn handle; recover this job before continuing.");
-            if (options.jobId) updateJob(cwd, options.jobId, job => job.threadId === threadId && job.turnId === turnId && !budgetEnabled(job.budget) ? null : { threadId, turnId,
-              ...(budgetEnabled(job.budget) ? { budget: advanceBudget({ ...job, threadId, turnId }, Date.now()) } : {}) });
+            if (options.jobId) updateBudgetJob(cwd, options.jobId, (job, now) => job.threadId === threadId && job.turnId === turnId && !budgetEnabled(job.budget) ? null : { threadId, turnId,
+              ...(budgetEnabled(job.budget) ? { budget: advanceBudget({ ...job, threadId, turnId }, now) } : {}) });
             if (options.jobId) stopSteering = startSteeringDrain(cwd, options.jobId, { threadId, turnId,
               request: params => client.request("turn/steer", params, { timeoutMs: 3000 }) });
             releaseAdmission?.();

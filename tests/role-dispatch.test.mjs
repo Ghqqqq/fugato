@@ -6,6 +6,7 @@ import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 import { personaModelsSetup, roleModelsSetup } from "../plugins/codex/scripts/lib/setup-config.mjs";
 import { backendForModel, expandRole } from "../plugins/codex/scripts/lib/roles.mjs";
+import { PERSONAS, PERSONA_IDS, resolveRoster } from "../plugins/codex/scripts/lib/roundtable-personas.mjs";
 import { formatRoleSummary } from "../plugins/codex/scripts/lib/ultra-codex-mode.mjs";
 import { renderRoleTable } from "../plugins/codex/scripts/lib/render.mjs";
 import { renderModels } from "../plugins/codex/scripts/lib/models.mjs";
@@ -145,6 +146,73 @@ test("high-stakes rooms use Astra for each persona except explicit room model ov
   assert.equal(room.members.find(seat => seat.persona === "improver").effort, "medium");
 });
 
+test("setup and roundtable status show the standard Codex seat for every Claude-backed persona role", () => {
+  const f = fixture();
+  const ids = new Set(Object.values(PERSONAS).map(persona => persona.role));
+  roleModelsSetup({ env: f.env, models: [...ids].map(id => `${id}=claude`) });
+  const setup = json(f.call("setup", "--json")), status = json(f.call("roundtable", "status", "--json"));
+  const room = json(call(f, ["roundtable", "start", "--cwd", f.dir, "--roles", PERSONA_IDS.join(","), "--json"], "Review the fixture."));
+  assert.deepEqual(status.personaModels, setup.personaModels);
+  for (const { persona, model, effort } of resolveRoster({ roles: PERSONA_IDS })) {
+    const seat = room.members.find(member => member.persona === persona);
+    assert.deepEqual([seat.backend, seat.model, seat.effort], ["codex", model, effort]);
+    assert.deepEqual(setup.personaModels[persona], {
+      model: { value: model, source: "fallback" }, effort: { value: effort, source: "built-in" }
+    });
+  }
+  const override = personaModelsSetup({ env: f.env, models: ["critic=custom:low"], dryRun: true });
+  assert.deepEqual(override.personaModels.critic, {
+    model: { value: "custom", source: "saved" }, effort: { value: "low", source: "saved" }
+  });
+});
+
+test("role, persona and room mappings prefer whole catalog slugs before parsing a colon effort", () => {
+  const f = fixture(), home = f.env.CODEX_COMPANION_HOME, fetchedAt = new Date().toISOString();
+  fs.mkdirSync(path.join(home, "duet"), { recursive: true });
+  fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({
+    fetched_at: fetchedAt, models: [{ slug: "vendor" }, { slug: "vendor:v1", supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }] }]
+  }));
+  fs.writeFileSync(path.join(home, "duet", "models-snapshot.json"), JSON.stringify({
+    version: 1, source: "app-server", fetchedAt, models: [{ slug: "vendor:high", visibility: "hide" }]
+  }));
+  const settings = ["vendor:v1", "vendor:high", "vendor:v1:low", "vendor@high"];
+  const expected = [["vendor:v1", "high"], ["vendor:high", "medium"], ["vendor:v1", "low"], ["vendor", "high"]];
+  const roles = ["implement", "review", "verify", "debug"];
+  const { table } = roleModelsSetup({ env: f.env, models: roles.map((id, i) => id + "=" + settings[i]) });
+  assert.deepEqual(roles.map(id => [role(table, id).model, role(table, id).effort]), expected);
+  for (const setting of ["vendor:v1:medium", "vendor:v1@medium"]) {
+    assert.throws(() => roleModelsSetup({ env: f.env, models: ["scan=" + setting] }), /effort.*vendor:v1.*low/);
+  }
+  assert.throws(() => personaModelsSetup({ env: f.env, models: ["critic=vendor:unknown@"] }), /vendor:unknown is not listed/);
+  const ids = ["improver", "conjecturer", "critic", "steward"];
+  const mappings = ids.map((id, i) => id + "=" + settings[i]);
+  const { personaModels } = personaModelsSetup({ env: f.env, models: mappings, dryRun: true });
+  assert.deepEqual(ids.map(id => [personaModels[id].model.value, personaModels[id].effort.value]), expected);
+  const room = json(call(f, ["roundtable", "start", "--cwd", f.dir, "--roles", ids.join(","),
+    ...mappings.flatMap(value => ["--persona-model", value]), "--json"], "Review the fixture."));
+  assert.deepEqual(room.members.map(row => [row.model, row.effort]), expected);
+});
+
+test("offline role, persona and room mappings explain and accept explicit colon slugs", () => {
+  const f = fixture();
+  const start = value => call(f, ["roundtable", "start", "--cwd", f.dir, "--roles", "critic", "--persona-model", value, "--json"], "Review.");
+  for (const [setup, id] of [[roleModelsSetup, "implement"], [personaModelsSetup, "critic"]]) {
+    assert.throws(() => setup({ env: f.env, models: [id + "=vendor:v1"] }), /vendor:v1@/);
+  }
+  const invalid = start("critic=vendor:v1");
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Invalid persona effort\..*vendor:v1@/);
+  for (const [setting, model, effort] of [["vendor:low@", "vendor:low", "high"], ["vendor:v1@low", "vendor:v1", "low"], ["vendor:low", "vendor", "low"]]) {
+    const { table } = roleModelsSetup({ env: f.env, models: ["implement=" + setting], dryRun: true });
+    const row = role(table, "implement");
+    const { critic } = personaModelsSetup({ env: f.env, models: ["critic=" + setting], dryRun: true }).personaModels;
+    const [seat] = json(start("critic=" + setting)).members;
+    for (const pair of [[row.model, row.effort], [critic.model.value, critic.effort.value], [seat.model, seat.effort]]) {
+      assert.deepEqual(pair, [model, effort]);
+    }
+  }
+});
+
 test("permission hook accepts fresh role flags and declines invalid combinations", () => {
   const f = fixture();
   const env = { ...f.env, PATH: path.dirname(launcher) };
@@ -208,4 +276,32 @@ test("Claude role overrides render across setup, models and SessionStart, block 
   assert.deepEqual(role(reset.table, "verify"), {
     id: "verify", backend: "codex", model: "gpt-6.2-astra", effort: "xhigh", source: "built-in"
   });
+});
+
+test("pair and duel disclose roleless Codex fallbacks for Claude-backed roles before dispatch", () => {
+  const f = fixture("task-ok");
+  const settings = { implement: ["gpt-6.2-sol", "high"], verify: ["gpt-6.2-astra", "xhigh"], architect: ["gpt-6.2-astra", "xhigh"] };
+  const configured = roleModelsSetup({ env: f.env, cwd: f.repo, models: Object.keys(settings).map(id => id + "=claude") });
+  for (const [id, [model, effort]] of Object.entries(settings)) {
+    assert.throws(() => expandRole(configured.table, { role: id, model, effort }), /Claude subagent/);
+  }
+  const read = file => fs.readFileSync(new URL("../plugins/codex/" + file, import.meta.url), "utf8");
+  for (const mode of ["pair", "duel"]) {
+    const result = f.call(mode, "status", "--for-command");
+    assert.equal(result.status, 0, result.stderr);
+    for (const [id, [model, effort]] of Object.entries(settings)) {
+      const example = `${id} (claude) → --model ${model} --effort ${effort}`;
+      assert.equal(result.stdout.includes(example), mode !== "pair" || id !== "architect", result.stdout);
+    }
+    for (const file of [`commands/${mode}.md`, `prompts/protocol/${mode}.md`, "prompts/protocol/core.md"]) {
+      const text = read(file);
+      assert.match(text, /Claude.*Codex fallback.*--model.*--effort.*(?:omit|without).*--role/i, file);
+      assert.match(text, /(?:tell the user|announce|report).*fallback/i, file);
+    }
+  }
+  const flags = f.call("duel", "status", "--for-command").stdout.match(/verify \(claude\) → (--model \S+ --effort \w+)/)[1].split(" ");
+  const report = direct(call(f, ["task", ...flags, "--sandbox", "read-only"], "Verify the fixture."));
+  assert.equal(report.status, "completed");
+  const turn = f.state().lastTurnStart;
+  assert.deepEqual([turn.model, turn.effort, turn.sandboxPolicy.type], [...settings.verify, "readOnly"]);
 });

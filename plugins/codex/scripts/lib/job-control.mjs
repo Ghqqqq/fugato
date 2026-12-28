@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { getSessionRuntimeStatus } from "./codex.mjs";
 import { formatActivity, snippet } from "./activity.mjs";
 import { summarizeUsage } from "./run-journal.mjs";
-import { getConfig, importLegacyJob, listJobs, readJobFile, resolveJobFile, unresolvedTask, updateJob, visibleJobs, withoutPrivateActivity } from "./state.mjs";
+import { deadOwnerWait, getConfig, importLegacyJob, listJobs, readJobFile, lookupJobFile, unresolvedTask, updateJob, visibleJobs, withoutPrivateActivity } from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -197,10 +197,10 @@ export function enrichJob(job, options = {}) {
 export function readStoredJob(workspaceRoot, jobId) {
   // A malformed lookup reference is absent, never a job-file path.
   if (typeof jobId !== "string" || !/^[A-Za-z0-9_-]+$/.test(jobId)) return null;
-  let jobFile = resolveJobFile(workspaceRoot, jobId);
+  let jobFile = lookupJobFile(workspaceRoot, jobId);
   // Unknown here: it may have been written under an earlier release's state
   // location (for example before the plugin was renamed). Merge it in once.
-  if (!fs.existsSync(jobFile) && importLegacyJob(workspaceRoot, jobId)) jobFile = resolveJobFile(workspaceRoot, jobId);
+  if (!fs.existsSync(jobFile) && importLegacyJob(workspaceRoot, jobId)) jobFile = lookupJobFile(workspaceRoot, jobId);
   if (!fs.existsSync(jobFile)) {
     return null;
   }
@@ -283,7 +283,7 @@ function deadReviewWrapperPatch(latest) {
     recovered: true,
     recoveredAt: now,
     recovery,
-    ...(reason ? { workerStatus: status, interruptionReason: reason, interruptionConfirmed: false } : {}),
+    ...(reason ? { workerStatus: status, interruptionReason: reason, interruptionConfirmed: notStarted } : {}),
     ...(latest.rawOutputFile ? { rawOutputFile: latest.rawOutputFile } : {}),
     ...(latest.resultFile ? { resultFile: latest.resultFile } : {})
   };
@@ -302,7 +302,7 @@ function deadReviewWrapperPatch(latest) {
     recoveredAt: now,
     recovery,
     blockers: [blocker],
-    ...(reason ? { interruptionReason: reason, interruptionConfirmed: false } : {}),
+    ...(reason ? { interruptionReason: reason, interruptionConfirmed: notStarted } : {}),
     ...(latest.logFile ? { logFile: latest.logFile } : {}),
     rawOutputFile: latest.rawOutputFile ?? null,
     resultFile: latest.resultFile ?? null
@@ -347,9 +347,10 @@ export function reconcileDeadReviewWrapper(workspaceRoot, job, stored = undefine
 }
 
 function repairActiveJob(workspaceRoot, job, stored) {
-  if (["queued", "running"].includes(job.status) && stored?.status && !["queued", "running"].includes(stored.status)) {
+  const repairOwner = deadOwnerWait(stored) ? stored : stored && deadOwnerWait(job) ? job : null;
+  if (repairOwner || (["queued", "running"].includes(job.status) && stored?.status && !["queued", "running"].includes(stored.status))) {
     // Recheck under the publication lock and use only the public index fields.
-    updateJob(workspaceRoot, job.id, () => null);
+    updateJob(workspaceRoot, job.id, () => null, { repairOwner });
     return listJobs(workspaceRoot).find(row => row.id === job.id) ?? job;
   }
   if (stored !== undefined && reconcileDeadReviewWrapper(workspaceRoot, job, stored)) {
@@ -421,10 +422,10 @@ export function buildStatusSnapshot(cwd, options = {}) {
   // Tasks need their private record to be observable. Keep legacy index-only
   // review listings; retention removes dangling entries under the state lock.
   const workspaceJobs = listJobs(workspaceRoot).filter(job =>
-    job.jobClass !== "task" || !["queued", "running"].includes(job.status) || fs.existsSync(resolveJobFile(workspaceRoot, job.id)));
+    job.jobClass !== "task" || !["queued", "running"].includes(job.status) || fs.existsSync(lookupJobFile(workspaceRoot, job.id)));
   const scopedJobs = options.all ? workspaceJobs : filterJobsForCurrentSession(workspaceJobs, options);
   const repaired = scopedJobs.map(job => {
-    if (!["queued", "running"].includes(job.status)) return job;
+    if (!["queued", "running"].includes(job.status) && !deadOwnerWait(job)) return job;
     recordForJob(job);
     return repairActiveJob(workspaceRoot, job, storedRecords.get(job.id));
   });

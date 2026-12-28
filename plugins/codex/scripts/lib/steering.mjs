@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { answerableQuestion } from "./job-runtime.mjs";
 import { redactActivity } from "./activity.mjs";
+import { redactReportText } from "./worker-report.mjs";
 import { resolveJobFile, tryAcquirePidLock } from "./state.mjs";
 
 const ACTIVE = new Set(["queued", "running"]);
@@ -199,7 +200,7 @@ export async function drainGeminiNotes(cwd, jobId, { turnId = null, reserveForRe
       if (row.status !== "queued" || typeof row.text !== "string" || !sanitizeGeminiText(row.text)) continue;
       drained.push({
         id: row.deliveryId,
-        text: row.text,
+        text: redactReportText(row.text),
         source: GEMINI_SOURCES.has(row.source) ? row.source : "chair-steer",
         at: row.at ?? appliedAt
       });
@@ -243,7 +244,7 @@ export async function finalizeUnconsumedGeminiNotes(cwd, jobId) {
       if ((!uncertain && row.status !== "queued") || typeof row.text !== "string") continue;
       // Denial guidance already travels with its blocker or deniedActions entry.
       if ((uncertain || row.source !== "denial-guidance") && sanitizeGeminiText(row.text)) {
-        unconsumed.push({ id: row.deliveryId, text: row.text, ...(uncertain ? { status: "unknown" } : {}) });
+        unconsumed.push({ id: row.deliveryId, text: redactReportText(row.text), ...(uncertain ? { status: "unknown" } : {}) });
       }
       if (uncertain) {
         finish(row, "unknown", "acknowledgement_missing");
@@ -311,10 +312,18 @@ export async function handoffSteering(cwd, jobId, { deliveryId, text, sessionId,
 // submitting state survives a crash and is never submitted again on restart.
 export function startSteeringDrain(cwd, jobId, { threadId, turnId, request, onError = () => {} }) {
   const jobFile = resolveJobFile(cwd, jobId);
-  let stopped = false, pending = null;
+  let stopped = false, pending = null, idle = null, skipped = 0;
   const drain = async () => {
     while (!stopped) {
-      if (!fs.existsSync(inboxPath(jobFile))) return;
+      // persist() publishes by rename. Only cache the generation observed
+      // BEFORE a locked empty read, so a concurrent publish wakes the next poll.
+      const info = fs.statSync(inboxPath(jobFile), { bigint: true, throwIfNoEntry: false });
+      if (!info) { idle = null; return; }
+      const generation = `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}:${info.size}`;
+      // Recheck once a second even on filesystems with coarse timestamps
+      // and recycled inode numbers, well inside the sender's six-second wait.
+      if (idle === generation && ++skipped < 10) return;
+      skipped = 0;
       const row = await locked(jobFile, (inbox, job) => {
         const row = inbox.deliveries.find(row => row.status === "queued");
         if (!row || stopped) return { changed: false, value: null };
@@ -325,7 +334,8 @@ export function startSteeringDrain(cwd, jobId, { threadId, turnId, request, onEr
         else Object.assign(row, { status: "submitting", threadId, turnId, submittedAt: now() });
         return { changed: true, value: { ...row } };
       });
-      if (!row) return;
+      if (!row) { idle = generation; return; }
+      idle = null;
       if (row.status !== "submitting") continue;
       let status, reason;
       try {

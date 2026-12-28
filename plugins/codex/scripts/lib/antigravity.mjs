@@ -7,9 +7,9 @@ import { AcpClient } from "./acp-client.mjs";
 import { agentMessageActivity, itemActivity, planActivity, snippet } from "./activity.mjs";
 import { executableOnPath } from "./process.mjs";
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
-import { redactDenialCredentials } from "./worker-report.mjs";
+import { parseStructuredReport, redactCommandCredentials, redactDenialCredentials, redactReportText } from "./worker-report.mjs";
 import { acquireConcurrency } from "./concurrency.mjs";
-import { ASK_PARENT, PARENT_BRIDGE_ENV, PARENT_BRIDGE_SERVER } from "./job-runtime.mjs";
+import { ASK_PARENT, PARENT_BRIDGE_ENV, PARENT_BRIDGE_SERVER, admitTurnSubmission, recordTurnBudgetEnd } from "./job-runtime.mjs";
 import { readJobFile, resolveJobFile, tryAcquirePidLock, updateJob } from "./state.mjs";
 import { WORKSPACE_EXEC_CWD_ENV, WORKSPACE_READ_TOOLS, WORKSPACE_READ_TOOL_NAMES } from "./workspace-read-tools.mjs";
 import { approvalArtifactDir, stageApprovalArtifact, verifyApprovalArtifact } from "./approval-artifacts.mjs";
@@ -335,8 +335,8 @@ const policyTarget = value => { const text = redactDenialCredentials(String(valu
 /** @typedef {{ tool: string, code: string, reason: string, target?: string, park?: boolean, targets?: string[], targetsOmitted?: number, allTargets?: string[] }} PolicyVerdict */
 /** @param {any} tool @param {string | null | undefined} executionCwd @param {NodeJS.ProcessEnv} [env] @returns {PolicyVerdict | null} */
 export function acpPolicyDenial(tool, executionCwd, env = process.env) {
-  const name = typeof tool?.name === "string" && tool.name ? tool.name : String(tool?.kind ?? "tool");
-  const deny = (code, reason, target = null) => ({ tool: name, code, reason: redactDenialCredentials(reason), ...(target ? { target: policyTarget(target) } : {}) });
+  const name = redactReportText(typeof tool?.name === "string" && tool.name ? tool.name : String(tool?.kind ?? "tool"));
+  const deny = (code, reason, target = null) => ({ tool: name, code, reason: redactReportText(reason), ...(target ? { target: policyTarget(target) } : {}) });
   if (!tool || typeof tool !== "object") return null;
   if (!executionCwd) return deny("invalid_execution_cwd", "No job execution directory is known for this request.");
   try {
@@ -677,7 +677,7 @@ function normalizeApprovalResult(value) {
   if (value === "once") return { decision: "once" };
   if (value && typeof value === "object" && ["once", "job_grant", "deny"].includes(value.decision)) {
     const guidance = value.decision === "deny" && typeof value.guidance === "string" && value.guidance.trim()
-      ? value.guidance.trim() : undefined;
+      ? redactReportText(value.guidance.trim()) : undefined;
     return { decision: value.decision, ...(guidance ? { guidance } : {}) };
   }
   return { decision: "deny" };
@@ -784,7 +784,7 @@ async function permissionDecision(options, params, binding, turnSignal, requestS
     }
     if (call) call.permission = "denied";
     const guidance = !review?.code && answer.guidance ? answer.guidance : null;
-    const deniedTool = typeof call?.tool?.name === "string" && call.tool.name ? call.tool.name : null;
+    const deniedTool = typeof call?.tool?.name === "string" && call.tool.name ? redactReportText(call.tool.name) : null;
     const deniedTarget = denialTarget(call?.tool);
     blockers.push({ code: review?.code ?? "approval_denied", message: review?.message ?? "Antigravity tool permission was denied or could not be forwarded.",
       method: "session/request_permission", kind: "acp-permission", ...(deniedTool ? { tool: deniedTool } : {}),
@@ -795,7 +795,7 @@ async function permissionDecision(options, params, binding, turnSignal, requestS
     // at its next parent-bridge tool result; if agy ends the turn, the blocker keeps it.
     const guidanceJob = options.jobId ?? options.parentBridge?.jobId ?? null;
     if (guidance && guidanceJob) {
-      const tool = typeof call?.tool?.name === "string" ? call.tool.name : "that tool";
+      const tool = deniedTool ?? "that tool";
       const deliveryId = `denial-${randomUUID()}`;
       await queueGeminiNote(options.parentBridge?.cwd ?? workspaceRoot, guidanceJob, `The parent denied ${tool}. ${guidance}`, { source: "denial-guidance", deliveryId })
         .then(receipt => { if (receipt.status === "queued") guidanceNotes.set(denial, deliveryId); })
@@ -835,7 +835,9 @@ export function commandResult(tool) {
   const output = typeof raw === "string" ? raw : raw?.stdout ?? raw?.text ?? null;
   const exitCode = raw?.exitCode ?? raw?.exit_code ?? null;
   const command = inputCommand(tool.rawInput) ?? (tool.kind === "execute" && typeof tool.title === "string" && tool.title.trim() ? tool.title : null);
+  const cwd = tool.rawInput?.Cwd ?? tool.rawInput?.cwd;
   return { id: tool.toolCallId, type: "commandExecution", command,
+    ...(typeof cwd === "string" && cwd.length <= 4096 && cwd.trim() && !cwd.includes("\0") ? { cwd } : {}),
     title: typeof tool.title === "string" ? tool.title : null,
     status: tool.status === "completed" ? "completed" : tool.status === "failed" ? "failed" : "inProgress",
     exitCode: Number.isInteger(exitCode) ? exitCode : null, aggregatedOutput: output, durationMs: null };
@@ -892,16 +894,16 @@ export function toolActivityItem(tool, diffs) {
   const status = tool.status === "in_progress" || tool.status === "pending" ? "inProgress" : tool.status;
   if (tool.kind === "execute") {
     const command = commandResult(tool);
-    if (command.command !== null) return { ...command, command: redactDenialCredentials(command.command) };
+    if (command.command !== null) return { ...command, command: redactCommandCredentials(command.command) };
   }
   if (fileChangeKinds.has(tool.kind) || diffs.length) {
     return { type: "fileChange", id: tool.toolCallId, status, changes: changedPaths(tool, diffs).map(file => {
       const diff = diffs.find(value => value.path === file);
-      return { path: redactDenialCredentials(file), kind: tool.kind === "delete" ? "delete" : diff?.oldText === null ? "add" : tool.kind === "edit" || diff ? "update" : "unknown",
+      return { path: redactReportText(file), kind: tool.kind === "delete" ? "delete" : diff?.oldText === null ? "add" : tool.kind === "edit" || diff ? "update" : "unknown",
         ...(diff?.oldText === null && typeof diff.newText === "string" ? { content: diff.newText } : {}) };
     }) };
   }
-  return { type: "dynamicToolCall", id: tool.toolCallId, status, tool: redactDenialCredentials(String(tool.name ?? tool.title ?? tool.kind ?? "Antigravity tool")) };
+  return { type: "dynamicToolCall", id: tool.toolCallId, status, tool: redactReportText(String(tool.name ?? tool.title ?? tool.kind ?? "Antigravity tool")) };
 }
 
 export async function listAntigravityModels(cwd, options = {}) {
@@ -957,7 +959,7 @@ export async function runAntigravityTurn(cwd, options = {}) {
   let capture = false, finalMessage = "", messageId = null, toolSinceChunk = false, thought = "", acpUsage = null;
   let model, effort, usage;
   let turnEnded = false, stopReason = null, failure = null, promptPromise = null, cancellationTimer = null;
-  let cancelRequested = false, resolveCancelTimeout;
+  let cancelRequested = false, cancelSent = false, resolveCancelTimeout;
   const cancellationTimeout = new Promise(resolve => { resolveCancelTimeout = resolve; });
   const turnAbort = new AbortController(), tools = new Map(), blockers = /** @type {any[]} */ ([]), jobGrants = new Set();
   // Agent messages seen so far, and that count when the latest denial landed.
@@ -971,7 +973,12 @@ export async function runAntigravityTurn(cwd, options = {}) {
   const messages = new Map();
   const publishMessage = text => {
     if (!text) return;
-    const activity = agentMessageActivity(text, "antigravity");
+    // Redact the fields individually so a credential cannot turn a structured
+    // message into a JSON fragment that exposes otherwise hidden fields.
+    const structured = text.trimStart().startsWith("{") && parseStructuredReport(text);
+    const display = structured ? JSON.stringify({ status: structured.status, summary: redactReportText(structured.summary),
+      ...(structured.question ? { question: redactReportText(structured.question) } : {}) }) : redactReportText(text);
+    const activity = agentMessageActivity(display, "antigravity");
     report(options, "Antigravity message captured.", "working", { activity });
   };
   const publishAnonymous = () => {
@@ -984,7 +991,8 @@ export async function runAntigravityTurn(cwd, options = {}) {
   const abort = () => {
     cancelRequested = true;
     turnAbort.abort();
-    if (!submitted || !threadId || !client) return;
+    if (!submitted || turnEnded || !threadId || !client) return;
+    cancelSent = true;
     try {
       client.cancelPermissionRequests(threadId);
       client.notify("session/cancel", { sessionId: threadId });
@@ -1060,13 +1068,14 @@ export async function runAntigravityTurn(cwd, options = {}) {
             if (descriptor?.type === "dynamicToolCall") item = { ...descriptor, status: item.status };
             activityDescriptors.set(tool.toolCallId, item);
             const activity = itemActivity(item, lifecycle, activityStarts, tool.toolCallId);
+            const redactTitle = tool.kind === "execute" ? redactCommandCredentials : redactReportText;
             report(options, "Antigravity tool activity recorded.", "working", {
-              item: { type: item.type, summary: "Antigravity tool", lifecycle, callId: tool.toolCallId, title: snippet(redactDenialCredentials(String(tool.title ?? tool.name ?? tool.kind ?? "Tool")), 160) }, activity
+              item: { type: item.type, summary: "Antigravity tool", lifecycle, callId: tool.toolCallId, title: snippet(redactTitle(String(tool.title ?? tool.name ?? tool.kind ?? "Tool")), 160) }, activity
             });
             }
             break;
           case "plan": report(options, "Antigravity plan updated.", "planning", { activity: planActivity((Array.isArray(update.entries) ? update.entries : [])
-            .map(entry => ({ step: entry.content, status: entry.status === "in_progress" ? "inProgress" : entry.status }))) }); break;
+            .map(entry => ({ step: redactReportText(entry.content), status: entry.status === "in_progress" ? "inProgress" : entry.status }))) }); break;
           case "usage_update": acpUsage = { used: update.used, size: update.size, ...(update.cost ? { cost: update.cost } : {}) }; break;
         }
       }
@@ -1095,19 +1104,13 @@ export async function runAntigravityTurn(cwd, options = {}) {
     model = configSelection(configuration.options, "model");
     effort = configSelection(configuration.options, "thought_level");
     if (!isGemini(model) || selectedModel !== model) throw new Error("Antigravity did not confirm the selected Gemini model before prompt submission.");
-    if (options.signal?.aborted) throw new Error("Antigravity task interrupted before prompt submission.");
     turnId = `acp-${randomUUID()}`;
-    persist({ threadId, turnId, selectedModel: model, selectedEffort: effort, turnSubmission: { at: new Date().toISOString(), transport: "acp-stdio", threadId } });
+    if (!admitTurnSubmission(cwd, options, threadId, "acp-stdio", { turnId, selectedModel: model, selectedEffort: effort })) {
+      throw new Error("Antigravity task interrupted before prompt submission.");
+    }
     reservation.submitted();
     submitted = true;
     const maxResumes = Number.isInteger(options.maxDenialResumes) ? Math.min(MAX_DENIAL_RESUMES, Math.max(0, options.maxDenialResumes)) : MAX_DENIAL_RESUMES;
-    const cancelPersisted = () => {
-      if (!steeringJobId) return false;
-      try {
-        const stored = readJobFile(resolveJobFile(steeringCwd, steeringJobId));
-        return Boolean(stored?.cancelRequested) || !["running", "queued"].includes(stored?.status);
-      } catch { return false; }
-    };
     let prompt = content, resumeCount = 0;
     for (;;) {
       const promptStart = blockers.length;
@@ -1171,14 +1174,15 @@ export async function runAntigravityTurn(cwd, options = {}) {
       messages.clear();
       messageId = null;
       toolSinceChunk = false;
-      // A stop can arrive while the inbox is drained or be persisted before the
-      // runtime polls it; never start a prompt after either.
-      if (cancelRequested || options.signal?.aborted || cancelPersisted()) break;
       // Guidance whose note a successful drain no longer found already reached the worker.
       const queuedGuidance = new Set(drained.filter(note => note.source === "denial-guidance").map(note => note.id));
       const reasons = fresh.map(value => ({ tool: value.tool, code: value.code, target: value.target, guidance: value.guidance,
         delivered: drainedOk && guidanceNotes.has(value) && !queuedGuidance.has(guidanceNotes.get(value)) }));
       prompt = denialResumeContent(reasons, executionCwd, options, notes.map(note => note.text));
+      if (!admitTurnSubmission(steeringCwd, { jobId: steeringJobId, signal: options.signal }, threadId, "acp-stdio", { turnId }, true)) {
+        cancelRequested = true;
+        break;
+      }
       resumeCount = fresh.length;
       turnEnded = false;
       stopReason = null;
@@ -1187,6 +1191,12 @@ export async function runAntigravityTurn(cwd, options = {}) {
     failure = authenticationError(error);
     if (!submitted) throw notStarted(failure);
   } finally {
+    // A denial may lead to another prompt on the same turn. Only the last
+    // accepted response ends accounting, before progress and ACP teardown.
+    if (turnEnded) {
+      try { recordTurnBudgetEnd(options.signal, threadId, turnId); }
+      catch { /* The companion retries final accounting after cleanup. */ }
+    }
     capture = false; turnAbort.abort();
     for (const text of messages.values()) publishMessage(text);
     clearTimeout(cancellationTimer);
@@ -1260,9 +1270,12 @@ export async function runAntigravityTurn(cwd, options = {}) {
   turnReturned = true;
   return { provider: "antigravity", status, threadId, turnId, finalMessage, reasoningSummary: thought ? [thought] : [],
     turn: { id: turnId, status: turnStatus, error: failure ? { message: failure.message } : null },
-    turnStatus, turnEnded, stopReason, turnInterruptAttempted: cancelRequested && submitted,
+    turnStatus, turnEnded, stopReason, turnInterruptAttempted: cancelSent,
     ...(denialResumes ? { denialResumes } : {}),
-    interruptionConfirmed: stopReason === "cancelled", acpProcessExited: cleanupConfirmed,
+    // Between prompts the preceding denial has already ended and there is
+    // no outstanding request that needs a cancellation acknowledgement.
+    interruptionConfirmed: stopReason === "cancelled" || (cancelRequested && !cancelSent && endedOnDenial && turnEnded),
+    acpProcessExited: cleanupConfirmed,
     ...(blockers.some(blocker => blocker.code === "acp_tree_unconfirmed") ? { acpTreeCleanupUnconfirmed: true } : {}),
     sandbox: "danger-full-access", approvalPolicy: options.onApprovalRequest ? "antigravity-rules+parent-once" : "antigravity-rules+deny",
     model, effort, ...(usage ? { usage } : {}),

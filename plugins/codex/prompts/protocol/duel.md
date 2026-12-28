@@ -1,4 +1,4 @@
-<!-- Fugato protocol duel vb430e38b -->
+<!-- Fugato protocol duel v243c0d01 -->
 
 ## Duel mode
 
@@ -12,6 +12,7 @@
 
 ### Dispatch and relay
 - Use the implementer brief for each party's artifact changes and substantive rework; use the probe brief for read-only attacks, reviews and report-only analysis. Supply the same task criteria and source baseline to both parties; never fork either party (see **Forking context**). Prohibit recursive delegation.
+- If the role for the Codex builder, breaker or design participant points to Claude or Gemini, report the Codex fallback to the user. Pass its built-in `--model` and `--effort` without `--role` as described in **Dispatch**. Keep the separate Claude party unchanged. Use the role header below only for Codex rows.
 - Dispatch the Codex party on a fresh thread. Use `implement` for the builder, `verify` for the breaker or `architect` for design/analysis. Apply the high-stakes rule and follow **Dispatch** for returned names, job mapping and fallback restrictions:
   `Agent(subagent_type: "fugato:codex-native", description: "<duel role>", prompt: "DUET: --role <id> --normal\n<brief>")`
 - Fix the Codex thread's sandbox by role at initial dispatch: a builder uses the default writable sandbox for the whole task; a breaker or analysis thread starts with `--sandbox read-only` and remains read-only. Native `SendMessage` follow-ups inherit the recorded sandbox when no override is given. Keep the role's sandbox by never passing a `--sandbox` override on follow-ups; a role change needs a fresh thread. Keep builder rebuttal/refutation steps read-only through the brief: `do not edit; respond only`, while retaining its writable sandbox. Preserve explicit user model, effort and speed choices.

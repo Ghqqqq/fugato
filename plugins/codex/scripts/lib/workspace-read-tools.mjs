@@ -344,7 +344,8 @@ async function runGitBounded(cwd, args, { maxBytes, timeoutMs = GIT_TIMEOUT_MS, 
         if (remaining > 0) stdoutChunks.push(chunk.subarray(0, remaining));
         stdoutBytes = maxBytes;
         capped = true;
-        try { child.kill("SIGKILL"); } catch { /* process already exited */ }
+        // Drain the rest without buffering. Only the final exit status can
+        // distinguish a successful truncated read from partial error output.
         return;
       }
       stdoutChunks.push(chunk);
@@ -370,7 +371,7 @@ async function runGitBounded(cwd, args, { maxBytes, timeoutMs = GIT_TIMEOUT_MS, 
 
 async function isInsideGitWorkTree(workspaceRoot) {
   const res = await runGitBounded(workspaceRoot, [...GIT_SAFE_FLAGS, "rev-parse", "--is-inside-work-tree"], { maxBytes: 1024 });
-  return res.code === 0 && res.stdout.trim() === "true";
+  return res.code === 0 && !res.capped && !res.timedOut && res.stdout.trim() === "true";
 }
 
 // Filters are named by configuration, so there is no single -c switch for
@@ -522,8 +523,8 @@ export async function workspaceGrep(args, workspaceRoot) {
   ];
   const res = await runGitBounded(workspaceRoot, gitArgs, { maxBytes: GREP_MAX_BYTES, attrSource: true });
   if (res.timedOut) throw new WorkspaceToolError("workspace_grep timed out after 10s.");
-  if (!res.capped && res.code === 1) return "No matches.";
-  if (!res.capped && res.code !== 0) throw new WorkspaceToolError(res.stderr || `git grep failed with exit code ${res.code}.`);
+  if (res.code === 1 && !res.stdout) return "No matches.";
+  if (res.code !== 0) throw new WorkspaceToolError(res.stderr || `git grep failed with exit code ${res.code}.`);
   const rawLines = res.stdout.split("\n");
   if (res.capped && rawLines.length > 1) rawLines.pop();
   const matches = [];
@@ -581,6 +582,35 @@ function gitPath(workspaceRoot, inputPath) {
   return segments.join("/") || ".";
 }
 
+// Never forward user-supplied revision text to a porcelain command. In
+// particular, a pair of blob IDs could bypass the directory pathspec.
+async function resolveGitRevision(cwd, flags, revision, type = "commit") {
+  if (/^[-/]|(?:^|\/)\.{1,2}(?:\/|$)|\.\./.test(revision)) {
+    throw new WorkspaceToolError("Expected a local Git revision, not a path or option.");
+  }
+  const verified = await runGitBounded(cwd, [...flags, "rev-parse", "--verify", "--end-of-options",
+    `${revision}^{${type}}`], { maxBytes: 128 });
+  const oid = verified.stdout.trim();
+  if (verified.timedOut) throw new WorkspaceToolError("Git revision verification timed out.");
+  if (verified.code !== 0 || verified.capped || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid)) {
+    throw new WorkspaceToolError(`The requested revision does not resolve to a locally available ${type}.`);
+  }
+  return oid;
+}
+
+async function resolveGitRange(cwd, flags, value, type) {
+  const parts = value.split(/(\.{2,3})/);
+  if (parts.length === 1) return resolveGitRevision(cwd, flags, value, type);
+  const [left, dots, right] = parts;
+  if (parts.length !== 3 || (!left && !right) || right.startsWith("/")) {
+    throw new WorkspaceToolError("Invalid Git revision range.");
+  }
+  // Keep commits for merge-base calculation, including annotated tags.
+  const from = await resolveGitRevision(cwd, flags, left || "HEAD");
+  const to = await resolveGitRevision(cwd, flags, right || "HEAD");
+  return from + dots + to;
+}
+
 export async function workspaceGitRead(args, workspaceRoot) {
   assertPlainArgs(args, ["op", "path", "rev", "base", "staged", "max_count"], "workspace_git_read");
   if (!["status", "log", "diff", "show"].includes(args.op)) {
@@ -604,23 +634,26 @@ export async function workspaceGitRead(args, workspaceRoot) {
     subArgs = ["status", "--short", "--branch", "--ignore-submodules=dirty", "--", safePath];
   } else if (args.op === "log") {
     if (args.staged === true) throw new WorkspaceToolError("staged is only supported for diff.");
-    const range = base && rev ? `${base}..${rev}` : base ? `${base}..HEAD` : rev ?? null;
+    const range = base
+      ? await resolveGitRevision(workspaceRoot, flags, base) + ".." + await resolveGitRevision(workspaceRoot, flags, rev ?? "HEAD")
+      : rev && await resolveGitRange(workspaceRoot, flags, rev, "commit");
     subArgs = ["log", "--no-ext-diff", "--no-textconv", "--no-color", "-n", String(maxCount ?? 20), ...(range ? [range] : []), "--", safePath];
   } else if (args.op === "diff") {
     if (maxCount !== undefined) throw new WorkspaceToolError("max_count is only supported for log.");
     if (args.staged && rev !== undefined) throw new WorkspaceToolError("staged diff cannot be combined with rev; use base instead.");
-    subArgs = ["diff", "--ignore-submodules=dirty", "--no-ext-diff", "--no-textconv", "--no-color", ...(args.staged ? ["--cached"] : []), ...(base ? [base] : []), ...(rev ? [rev] : []), "--", safePath];
+    // Outside a worktree Git can implicitly interpret revisions as two
+    // filesystem paths (--no-index), even with an explicit "--".
+    if (!await isInsideGitWorkTree(workspaceRoot)) throw new WorkspaceToolError("git diff requires a verified Git worktree.");
+    const revisions = [];
+    for (const value of [base, rev]) {
+      if (value) revisions.push(await resolveGitRange(workspaceRoot, flags, value, "tree"));
+    }
+    subArgs = ["diff", "--ignore-submodules=dirty", "--no-ext-diff", "--no-textconv", "--no-color", ...(args.staged ? ["--cached"] : []), ...revisions, "--", safePath];
   } else {
     if (base !== undefined || args.staged === true || maxCount !== undefined) {
       throw new WorkspaceToolError("show accepts only optional rev and path arguments.");
     }
-    const verified = await runGitBounded(workspaceRoot, [...flags, "rev-parse", "--verify", "--end-of-options",
-      `${rev ?? "HEAD"}^{commit}`], { maxBytes: 128 });
-    const commit = verified.stdout.trim();
-    if (verified.timedOut) throw new WorkspaceToolError("Git commit verification timed out.");
-    if (verified.code !== 0 || verified.capped || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) {
-      throw new WorkspaceToolError("The requested revision does not resolve to a locally available commit.");
-    }
+    const commit = await resolveGitRevision(workspaceRoot, flags, rev ?? "HEAD");
     subArgs = ["show", "--no-ext-diff", "--no-textconv", "--no-color", commit, "--", safePath];
   }
 
@@ -629,7 +662,7 @@ export async function workspaceGitRead(args, workspaceRoot) {
     attrSource: args.op === "status" || args.op === "diff" || args.op === "show"
   });
   if (res.timedOut) throw new WorkspaceToolError(`git ${args.op} timed out after 10s.`);
-  if (!res.capped && res.code !== 0) {
+  if (res.code !== 0) {
     if (/unable to read|could not (?:read|fetch)|bad object|missing (?:blob|tree|object)|invalid object|promisor remote|unable to find/i.test(res.stderr)) {
       throw new WorkspaceToolError(`Git object unavailable locally: ${res.stderr}`);
     }

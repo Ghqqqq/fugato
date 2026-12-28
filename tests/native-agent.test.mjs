@@ -11,6 +11,7 @@ import { registerRoundtableNotifier, stopRoundtableMember } from "../plugins/cod
 import { mapPermissionPolicy } from "../plugins/codex/scripts/lib/permission-policy.mjs";
 import { validateAntigravityTask } from "../plugins/codex/scripts/lib/backends.mjs";
 import { isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
+import { upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import * as forum from "../plugins/codex/scripts/lib/forum.mjs";
 import { resolveRoster } from "../plugins/codex/scripts/lib/roundtable-personas.mjs";
 
@@ -405,7 +406,7 @@ test("failed, claimed and omitted checks cannot establish a pass in reportMarkdo
   const report = { status: "completed", worker: "Ada", jobId: "task-1", summary: "Done", next: null, details: null,
     checks: { ran: ["npm test: exit 1, failed"], claimed: ["manual check"], omitted: 3, failed: 1 } };
   const card = JSON.stringify(reportMarkdown({ text: JSON.stringify(report) }, { viewport: { columns: 100 } }));
-  assert.match(card, /1 captured/); assert.match(card, /1 failed/); assert.doesNotMatch(card, /passed/);
+  assert.match(card, /1 shown/); assert.match(card, /1 failed/); assert.match(card, /3 not shown/); assert.doesNotMatch(card, /passed/);
 });
 
 test("release only the reservation token of a denied pre-spawn Agent call", async () => {
@@ -449,8 +450,36 @@ test("quoted Windows drive and UNC paths reach stat with original separators", a
     h.$.fs.stat = async p => { paths.push(p); return { kind: "dir", realPath: p }; };
     h.$.session.cwd = async () => "C:\\base";
     await h.spawnAgent(); await h.turn("t", `DUET: --cwd "${cwd}"\nWork here`);
-    assert.equal(paths.at(-1), cwd);
+    assert.deepEqual(paths.slice(-2), [cwd, "/plugin/scripts/codex-companion.mjs"]);
     assert.equal(h.requests("task")[0].cwd, cwd);
+  }
+});
+
+test("native replay delivers the companion's recovered launch stop without a new task", async () => {
+  for (const [reason, status] of [["cancelled_by_user", "cancelled"], ["owner_lost", "interrupted"]]) {
+    const h = host(), cwd = makeTempDir("native-recover-");
+    await h.spawnAgent();
+    await h.turn("first");
+    const { jobId, threadId, answeredTurn, answer, finishedAt, ...intentOnly } = h.state();
+    const job = { ...h.jobs.get(jobId), id: "task-" + reason, workspaceRoot: cwd, jobClass: "task", status: "queued",
+      createdAt: "2000-01-01T00:00:00Z", threadId: null, launcherPid: 2147483647, turnSubmission: null, cancelRequested: { reason } };
+    upsertJob(cwd, job); writeJobFile(cwd, job.id, job);
+    h.jobs.clear();
+    h.jobs.set(job.id, job);
+    await h.$.store.set(key, { ...intentOnly, status: "running" });
+    h.reload();
+    h.spawn = ({ argv }) => {
+      assert.equal(argv[2], "wait");
+      const result = run(process.execPath, [companionScript, "wait", job.id, "--direct", "--session", "S",
+        "--owner", flag(argv, "--owner"), "--timeout-sec", "1"], { cwd });
+      const snapshot = run(process.execPath, [companionScript, "status", job.id, "--json", "--session", "S"], { cwd });
+      h.jobs.set(job.id, JSON.parse(snapshot.stdout).job);
+      return { exitCode: result.status, stdout: result.stdout, stderr: result.stderr };
+    };
+    const replay = await h.step("first");
+    assert.equal(replay.status, status);
+    assert.equal(h.state().answer.status, status);
+    assert.equal(h.requests("task").length, 1);
   }
 });
 

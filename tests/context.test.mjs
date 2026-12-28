@@ -51,6 +51,18 @@ test("git context precedes the task, bounds changed paths and skips non-git/opt-
   assert.ok(f.state().lastTurnStart.rawPrompt.startsWith(context + "Context brief."));
 });
 
+test("declared skills under HOME skip aliases of an unselected profile", () => {
+  const home = makeTempDir(), pluginRoot = path.join(home, "plugin"), cwd = path.join(home, "repo");
+  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, "profile") };
+  put(path.join(pluginRoot, "agents", "worker.md"), "---\nskills: [review]\n---\n");
+  put(path.join(home, ".claude", "skills", "review", "SKILL.md"), "OTHER_PROFILE");
+  put(path.join(env.CLAUDE_CONFIG_DIR, "skills", "review", "SKILL.md"), "SELECTED_PROFILE");
+  fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
+  fs.symlinkSync(path.join(home, ".claude", "skills"), path.join(cwd, ".claude", "skills"), "dir");
+  const options = { agentType: "worker", pluginRoot, cwd };
+  assert.match(prepareClaudeSkills(options, env).text, /SELECTED_PROFILE/);
+});
+
 test("only declared agent skills cross over as supported items or bounded fallback text", t => {
   const root = makeTempDir("duet-skills-"), repo = path.join(root, "repo"), pluginRoot = path.join(root, "plugin");
   const env = { ...process.env, HOME: path.join(root, "home"), USERPROFILE: path.join(root, "home"), CLAUDE_CONFIG_DIR: path.join(root, "home", ".claude") };
@@ -176,6 +188,27 @@ test("adversarial submissions and previously stranded review slots belong to the
   const next = acquire();
   assert.ok(next);
   next.release();
+});
+
+test("missing and unreadable dead reservations expire after a day of observed uncertainty only", t => {
+  const root = makeTempDir("missing-slots-"), env = { ...process.env, CODEX_COMPANION_HOME: root };
+  const ledger = path.join(root, "duet", "concurrency", "slots.json");
+  const files = ["missing", "broken", "unresolved", "live"].map(name => path.join(root, name + ".json"));
+  const day = 86400000;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  put(files[1], "{");
+  put(files[2], JSON.stringify({ result: { turnEnded: false } }));
+  put(ledger, JSON.stringify(files.map((jobFile, i) => ({ jobFile, token: String(i), submitted: true,
+    pid: i === 3 ? process.pid : 2147483647 }))));
+  const admit = () => tryAcquireConcurrency({ limit: 3, env });
+  assert.equal(admit(), null);
+  now += day - 1;
+  assert.equal(admit(), null);
+  now++;
+  const next = admit();
+  assert.ok(next); next.release();
+  assert.deepEqual(JSON.parse(fs.readFileSync(ledger)).map(slot => slot.jobFile), files.slice(2));
 });
 
 test("a queued watchdog handles a wake before admission and an ordinary expiry still aborts", async t => {

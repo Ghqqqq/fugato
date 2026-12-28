@@ -18,7 +18,7 @@ export type CodexNativeActivity = {
   models?: Record<string, string>;
 };
 
-export type CodexLiveBackend = 'codex' | 'antigravity';
+export type CodexLiveBackend = 'codex' | 'antigravity' | 'claude';
 
 export type CodexLiveUsage = {
   inputTokens?: number;
@@ -62,6 +62,13 @@ export type CodexLiveJob = {
   backend?: CodexLiveBackend;
   threadId?: string;
   label: string;
+  // Engine identities. Names are optional and can be shared by two agents.
+  agentId?: string;
+  parentId?: string;
+  // Latest context reading, distinct from cumulative per-model usage.
+  tokenCount?: number;
+  // Everything through this message is stable. Reproject the tail after it.
+  claudeCursor?: { after: string; seq: number; toolUses: number };
   agentName?: string;
   role?: string;
   homeDir?: string;
@@ -180,12 +187,13 @@ export type CodexLiveState = {
   hiddenRoomIds?: string[];
   // Clear time in epoch milliseconds, including finished jobs outside the cache.
   hiddenFinishedBefore?: number;
-  spinnerTick?: number;
   // Eligibility is computed by the poller; lifecycle metadata survives reloads.
   recentEndedIds?: string[];
   sessionId?: string;
   seenJobIds?: string[];
   autoOpenedJobIds?: string[];
+  // Failures the pane has not been on screen for yet.
+  unseenFailedIds?: string[];
   firstEndedAtMs?: Record<string, number>;
   historyPage?: number;
   // Discovery health is independent of an individually readable cached job.
@@ -199,9 +207,26 @@ export type CodexLiveState = {
   approvalsByJob?: Record<string, CodexLiveJobApprovals>;
 };
 
+// The quiet line outside the pane, in words ready to draw. It is a value of its
+// own so that its readers redraw when it changes, not on every view update.
+export type CodexLiveLine = {
+  // Up to three names, longest-running first; empty above three. `age` is the
+  // longest run in whole minutes.
+  working?: { count: number; names: string[]; age: string };
+  // Quiet too: questions for Claude, other waits, queued work.
+  waiting: string[];
+  // What needs the person, most urgent first.
+  alerts: { text: string; color: 'error' | 'warning' }[];
+};
+
 declare module 'claude-code' {
   interface PluginState {
-    'fugato-live': { view: CodexLiveState };
+    'fugato-live': {
+      view: CodexLiveState;
+      line: CodexLiveLine | null;
+      // The Claude session in which the person last closed the pane by hand.
+      closedIn: string;
+    };
     fugato: { nativeAgents: Record<string, CodexNativeActivity> };
   }
 }

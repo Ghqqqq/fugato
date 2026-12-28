@@ -4,9 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { makeTempDir, initGitRepo, run, requireLocalSockets } from "./helpers.mjs";
+import { makeTempDir, initGitRepo, run, requireLocalSockets, waitForCondition } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { resolveStateDir, resolveStateRoot, readJobFile, resolveJobFile, updateJob, updateState, updateJobUnderJournalLock } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, resolveStateRoot, readJobFile, resolveJobFile, updateJob, updateState, updateJobUnderJournalLock, journalFinishPending } from "../plugins/codex/scripts/lib/state.mjs";
 import { recordFinishedJob } from "../plugins/codex/scripts/lib/job-runtime.mjs";
 import { startRun, useRun, addEntry, linkJournalJob, finishJournalJob, validateRun, showRun, renderRun, closeRun, listRuns, summarizeUsage, renderUsageTotals, activeRunContext } from "../plugins/codex/scripts/lib/run-journal.mjs";
 import { planRetention, applyRetention, runAutomaticRetention } from "../plugins/codex/scripts/lib/retention.mjs";
@@ -848,6 +848,90 @@ test("age cleanup preserves an unrecorded journal finish until an idempotent ret
   assert.equal(f.rows(runId).filter(row => row.type === "job_finished").length, 1);
 });
 
+test("intentional run retirement releases a failed finish without inventing a report", async t => {
+  for (const cross of [false, true]) {
+    const f = fixture(), runId = f.start(), old = "2000-01-01T00:00:00.000Z";
+    const cwd = cross ? path.join(f.root, "other") : f.cwd;
+    fs.mkdirSync(cwd, { recursive: true });
+    const job = { ...linked({ ...f, cwd }, runId), result: { turnEnded: true }, completedAt: old, updatedAt: old };
+    const file = storeJob(f, job);
+    const rename = fs.renameSync;
+    const failure = t.mock.method(fs, "renameSync", (src, dst) => {
+      if (dst.endsWith(".report.json")) throw new Error("fixture unavailable");
+      return rename(src, dst);
+    });
+    withEnv(f.env, () => recordFinishedJob(job));
+    failure.mock.restore();
+    assert.equal(journalFinishPending(readJobFile(file)), true);
+    age(f, runId);
+    const preview = planRetention({ days: 1, env: f.env });
+    assert.equal(preview.jobs.length, 0);
+    assert.equal(journalFinishPending(readJobFile(file)), true, "preview leaves protection intact");
+    const first = await applyRetention(preview);
+    assert.deepEqual(first.errors, []);
+    assert.equal(first.runsDeleted, 1);
+    const second = planRetention({ days: 1, env: f.env });
+    assert.deepEqual(second.jobs.map(entry => entry.jobId), [job.id]);
+    const index = JSON.parse(fs.readFileSync(path.join(resolveStateDir(cwd, f.env), "state.json"))).jobs[0];
+    for (const record of [readJobFile(file), index]) {
+      assert.equal(record.runId, runId);
+      assert.equal(record.journalFinishedStatus, undefined);
+      assert.equal(Boolean(record.runId && record.journalFinishedStatus !== record.status), true, "older readers retain the job");
+      assert.equal(journalFinishPending(record), false);
+      assert.equal(journalFinishPending({ ...record, id: "different" }), true);
+      assert.equal(journalFinishPending({ ...record, runId: "different" }), true);
+      assert.equal(journalFinishPending({ ...record, runStateDir: f.root }), true);
+    }
+    assert.equal((await applyRetention(second)).jobsDeleted, 1);
+    assert.equal(fs.existsSync(file), false);
+  }
+});
+
+test("missing or damaged journals keep unacknowledged jobs protected", async () => {
+  for (const damage of ["missing", "broken", "truncated"]) {
+    const f = fixture(), runId = f.start(), old = "2000-01-01T00:00:00.000Z";
+    const file = storeJob(f, { ...linked(f, runId), result: { turnEnded: true }, completedAt: old, updatedAt: old });
+    age(f, runId);
+    const plan = planRetention({ days: 1, env: f.env });
+    if (damage === "missing") fs.renameSync(path.dirname(f.file(runId)), path.join(f.root, "absent"));
+    else if (damage === "broken") fs.writeFileSync(f.file(runId), "{broken\n");
+    else fs.appendFileSync(f.file(runId), '{"type":"job_fi');
+    assert.equal((await applyRetention(plan)).runsDeleted, 0);
+    assert.equal(planRetention({ days: 1, env: f.env }).jobs.length, 0);
+    assert.equal(journalFinishPending(readJobFile(file)), true);
+  }
+});
+
+test("retirement retries a busy linked workspace and releases count protection after recovery", async () => {
+  const f = fixture(), runId = f.start(), cwd = path.join(f.root, "other");
+  fs.mkdirSync(cwd);
+  const job = { ...linked({ ...f, cwd }, runId), threadId: null, result: { turnEnded: true },
+    completedAt: "2000-01-01T00:00:00Z", updatedAt: "2000-01-01T00:00:00Z" };
+  const file = storeJob(f, job), state = resolveStateDir(cwd, f.env);
+  const pressure = () => withEnv(f.env, () => updateState(cwd, index => {
+    index.jobs = [index.jobs.find(item => item.id === job.id), ...Array.from({ length: 51 }, (_, i) =>
+      ({ id: "recent-" + i, status: "completed", updatedAt: new Date().toISOString() }))];
+  }));
+  pressure();
+  assert.ok(fs.existsSync(file));
+  age(f, runId);
+  const preview = planRetention({ days: 1, env: f.env });
+  const lock = path.join(state, ".state-lock"), owner = path.join(lock, "owner-" + process.pid + "-abc");
+  fs.mkdirSync(lock); fs.writeFileSync(owner, "");
+  const first = await applyRetention(preview);
+  assert.equal(first.runsDeleted, 0);
+  assert.ok(first.errors.some(error => error.runId === runId));
+  assert.equal(journalFinishPending(readJobFile(file)), true);
+  assert.deepEqual(listRuns(f.cwd, f.env), [], "the retired run cannot be selected again");
+  fs.unlinkSync(owner); fs.rmdirSync(lock);
+  const retry = await applyRetention(planRetention({ days: 1, env: f.env }));
+  assert.deepEqual(retry.errors, []);
+  assert.equal(retry.runsDeleted, 1);
+  assert.equal(journalFinishPending({ ...readJobFile(file), status: "failed" }), false);
+  pressure();
+  assert.equal(fs.existsSync(file), false, "count pruning can evict this old job");
+});
+
 test("applyRetention re-reads linked run journals fresh and preserves jobs on post-plan corruption", async () => {
   const f = fixture(), runId = f.start("Fresh apply", []), old = "2000-01-01T00:00:00.000Z";
   const resultFile = path.join(f.state, "jobs", "task-finish.result.json");
@@ -922,6 +1006,74 @@ test("updateJobUnderJournalLock publishes linkage inside linkJournalJob callback
   }));
   assert.equal(afterLinked.runId, runId);
   assertRefusedClose(afterId);
+});
+
+test("reciprocal explicit links serialize before either workspace lock and exclude concurrent close", async t => {
+  const f = fixture(), other = path.join(f.root, "other");
+  fs.mkdirSync(other);
+  const first = f.start("First", []), second = startRun(other, "second", { goal: "Second", criteria: [] }, f.env).runId;
+  const jobs = [f.cwd, other].map((workspaceRoot, i) => ({ id: "link-" + i, workspaceRoot, jobClass: "task",
+    status: "queued", sessionId: SESSION, request: { run: i ? first : second } }));
+  for (const job of jobs) storeJob(f, job);
+  const state = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
+  const gate = path.join(f.root, "close-attempt"), ready = path.join(f.root, "ready"), contended = path.join(f.root, "contended");
+  // The first process pauses inside beforeStart. The second either takes
+  // the opposite run lock (the old cycle) or waits on the shared outer lock.
+  const launch = i => new Promise(resolve => {
+    const source = `
+      import fs from "node:fs";
+      import { linkJournalJob } from ${JSON.stringify(journalModule)};
+      import { updateJobUnderJournalLock } from ${JSON.stringify(state)};
+      const job = ${JSON.stringify(jobs[i])}, rename = fs.renameSync;
+      const locks = [];
+      fs.renameSync = (src, dst) => {
+        if (dst.endsWith(".state-lock")) {
+          locks.push(dst);
+          try { return rename(src, dst); }
+          catch (error) { fs.writeFileSync(${JSON.stringify(contended)}, ""); throw error; }
+        }
+        return rename(src, dst);
+      };
+      linkJournalJob(job, "brief", process.env, linkage => {
+        fs.writeFileSync(${JSON.stringify(i ? contended : ready)}, "");
+        const wait = new Int32Array(new SharedArrayBuffer(4)), deadline = Date.now() + 5000;
+        while (!fs.existsSync(${JSON.stringify(gate)})) {
+          if (Date.now() >= deadline) throw new Error("close barrier timed out");
+          Atomics.wait(wait, 0, 0, 5);
+        }
+        updateJobUnderJournalLock(job.workspaceRoot, job.id, () => linkage, { lockTimeoutMs: 0 });
+      });
+      console.log(JSON.stringify(locks));
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: f.cwd, env: f.env });
+    let out = "", err = "";
+    child.stdout.on("data", chunk => { out += chunk; });
+    child.stderr.on("data", chunk => { err += chunk; });
+    child.on("close", code => resolve({ code, out, err }));
+  });
+  const a = launch(0);
+  await waitForCondition(() => fs.existsSync(ready), "first link", 5000);
+  const b = launch(1);
+  await waitForCondition(() => fs.existsSync(contended), "reciprocal link", 5000);
+  const rename = fs.renameSync;
+  const spy = t.mock.method(fs, "renameSync", (src, dst) => {
+    if (dst === path.join(f.sessions, ".state-lock")) fs.writeFileSync(gate, "");
+    return rename(src, dst);
+  });
+  let closeError;
+  try { closeRun(other, SESSION, { judgment: "passed", summary: "Too soon" }, second, f.env); }
+  catch (error) { closeError = error; }
+  finally { spy.mock.restore(); }
+  const results = await Promise.all([a, b]);
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.code, 0, result.err);
+    assert.equal(JSON.parse(result.out)[0], path.join(f.sessions, ".state-lock"));
+    const job = jobs[i], linked = readJobFile(path.join(resolveStateDir(job.workspaceRoot, f.env), "jobs", job.id + ".json"));
+    assert.equal(linked.runId, job.request.run);
+    assert.ok(showRun(f.cwd, SESSION, job.request.run, f.env).jobs.some(item => item.jobId === job.id));
+  }
+  assert.equal(closeError?.code, "RUN_HAS_OPEN_ISSUES");
+  assert.ok(closeError.validation.issues.some(item => item.kind === "unfinished_job" && item.jobId === jobs[0].id));
 });
 
 test("codex-companion task dispatch links under one journal lock so interleaved closeRun fails with unfinished_job", () => {

@@ -5,13 +5,14 @@
 // threads keep their bridges across runs; each call finds the turn's owner
 // across workspaces.
 import path from "node:path";
+import fs from "node:fs";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
 import { createJsonLineReader } from "./lib/app-server.mjs";
 import { jobBackend } from "./lib/backends.mjs";
 import { ACTIVE, ASK_PARENT, PARENT_BRIDGE_ENV, recordedThreadJobs, askParentQuestion } from "./lib/job-runtime.mjs";
 import { readRoom, assertChair, readIndex, readThread, readResource, postEvent, renderForum, unreadFooter, EVENT_KINDS } from "./lib/forum.mjs";
-import { readJobFile, resolveJobFile, updateJob } from "./lib/state.mjs";
+import { readJobFile, lookupJobFile, updateJob } from "./lib/state.mjs";
 import { appendActivity } from "./lib/activity.mjs";
 import { acknowledgeGeminiReply, drainGeminiNotes } from "./lib/steering.mjs";
 import { WORKSPACE_EXEC_CWD_ENV, WORKSPACE_READ_TOOLS, resolveWorkspaceExecRoot, callWorkspaceReadTool } from "./lib/workspace-read-tools.mjs";
@@ -22,16 +23,38 @@ const backend = process.env.CODEX_COMPANION_BRIDGE_BACKEND ?? "codex";
 const workspaceRoot = backend === "antigravity" ? resolveWorkspaceExecRoot(process.env[WORKSPACE_EXEC_CWD_ENV]) : null;
 const workspaceTools = workspaceRoot ? [...WORKSPACE_READ_TOOLS, ...WORKSPACE_WRITE_TOOLS] : [];
 const MAX_BRIDGE_TOUCHED_FILES = 500;
+// Lookup can race a cancellation, a new turn or retirement of the private
+// record. Revalidate inside the job lock and hold it through the synchronous
+// mutation. Never hold it while waiting for an answer or sending an MCP reply.
+function ownsTurn(job, current) {
+  return ACTIVE.has(current.status) && !current.cancelRequested && current.id === job.id &&
+    current.workspaceRoot === job.workspaceRoot && jobBackend(current) === backend &&
+    current.threadId === job.threadId && current.turnId === job.turnId &&
+    fs.existsSync(lookupJobFile(job.workspaceRoot, job.id));
+}
+function mutateForTurn(job, mutate, record = null) {
+  let result;
+  try {
+    updateJob(job.workspaceRoot, job.id, current => {
+      if (!ownsTurn(job, current)) throw new Error("Task stopped or turn changed.");
+      result = mutate(current);
+      return record?.(current, result) ?? null;
+    });
+  } catch (error) {
+    // Losing the activity entry must not make the caller retry a completed edit.
+    if (!record || !result?.fileChange) throw error;
+  }
+  return result;
+}
 // Record a confined bridge edit as a file change, so native logs and
 // fugato-live show Update/Write(path) and the turn's touchedFiles include it.
-function recordBridgeFileChange(job, change) {
-  try {
-    updateJob(job.workspaceRoot, job.id, current => ({
-      ...appendActivity(current, [{ type: "fileChange", lifecycle: "completed", status: "completed", path: change.path,
-        kind: change.kind === "create" ? "add" : "update", added: change.added, removed: change.removed }]),
-      bridgeTouchedFiles: [...new Set([...(Array.isArray(current.bridgeTouchedFiles) ? current.bridgeTouchedFiles : []), change.path])].slice(-MAX_BRIDGE_TOUCHED_FILES)
-    }));
-  } catch { /* The edit already happened; a lost activity entry must not fail the tool call. */ }
+function recordBridgeFileChange(current, { result, fileChange: change }) {
+  if (result.isError || !change) return null;
+  return {
+    ...appendActivity(current, [{ type: "fileChange", lifecycle: "completed", status: "completed", path: change.path,
+      kind: change.kind === "create" ? "add" : "update", added: change.added, removed: change.removed }]),
+    bridgeTouchedFiles: [...new Set([...(Array.isArray(current.bridgeTouchedFiles) ? current.bridgeTouchedFiles : []), change.path])].slice(-MAX_BRIDGE_TOUCHED_FILES)
+  };
 }
 const caller = { pid: process.pid, nonce: randomUUID() };
 const validThread = id => typeof id === "string" && /^[A-Za-z0-9._-]{1,120}$/.test(id);
@@ -44,7 +67,7 @@ if (!["codex", "antigravity"].includes(backend) || !cwd || !path.isAbsolute(cwd)
 }
 let resolvedThread = envThread ?? null;
 function startingJob() {
-  const job = readJobFile(resolveJobFile(cwd, envJob));
+  const job = readJobFile(lookupJobFile(cwd, envJob));
   return job.id === envJob && jobBackend(job) === backend ? job : null;
 }
 const boundThread = () => {
@@ -213,14 +236,13 @@ process.stdin.on("data", createJsonLineReader(async line => {
         }
         const threadId = boundThread();
         const turnId = _meta?.["x-codex-turn-metadata"]?.turn_id;
-        const job = threadId && !(typeof _meta?.threadId === "string" && _meta.threadId !== threadId)
-          ? await jobForTurn(threadId, validTurn(turnId) ? turnId : null) : null;
+        const job = threadId && !(typeof _meta?.threadId === "string" && _meta.threadId !== threadId) && (turnId === undefined || validTurn(turnId))
+          ? await jobForTurn(threadId, turnId) : null;
         if (questionCall?.signal.aborted) break;
         if (!job) { send({ id: message.id, result: { ...result("No Fugato task is listening on this thread right now. Proceed on a conservative assumption within the authorized scope and report it."), isError: true } }); break; }
         activeJob = job;
         if (workspaceTool && WORKSPACE_WRITE_TOOL_NAMES.includes(name)) {
-          const outcome = callWorkspaceWriteTool(name, args === undefined ? {} : args, workspaceRoot, { env: process.env });
-          if (!outcome.result.isError && outcome.fileChange) recordBridgeFileChange(job, outcome.fileChange);
+          const outcome = mutateForTurn(job, () => callWorkspaceWriteTool(name, args === undefined ? {} : args, workspaceRoot, { env: process.env }), recordBridgeFileChange);
           await reply(withUnreadFooter(outcome.result, name, job), job);
           break;
         }
@@ -239,13 +261,18 @@ process.stdin.on("data", createJsonLineReader(async line => {
               : args?.thread !== undefined ? readThread(roomId, author, args.thread) : readIndex(roomId, author, args ?? {});
             await reply(result(renderForum(view)), job);
           } else {
-            const event = postEvent(roomId, author, args);
+            const event = mutateForTurn(job, current => {
+              const seat = current.request?.roundtable;
+              if (current.sessionId !== job.sessionId || seat?.roomId !== roomId || seat.persona !== persona) throw new Error("Roundtable membership changed.");
+              return postEvent(roomId, author, args);
+            });
             await reply(withUnreadFooter(result(`Posted #${event.seq} ${event.kind} as ${event.author.name} in thread #${event.thread}${event.initial ? "; your first round is now unsealed" : ""}.`), name, job), job);
           }
           break;
         }
         const callId = typeof _meta?.callId === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(_meta.callId) ? _meta.callId : null;
-        const { text, resolution } = await askParentQuestion(job.workspaceRoot, job.id, { question: args.question, options: args.options ?? [], callId }, { caller, turnId: job.turnId, receivedAt, cancelSignal: questionCall.signal });
+        const { text, resolution } = await askParentQuestion(job.workspaceRoot, job.id, { question: args.question, options: args.options ?? [], callId },
+          { caller, turnId: job.turnId, receivedAt, cancelSignal: questionCall.signal, ownsTurn: current => ownsTurn(job, current) });
         const askPayload = withUnreadFooter(result(text), name, job);
         await reply(askPayload, ["interrupted", "cancelled"].includes(resolution) ? null : job);
         break;

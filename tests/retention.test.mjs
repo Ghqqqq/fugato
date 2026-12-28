@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { makeTempDir, run, requireLocalSockets } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { listJobs, resolveStateDir, resolveStateRoot, updateState } from "../plugins/codex/scripts/lib/state.mjs";
+import { importLegacyJob, listJobs, resolveStateDir, resolveStateRoot, tryAcquirePidLock, updateState } from "../plugins/codex/scripts/lib/state.mjs";
 import { resolveCodexRuntimeIdentity } from "../plugins/codex/scripts/lib/codex-home.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { readAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
@@ -20,6 +20,10 @@ import { instructionInventory } from "../plugins/codex/hooks/claude-memory.mjs";
 import { snapshotClaudeSession } from "../plugins/codex/scripts/lib/claude-session-transfer.mjs";
 import { reserveAgentName } from "../plugins/codex/scripts/lib/agent-names.mjs";
 import { recordedThreadJobs } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { tryAcquireConcurrency } from "../plugins/codex/scripts/lib/concurrency.mjs";
+import { reconcileLostTurn } from "../plugins/codex/scripts/codex-companion.mjs";
+import { runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { buildSingleJobSnapshot } from "../plugins/codex/scripts/lib/job-control.mjs";
 
 const DAY = 86400000;
 const cli = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
@@ -87,6 +91,94 @@ function marker(f, name, date = f.old) {
   json(file, {}); fs.utimesSync(file, new Date(date), new Date(date)); return file;
 }
 function plan(f, extra = {}) { return planRetention({ now: f.now, env: f.env, ...extra }); }
+
+test("exact recovery retires only the dead wrapper's slot before retention and readmission", async t => {
+  const f = fixture(), home = process.env.CODEX_COMPANION_HOME;
+  process.env.CODEX_COMPANION_HOME = f.home;
+  t.after(() => { process.env.CODEX_COMPANION_HOME = home; });
+  const lost = seedJob(f, "lost", { jobClass: "task", workspaceRoot: f.cwd, request: { cwd: f.cwd },
+    status: "interrupted", turnId: "lost-turn", result: { status: 1, turnEnded: false, interruptionConfirmed: false } });
+  const ledger = path.join(f.home, "duet", "concurrency", "slots.json");
+  const slot = { jobFile: lost.file, pid: 2147483647, submitted: true, token: "lost" };
+  json(ledger, [slot]);
+  const recovered = await reconcileLostTurn(f.cwd, lost, { turnResult: { threadId: lost.threadId, turnId: lost.turnId,
+    turnStatus: "interrupted", turnEnded: true, turnEndedAt: f.old } });
+  assert.equal(recovered.outcome, "interrupted");
+  assert.deepEqual(JSON.parse(fs.readFileSync(ledger)), []);
+  assert.equal((await applyRetention(plan(f))).jobsDeleted, 1);
+  assert.equal(fs.existsSync(lost.file), false);
+  const next = tryAcquireConcurrency({ limit: 1, env: f.env });
+  assert.ok(next); next.release();
+});
+
+test("pruning previously recovered jobs retires submitted slots even for an unindexed record", async () => {
+  const f = fixture();
+  const jobs = ["indexed", "orphan"].map(id => seedJob(f, id, { jobClass: "task", recovered: true, result: { turnEnded: true } }));
+  json(jobs[0].indexFile, { jobs: [JSON.parse(fs.readFileSync(jobs[0].file))] });
+  const ledger = path.join(f.home, "duet", "concurrency", "slots.json");
+  json(ledger, jobs.map(job => ({ jobFile: job.file, pid: 2147483647, submitted: true, token: job.id })));
+  assert.equal((await applyRetention(plan(f))).jobsDeleted, 2);
+  assert.deepEqual(JSON.parse(fs.readFileSync(ledger)), []);
+  const next = tryAcquireConcurrency({ limit: 1, env: f.env });
+  assert.ok(next); next.release();
+});
+
+test("count pruning releases a recovered reservation and keeps a live reader", () => {
+  const f = fixture(), ended = { threadId: null, jobClass: "task", recovered: true, result: { turnEnded: true },
+    ownerAttached: true, ownerWaitToken: "token", ownerId: "owner" };
+  const old = seedJob(f, "old-count", { ...ended, ownerWaitPid: 2147483647 });
+  const live = seedJob(f, "live-count", { ...ended, ownerWaitPid: process.pid });
+  const ledger = path.join(f.home, "duet", "concurrency", "slots.json");
+  const slot = { jobFile: old.file, pid: 2147483647, submitted: true, token: "submitted" };
+  const active = { ...slot, pid: process.pid, token: "active" };
+  const other = { ...slot, jobFile: path.join(f.root, "other.json"), token: "other" };
+  json(ledger, [slot, active, other]);
+  withEnv(f.env, () => updateState(f.cwd, state => {
+    for (let i = 0; i < 50; i++) state.jobs.push({ id: "recent-" + i, status: "completed", updatedAt: f.recent });
+  }));
+  assert.equal(fs.existsSync(live.file), true);
+  assert.equal(fs.existsSync(old.file), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(ledger)), [active, other]);
+});
+
+test("terminal publication and repair release dead owner waits but preserve a live replacement", async t => {
+  const f = fixture(), home = process.env.CODEX_COMPANION_HOME;
+  process.env.CODEX_COMPANION_HOME = f.home;
+  t.after(() => { process.env.CODEX_COMPANION_HOME = home; });
+  const attachment = { jobClass: "task", workspaceRoot: f.cwd, ownerAttached: true, ownerId: "owner",
+    ownerWaitToken: "old", ownerWaitPid: 2147483647, result: { turnEnded: true } };
+  const stopped = seedJob(f, "stopped", { ...attachment, status: "running", threadId: null });
+  const prior = seedJob(f, "prior", attachment);
+  const live = seedJob(f, "live", { ...attachment, ownerWaitToken: "replacement", ownerWaitPid: process.pid });
+  const untouched = seedJob(f, "untouched", attachment);
+  await runTrackedJob(stopped, async () => ({ jobStatus: "interrupted", exitStatus: 1,
+    payload: { interruptionReason: "owner_lost", interruptionConfirmed: true, turnEnded: true } }));
+  assert.equal(buildSingleJobSnapshot(f.cwd, prior.id).job.ownerAttached, false);
+  for (const job of [stopped, prior]) {
+    const record = JSON.parse(fs.readFileSync(job.file));
+    assert.equal(record.ownerAttached, false);
+    assert.equal(record.ownerWaitPid, null);
+    assert.equal(record.ownerWaitToken, null);
+  }
+  assert.equal(buildSingleJobSnapshot(f.cwd, live.id).job.ownerAttached, true);
+  // A successor can arrive (and even die) between a snapshot's first read
+  // and its repair. The old snapshot cannot detach that new token.
+  const read = fs.readFileSync;
+  const barrier = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    const value = read(file, ...args);
+    if (file === untouched.file) {
+      barrier.mock.restore();
+      json(file, { ...JSON.parse(value), ownerWaitToken: "successor" });
+    }
+    return value;
+  });
+  buildSingleJobSnapshot(f.cwd, untouched.id);
+  assert.equal(JSON.parse(fs.readFileSync(untouched.file)).ownerWaitToken, "successor");
+  const expired = plan(f, { now: f.now + 365 * DAY });
+  assert.deepEqual(expired.jobs.map(job => job.jobId).sort(), [prior.id, stopped.id, untouched.id]);
+  assert.equal((await applyRetention(expired)).jobsDeleted, 3);
+  assert.equal(JSON.parse(fs.readFileSync(live.file)).ownerWaitToken, "replacement");
+});
 function cliResult(f, ...args) {
   const result = run(process.execPath, [cli, "cleanup", ...args], { cwd: f.cwd, env: f.env });
   assert.equal(result.status, 0, result.stderr + result.stdout); return JSON.parse(result.stdout);
@@ -212,6 +304,27 @@ test("retention precedence, default, integer validation and reported one-day cla
   assert.equal(resolveRetentionDays(fallbackEnv), 18);
 });
 
+test("relative Claude configuration cannot choose repository settings for global retention", () => {
+  const f = fixture(), home = path.join(f.root, "home"), alternate = f.env.CLAUDE_CONFIG_DIR;
+  json(path.join(f.cwd, ".claude", "settings.json"), { cleanupPeriodDays: 1 });
+  json(path.join(home, ".claude", "settings.json"), { cleanupPeriodDays: 90 });
+  json(path.join(alternate, "settings.json"), { cleanupPeriodDays: 21 });
+  Object.assign(f.env, { HOME: home, CLAUDE_CONFIG_DIR: ".claude" });
+  seedJob(f, "old");
+  const preview = (env, ...args) => {
+    const result = run(process.execPath, [cli, "cleanup", "--dry-run", "--json", ...args], { cwd: f.cwd, env });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const fallback = preview(f.env);
+  assert.equal(fallback.days, 90);
+  assert.deepEqual(fallback.jobs, []);
+  assert.equal(preview({ ...f.env, CLAUDE_CONFIG_DIR: alternate }).days, 21);
+  const override = { ...f.env, CODEX_COMPANION_RETENTION_DAYS: "8" };
+  assert.equal(preview(override).days, 8);
+  assert.equal(preview(override, "--days", "2").days, 2);
+});
+
 test("only expired, detached, dead-PID ended jobs and their four artifacts are removed", async () => {
   const f = fixture(), gone = seedJob(f, "expired"), recent = seedJob(f, "recent", { completedAt: f.recent });
   const running = seedJob(f, "running", { status: "running" });
@@ -250,6 +363,22 @@ test("only expired, detached, dead-PID ended jobs and their four artifacts are r
   for (let i = 0; i < 51; i++) seedJob(capped, `recent-${i}`, { completedAt: capped.recent, threadId: null });
   const capResult = await applyRetention(plan(capped));
   assert.equal(capResult.jobsDeleted, 0); assert.ok(capResult.errors.length);
+});
+
+test("age pruning requires known endings in both records and rechecks under lock", async () => {
+  const f = fixture(), records = ["paused", "unknown", "private", "index", "active", "changed"].map(id =>
+    seedJob(f, id, { jobClass: "task", result: { turnEnded: false } }));
+  const index = JSON.parse(fs.readFileSync(records[0].indexFile));
+  for (const [i, status] of ["paused", "unknown", "paused", "unknown", "running"].entries()) {
+    if (i !== 3) json(records[i].file, { ...JSON.parse(fs.readFileSync(records[i].file)), status });
+    if (i < 2 || i === 3) index.jobs[i].status = status;
+  }
+  json(records[0].indexFile, index);
+  const preview = plan(f);
+  assert.deepEqual(preview.jobs.map(job => job.jobId), ["changed"]);
+  json(records[5].file, { ...JSON.parse(fs.readFileSync(records[5].file)), status: "paused" });
+  assert.equal((await applyRetention(preview)).jobsDeleted, 0);
+  assert.ok(records.every(job => fs.existsSync(job.file)));
 });
 
 test("all workspaces protect live or unresolved orphans and expire dead orphan and missing records", async () => {
@@ -577,6 +706,50 @@ test("automatic cleanup persists its report, serializes overlapping runs and wai
   } finally { timeoutMock.mock.restore(); clearMock.mock.restore(); connectMock.mock.restore(); }
 });
 
+test("slow workspace scans reserve recovery time and resume past empty workspaces", async t => {
+  const f = fixture(), root = resolveStateRoot(f.env), directory = path.dirname(root);
+  const stale = cwd => seedJob(f, "stale", { jobClass: "task", workspaceRoot: cwd, turnId: "old-turn",
+    status: "interrupted", result: { turnEnded: false, interruptionConfirmed: false } }, cwd);
+  const first = stale(path.join(f.root, "a")), last = stale(path.join(f.root, "z"));
+  for (let i = 0; i < 1000; i++) fs.mkdirSync(path.join(root, "empty-" + i.toString(16).padStart(16, "0")));
+  json(path.join(directory, "retention.json"), { lastRunAt: new Date(f.now).toISOString() });
+  const lstat = fs.lstatSync, visited = [], cursors = [];
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => f.now + elapsed);
+  t.mock.method(fs, "lstatSync", (target, ...args) => {
+    if (path.dirname(target) === root) { elapsed += 4; visited.push(path.basename(target)); }
+    return lstat(target, ...args);
+  });
+  for (let i = 0; i < 2; i++) {
+    elapsed = 0; visited.length = 0;
+    const result = await runAutomaticRetention({ env: f.env, now: f.now });
+    assert.equal(result.reason, "interval");
+    assert.ok(result.reconciliationAttempts > 0);
+    assert.ok(elapsed <= 3500);
+    const saved = JSON.parse(fs.readFileSync(path.join(directory, "maintenance.json")));
+    assert.equal(saved.workspaceCursor, visited.at(-1));
+    cursors.push(saved.jobCursor);
+  }
+  assert.deepEqual(cursors, [first.file, last.file]);
+});
+
+test("marker maintenance starts in the cursor directory without reopening the skipped prefix", async t => {
+  const f = fixture(), root = resolveSessionMarkersRoot(f.env), directory = path.join(f.home, "duet");
+  const session = path.join(root, "z"), cursor = path.join(session, "000.json");
+  for (let i = 0; i < 101; i++) json(path.join(session, String(i).padStart(3, "0") + ".json"), {});
+  for (let i = 0; i < 120; i++) fs.mkdirSync(path.join(root, "earlier-" + i));
+  json(path.join(directory, "maintenance.json"), { markerCursor: cursor });
+  json(path.join(directory, "retention.json"), { lastRunAt: new Date(f.now).toISOString() });
+  const read = fs.readdirSync, visited = [];
+  t.mock.method(fs, "readdirSync", (target, ...args) => {
+    if (path.dirname(target) === root) visited.push(target);
+    return read(target, ...args);
+  });
+  await runAutomaticRetention({ env: f.env, now: f.now });
+  assert.deepEqual(visited, [session]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(directory, "maintenance.json"))).markerCursor, path.join(session, "100.json"));
+});
+
 test("retention removes deleted-job markers and bounded maintenance removes only safe orphan markers", async () => {
   const f = fixture(), expired = seedJob(f, "expired"), retained = seedJob(f, "retained", { completedAt: f.recent });
   const mark = (session, id, file) => {
@@ -637,6 +810,215 @@ test("retention removes deleted-job markers and bounded maintenance removes only
   json(activeJob.file, liveRec); json(activeJob.indexFile, { version: 1, config: {}, jobs: [liveRec] });
   assert.equal((await applyRetention(reactivatePreview)).markersDeleted, 0);
   assert.ok(fs.existsSync(activeMarker));
+});
+
+function retirementFixture() {
+  const f = fixture(), dir = resolveStateDir(f.cwd, f.env), duet = path.join(f.home, "duet");
+  fs.mkdirSync(path.join(dir, "jobs"), { recursive: true });
+  json(path.join(dir, ".legacy-migration.json"), { version: 1, migratedAt: f.old, sources: {}, pending: [] });
+  json(path.join(dir, "state.json"), { version: 1, config: { stopReviewGate: false }, jobs: [] });
+  const now = f.now + 2 * DAY;
+  json(path.join(duet, "retention.json"), { lastRunAt: new Date(now).toISOString() });
+  return { ...f, dir, duet, pass: () => runAutomaticRetention({ env: f.env, now }) };
+}
+
+test("workspace retirement skips a publishing broker without waiting and holds its lock through removal", async t => {
+  const { dir, duet, pass } = retirementFixture();
+  const lock = path.join(duet, "broker-spawn", path.basename(dir) + ".lock");
+  fs.mkdirSync(path.dirname(lock));
+  const release = tryAcquirePidLock(lock);
+  assert.ok(release);
+  try {
+    assert.equal((await pass()).workspacesDeleted, 0);
+    assert.ok(fs.existsSync(path.join(dir, "state.json")));
+  } finally { release(); }
+  const remove = fs.rmdirSync;
+  let locked = false;
+  t.mock.method(fs, "rmdirSync", (target, ...args) => {
+    if (target === dir) locked = fs.existsSync(lock);
+    return remove(target, ...args);
+  });
+  assert.equal((await pass()).workspacesDeleted, 1);
+  assert.ok(locked);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test("retirement waits for a full crew sweep before dropping proof of an orphan on a later page", async () => {
+  const { dir, duet, pass } = retirementFixture();
+  const entry = id => path.join(duet, "crew", "former", "jobs", id + ".json");
+  const held = path.join(path.dirname(dir), "held-0123456789abcdef");
+  for (let i = 0; i < 100; i++) {
+    const jobId = "held-" + i, jobFile = path.join(held, "jobs", jobId + ".json");
+    json(jobFile, { id: jobId });
+    json(entry(jobId), { v: 1, jobId, sessionId: "former", jobFile });
+  }
+  const orphan = entry("zz-gone");
+  json(orphan, { v: 1, jobId: "zz-gone", sessionId: "former", jobFile: path.join(dir, "jobs", "zz-gone.json") });
+  assert.equal((await pass()).workspacesDeleted, 0);
+  assert.ok(fs.existsSync(orphan));
+  assert.ok(fs.existsSync(path.join(dir, "jobs")));
+  assert.equal((await pass()).workspacesDeleted, 1);
+  assert.equal(fs.existsSync(orphan), false);
+  assert.equal(fs.existsSync(dir), false);
+  assert.ok(fs.existsSync(entry("held-0")));
+});
+
+test("a crew page checked before the workspace emptied cannot authorize its retirement", async () => {
+  const { dir, duet, old, pass } = retirementFixture();
+  const orphan = path.join(duet, "crew", "former", "jobs", "gone.json");
+  json(orphan, { v: 1, sessionId: "former", jobId: "gone", jobFile: path.join(dir, "jobs", "gone.json") });
+  json(path.join(duet, "maintenance.json"), { crewCursor: "former/gone.json", crewScanAt: Date.parse(old) });
+  assert.equal((await pass()).workspacesDeleted, 0);
+  assert.ok(fs.existsSync(orphan));
+  assert.equal((await pass()).workspacesDeleted, 1);
+  assert.equal(fs.existsSync(orphan), false);
+});
+
+test("a marker cursor from an undated sweep leaves time to revisit the deferred directory prefix", async t => {
+  const { dir, duet, env, now, pass } = retirementFixture(), root = resolveSessionMarkersRoot(env);
+  const orphan = path.join(root, "first", "gone.json");
+  json(orphan, { v: 1, jobId: "gone", jobFile: path.join(dir, "jobs", "gone.json") });
+  json(path.join(duet, "maintenance.json"), { markerCursor: orphan });
+  for (const name of ["second", "third"]) fs.mkdirSync(path.join(root, name));
+  const read = fs.readdirSync;
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => now + elapsed);
+  t.mock.method(fs, "readdirSync", (target, ...args) => {
+    if (path.dirname(target) === root) elapsed += 480;
+    return read(target, ...args);
+  });
+  for (let i = 0; i < 8 && fs.existsSync(dir); i++) {
+    await pass();
+    if (fs.existsSync(orphan)) assert.ok(fs.existsSync(dir));
+  }
+  assert.equal(fs.existsSync(orphan), false);
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test("empty session marker directories advance a full round even when enumeration exhausts each slice", async t => {
+  const { dir, env, now, pass } = retirementFixture(), root = resolveSessionMarkersRoot(env);
+  for (const name of ["first", "middle", "third"]) fs.mkdirSync(path.join(root, name), { recursive: true });
+  const read = fs.readdirSync, visited = new Set();
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => now + elapsed);
+  t.mock.method(fs, "readdirSync", (target, ...args) => {
+    if (path.dirname(target) === root) { visited.add(target); elapsed += 480; }
+    return read(target, ...args);
+  });
+  for (let i = 0; i < 6 && fs.existsSync(dir); i++) {
+    const report = await pass();
+    if (visited.size < 3) assert.equal(report.workspacesDeleted, 0);
+  }
+  assert.equal(visited.size, 3);
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test("maintenance retires only old empty workspace layouts, after broker removal, and dry-run changes nothing", async () => {
+  const f = fixture(), root = resolveStateRoot(f.env), markerName = ".legacy-migration.json";
+  const marker = { version: 1, migratedAt: f.old, sources: {}, pending: [] };
+  const empty = { version: 1, config: { stopReviewGate: false }, jobs: [] };
+  const age = file => fs.utimesSync(file, new Date(f.old), new Date(f.old));
+  const create = (name, { index, broker, blank = marker, extra } = {}) => {
+    const dir = path.join(root, name + "-0123456789abcdef");
+    fs.mkdirSync(dir, { recursive: true });
+    if (blank) json(path.join(dir, markerName), blank);
+    if (broker) json(path.join(dir, "broker.json"), { pid: 2147483647 });
+    if (index) json(path.join(dir, "state.json"), index);
+    if (extra) fs.mkdirSync(path.join(dir, extra));
+    for (const entry of fs.readdirSync(dir)) age(path.join(dir, entry));
+    age(dir);
+    return dir;
+  };
+  const indexedBroker = create("indexed-broker", { index: empty, broker: true, extra: "jobs" });
+  const indexed = create("indexed", { index: empty, extra: "jobs" });
+  const onlyMarker = create("marker");
+  const broker = create("broker", { broker: true }), bareBroker = create("bare-broker", { broker: true, blank: null });
+  const runs = create("runs", { extra: "runs" });
+  const source = path.join(f.root, "old", "source-0123456789abcdef");
+  const keep = [bareBroker, runs, create("approvals", { extra: "approvals" }),
+    create("source", { blank: { ...marker, sources: { [source]: { imported: 0 } } } }),
+    create("bad-marker", { blank: { ...marker, pending: null } }),
+    create("pending", { blank: { ...marker, pending: [{ id: "task-old-a", stateDir: path.join(f.root, "old", "pending-0123456789abcdef") }] } }),
+    create("config", { index: { ...empty, config: { stopReviewGate: true } } }),
+    create("unknown-config", { index: { ...empty, config: { future: false } } }),
+    create("bad-state", { index: { ...empty, jobs: null } }),
+    create("active", { index: { ...empty, jobs: [{ id: "held", status: "queued" }] } }),
+    create("unknown", { extra: "notes" }), create("locked", { extra: ".state-lock" })];
+  const fresh = create("fresh"), freshFile = create("fresh-file"), linked = create("link"), privateJob = create("private", { extra: "jobs" });
+  const at = new Date(f.now);
+  fs.utimesSync(fresh, at, at);
+  fs.utimesSync(path.join(freshFile, markerName), at, at);
+  fs.symlinkSync(f.cwd, path.join(linked, "jobs")); age(linked);
+  json(path.join(privateJob, "jobs", "private.json"), { id: "private", status: "running" }); age(path.join(privateJob, "jobs"));
+  keep.push(fresh, freshFile, linked, privateJob);
+  const orphan = path.join(resolveSessionMarkersRoot(f.env), "former", "gone.json");
+  json(orphan, { v: 1, jobId: "gone", jobFile: path.join(indexed, "jobs", "gone.json") });
+  json(path.join(f.home, "duet", "retention.json"), { lastRunAt: new Date(f.now).toISOString() });
+  const snapshot = () => fs.readdirSync(root).sort().map(name => {
+    const dir = path.join(root, name);
+    return [name, fs.statSync(dir).mtimeMs, fs.readdirSync(dir).sort().map(file => {
+      const target = path.join(dir, file);
+      return [file, fs.lstatSync(target).isFile() && fs.readFileSync(target, "utf8")];
+    })];
+  });
+  const before = snapshot();
+  plan(f);
+  assert.deepEqual(snapshot(), before);
+  assert.ok(fs.existsSync(orphan));
+  assert.equal(fs.existsSync(path.join(f.home, "duet", "maintenance.json")), false);
+  const pass = () => runAutomaticRetention({ env: f.env, now: f.now });
+  const first = await pass();
+  assert.equal(first.workspacesDeleted, 2);
+  assert.equal(fs.existsSync(orphan), false);
+  for (const dir of [indexed, onlyMarker]) assert.equal(fs.existsSync(dir), false);
+  for (const dir of [indexedBroker, broker, ...keep]) assert.ok(fs.existsSync(dir), dir);
+  for (const dir of [indexedBroker, broker]) {
+    fs.unlinkSync(path.join(dir, "broker.json"));
+    age(dir);
+  }
+  assert.equal((await pass()).workspacesDeleted, 2);
+  for (const dir of [indexedBroker, broker]) assert.equal(fs.existsSync(dir), false);
+  for (const dir of keep) assert.ok(fs.existsSync(dir), dir);
+});
+
+test("bounded maintenance rotates through 1,000 workspaces without starving the last empty folder", async t => {
+  const f = fixture(), root = resolveStateRoot(f.env);
+  const marker = { version: 1, migratedAt: f.old, sources: {}, pending: [] };
+  for (let i = 0; i < 1000; i++) {
+    const dir = path.join(root, "ws-" + String(i).padStart(16, "0"));
+    json(path.join(dir, ".legacy-migration.json"), marker);
+    json(path.join(dir, "state.json"), { version: 1, config: { stopReviewGate: false }, jobs: [] });
+    if (i < 145) json(path.join(dir, "broker.json"), {});
+  }
+  const now = f.now + 2 * DAY;
+  json(path.join(f.home, "duet", "retention.json"), { lastRunAt: new Date(now).toISOString() });
+  const pass = () => runAutomaticRetention({ env: f.env, now });
+  const start = performance.now(), first = await pass();
+  t.diagnostic(`First maintenance pass over 1,000 workspaces: ${(performance.now() - start).toFixed(1)} ms, ${first.workspacesDeleted} retired`);
+  assert.equal(first.reason, "interval");
+  assert.deepEqual(first.errors, []);
+  assert.equal(first.workspacesDeleted, 256 - 145);
+  for (let i = 0; i < 3; i++) assert.ok((await pass()).workspacesDeleted <= 256);
+  assert.equal(fs.readdirSync(root).length, 145);
+});
+
+test("an empty workspace stays readable until the last page of orphan markers is checked", async () => {
+  const f = fixture(), dir = resolveStateDir(f.cwd, f.env);
+  fs.mkdirSync(path.join(dir, "jobs"), { recursive: true });
+  json(path.join(dir, ".legacy-migration.json"), { version: 1, migratedAt: f.old, sources: {}, pending: [] });
+  json(path.join(dir, "state.json"), { version: 1, config: { stopReviewGate: false }, jobs: [] });
+  const root = path.join(resolveSessionMarkersRoot(f.env), "last");
+  for (let i = 0; i < 101; i++) {
+    const jobId = "gone-" + i;
+    json(path.join(root, jobId + ".json"), { v: 1, jobId, jobFile: path.join(dir, "jobs", jobId + ".json") });
+  }
+  const now = f.now + 2 * DAY;
+  json(path.join(f.home, "duet", "retention.json"), { lastRunAt: new Date(now).toISOString() });
+  const pass = () => runAutomaticRetention({ env: f.env, now });
+  assert.equal((await pass()).markersDeleted, 100);
+  assert.ok(fs.existsSync(dir));
+  assert.equal((await pass()).markersDeleted, 1);
+  assert.equal(fs.existsSync(dir), false);
 });
 
 test("cleanup dry-run is read-only, apply uses its candidates and ignores automatic throttling", async () => {
@@ -798,6 +1180,45 @@ test("settling pending live legacy work refreshes its source fingerprint so old 
   const settledDeleted = [];
   const settledReport = await applyRetention(settledPreview, { deleteThread: async id => { settledDeleted.push(id); } });
   assert.deepEqual(settledDeleted, [pendingThread]); assert.equal(settledReport.threadsDeleted, 1);
+});
+
+test("late legacy import reconciles the whole source before releasing unrelated threads and still detects tampering", async t => {
+  const f = legacyFixture(t), free = f.addRollout();
+  f.seed(f.legacy, []);
+  withEnv(f.env, () => listJobs(f.cwd));
+  const late = f.completed("task-late-a"), other = f.completed("task-late-b");
+  f.seed(f.legacy, [late, other]);
+  assert.deepEqual(plan(f).threads, []);
+  assert.equal(withEnv(f.env, () => importLegacyJob(f.cwd, late.id)), true);
+  const preview = plan(f);
+  assert.deepEqual(preview.errors, []);
+  assert.deepEqual(preview.threads.map(item => item.threadId), [free]);
+  assert.deepEqual(preview.jobs.map(item => item.jobId).sort(), [late.id, other.id]);
+  const deleted = [];
+  await applyRetention(preview, { deleteThread: async id => deleted.push(id) });
+  assert.deepEqual(deleted, [free]);
+  f.addRollout();
+  const privateFile = path.join(f.legacy, "jobs", other.id + ".json");
+  const stat = fs.statSync(privateFile);
+  json(privateFile, { ...other, threadId: "changed" });
+  fs.utimesSync(privateFile, stat.atime, stat.mtime);
+  assert.deepEqual(plan(f).threads, []);
+  assert.ok(plan(f).errors.some(error => error.workspace === f.dir));
+
+  const another = f.completed("task-late-c");
+  json(path.join(f.legacy, "jobs", another.id + ".json"), another);
+  assert.equal(withEnv(f.env, () => importLegacyJob(f.cwd, another.id)), true);
+  assert.deepEqual(plan(f).threads, [], "a genuine addition cannot certify edits to previously imported jobs");
+  assert.ok(plan(f).errors.some(error => error.workspace === f.dir));
+
+  const live = legacyFixture(t);
+  live.seed(live.legacy, []);
+  withEnv(live.env, () => listJobs(live.cwd));
+  live.addRollout();
+  live.seed(live.legacy, [late, { ...other, status: "running", pid: process.pid }]);
+  assert.equal(withEnv(live.env, () => importLegacyJob(live.cwd, late.id)), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(live.marker)).pending.map(job => job.id), [other.id]);
+  assert.deepEqual(plan(live).threads, [], "unselected live workers still block cleanup");
 });
 
 test("fingerprinted imported-zero markers fail closed on divergence, corruption and same-mtime tamper", t => {

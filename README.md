@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fugato-banner-dark.svg">
-  <img src="docs/assets/fugato-banner-light.svg" alt="Fugato, for Claude and any number of voices: four voices enter one after another and close on a final barline" width="100%">
+  <img src="docs/assets/fugato-banner-light.svg" alt="Fugato, for Claude Code: a dog, a sheep, an owl and another sheep step one after another onto the rails of a pasture fence, like the voices of a fugue onto a stave" width="100%">
 </picture>
 
 **Run OpenAI Codex and optional Google Gemini workers from inside Claude Code.**
@@ -10,14 +10,37 @@ in parallel, and Claude checks what they actually ran before accepting anything.
 Codex is the main path and runs all four modes; Gemini workers run through
 Google's official Antigravity CLI (`agy acp`).
 
-<a href="#install">Install</a> &nbsp;·&nbsp; <a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="#modes">Modes</a> &nbsp;·&nbsp; <a href="docs/commands.md">Documentation</a> &nbsp;·&nbsp; <a href="plugins/codex/CHANGELOG.md">Changelog</a>
+<a href="#the-family">The family</a> &nbsp;·&nbsp; <a href="#install">Install</a> &nbsp;·&nbsp; <a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="#modes">Modes</a> &nbsp;·&nbsp; <a href="docs/commands.md">Documentation</a> &nbsp;·&nbsp; <a href="plugins/codex/CHANGELOG.md">Changelog</a>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fugato-showcase-live-dark.svg">
   <img src="docs/assets/fugato-showcase-live-light.svg" alt="Claude Code with three Codex workers on one bug: the transcript shows each worker's latest commands and status, and the fugato-live pane on the right lists the workers on a shared time axis and follows the reviewer as it runs" width="100%">
 </picture>
 
-<p align="center"><sub>Three Codex workers on one bug. Claude's transcript on the left; the optional <code>fugato-live</code> pane on the right follows every worker as it runs.</sub></p>
+<p align="center"><sub>Three Codex workers on one bug. Claude's transcript is on the left. The optional <code>fugato-live</code> pane on the right follows every worker as it runs: two sheep have reported and lie down, the third is still walking.</sub></p>
+
+## The family
+
+Every assistant is an animal, in the terminal, in the side pane and on the phone: the dog is Claude, the sheep Codex, the owl Gemini. It walks while it works, sits and looks at you when it needs an answer, and lies down when it is done.
+
+<table>
+<tr>
+<td width="76" align="center"><img src="docs/assets/pasture/claude.svg" width="48" alt="A dog"></td>
+<td><b>Fugato</b> (this repository)<br>Claude Code leads. It sends out Codex and Gemini workers.</td>
+</tr>
+<tr>
+<td width="76" align="center"><img src="docs/assets/pasture/agy.svg" width="48" alt="An owl"></td>
+<td><b><a href="https://github.com/Ghqqqq/anti-fugato">Anti-Fugato</a></b><br>Antigravity leads. It sends out Codex and Claude workers.</td>
+</tr>
+<tr>
+<td width="76" align="center"><img src="docs/assets/pasture/codex.svg" width="48" alt="A sheep"></td>
+<td><b><a href="https://github.com/Ghqqqq/codex-fugato">Codex Fugato</a></b><br>Codex leads. It sends out Claude and Gemini workers.</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/assets/pasture/claude.svg" width="22" alt=""><img src="docs/assets/pasture/codex.svg" width="22" alt=""><img src="docs/assets/pasture/agy.svg" width="22" alt=""></td>
+<td><b><a href="https://github.com/Ghqqqq/herdr-link">Herdr Link</a></b><br>All of them in one terminal and on your iPhone: read, answer, approve and send out workers from anywhere.</td>
+</tr>
+</table>
 
 ## Install
 
@@ -258,9 +281,11 @@ pane shows the posts as an index; press one to read it.
   says it ran, so acceptance rests on what was observed.
 - **A journal that survives compaction.** Goal, criteria, verdicts and linked
   briefs stay in a run journal: `fugato journal show`.
-- **Live view.** The optional `fugato-live` pane shows each worker's commands,
-  edits and questions, plus this session's roundtable forums, at no Claude token
-  cost.
+- **Live view.** The optional `fugato-live` pane shows each worker as its animal,
+  with its commands, edits and questions, plus this session's roundtable forums,
+  at no Claude token cost.
+- **On your phone.** [Herdr Link](https://github.com/Ghqqqq/herdr-link) reads the
+  same worker index: see who was sent out and what came back, away from the Mac.
 - **A separate Codex home.** Fugato keeps its own sign-in, threads and job state
   in a separate home (default `~/.claude/codex-isolated`) and does not write its
   state into your everyday `~/.codex`.

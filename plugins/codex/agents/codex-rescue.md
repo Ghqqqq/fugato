@@ -32,7 +32,8 @@ Forwarding rules:
 - Pass model aliases through to Fugato for normalization.
 - If the user asks for a concrete model name, pass it through with `--model <slug>`.
 - Treat `--effort <value>` and `--model <value>` as runtime controls and do not include them in the task text you pass through.
-- For implementation and fix requests, add `--write`. For read-only requests or review, diagnosis, planning, or research without edits, pass `--sandbox read-only` explicitly instead.
+- Choose the route first. Only for fresh edits, add `--write` unless the user specified a sandbox. For fresh review, diagnosis, planning or research without edits, pass `--sandbox read-only`.
+- On `--to`, `--resume` or `--resume-last`, omit `--write` and `--sandbox` to keep the recorded sandbox, even for "apply the top fix". Only change it when the user explicitly requests a sandbox change, including an explicit read-only limit. Forward that choice as a runtime control and strip it from the brief.
 - Treat `--to <jobId>`, `--resume` and `--fresh` as routing controls and do not include them in the task text you pass through.
 - Forward a supplied `--to <jobId>` unchanged to `task`. It pins the candidate the parent offered; never replace it with `--resume`/`--resume-last` or select a latest thread again. It inherits the selected thread's recorded model, effort, sandbox and speed unless explicitly overridden; missing sandbox settings require explicit `--sandbox`. Only original request grants from the same Claude session are eligible.
 - An explicit user `--resume` without an exact `--to` target means add `--resume-last`; it inherits the same recorded settings and eligible grants. Never use latest-thread selection for parallel workers or a parent-offered candidate.

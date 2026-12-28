@@ -116,6 +116,22 @@ test("task reports 26 shell-edited files in an already dirty repository without 
   assert.ok(result.stdout.split("\n").length <= 60);
 });
 
+test("shared attribution verifies inferred blocked and needs_input writers after wrapper completion", () => {
+  const { repo } = fixture(), dir = path.join(resolveStateDir(repo), "jobs");
+  fs.mkdirSync(dir, { recursive: true });
+  const later = { id: "later", workspaceRoot: repo, startedAt: "2026-01-01T00:01:00Z", completedAt: "2026-01-01T00:03:00Z" };
+  for (const status of ["blocked", "needs_input"]) {
+    const peer = { id: "peer-" + status, jobClass: "task", workspaceRoot: repo, status, sandbox: "workspace-write",
+      startedAt: "2026-01-01T00:00:00Z", completedAt: "2026-01-01T00:00:30Z", turnId: "turn" };
+    for (const turnEnded of [false, true]) {
+      fs.writeFileSync(path.join(dir, peer.id + ".json"), JSON.stringify({ ...peer, result: { inferredCompletion: true, turnEnded } }));
+      assert.equal(Boolean(workspaceChangeAttribution(later, [peer]).changedFilesShared), !turnEnded);
+      const stale = { ...peer, leaseSec: 1, inferredCompletion: true, turnEnded: false };
+      assert.equal(Boolean(workspaceChangeAttribution(later, [stale]).changedFilesShared), !turnEnded);
+    }
+  }
+});
+
 test("task reports warn about overlapping writable workers without attributing their edits", (t) => {
   const f = fixture(), workspaceRoot = fs.realpathSync(f.repo);
   const first = { id: "job-first", agentName: "First", workspaceRoot, sandbox: "workspace-write",
@@ -174,7 +190,7 @@ test("task reports warn about overlapping writable workers without attributing t
   const bounded = workspaceChangeAttribution(first, candidates);
   t.mock.restoreAll();
   assert.deepEqual({ privateReads, shared: bounded.changedFilesSharedWith?.map(entry => entry.jobId) },
-    { privateReads: 5, shared: [peer.id, inferred.id, unresolved.id, unconfirmed.id, pending.id] });
+    { privateReads: 6, shared: [peer.id, inferred.id, unresolved.id, unconfirmed.id, pending.id, terminal.id] });
 
   // End-to-end shared-edit task exposes changedFilesShared in report, details, and resultFile.
   fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });

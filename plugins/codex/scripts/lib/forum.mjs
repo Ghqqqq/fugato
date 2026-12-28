@@ -123,6 +123,8 @@ function load(dir, roomId) {
   }
   return { room, events, bytes: Buffer.byteLength(committed) };
 }
+// Retention previews must validate both files without taking or creating a lock.
+export { load as loadStoredRoom };
 function locked(roomId, env, action) {
   const dir = directory(roomPath(roomId, env), env);
   const lock = fs.lstatSync(path.join(dir, ".state-lock"), { throwIfNoEntry: false });

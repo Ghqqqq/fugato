@@ -17,14 +17,14 @@ def font(bold, italic):
     return _fonts[key]
 
 
-# Theme keys → colours. Dark is a deep ink green, light a warm paper, both from the brand mark's tones.
+# Theme keys → colours: the terminal of Herdr Link's pasture, by night and in the morning.
 PALETTE = {
-    'dark': dict(bg='#171B19', frame='#2C3430', bar='#1D2220', text='#E9E6DD', subtle='#8A958E', inactive='#56615B',
-                 claude='#D9805F', success='#7CC08A', error='#EE7F86', warning='#E2B45A', suggestion='#A7B2EE',
-                 diffAdded='#7CC08A', diffRemoved='#EE7F86', band='#222926', caption='#9CAC9F'),
-    'light': dict(bg='#FBFAF6', frame='#D9D6CC', bar='#F3F1EA', text='#202725', subtle='#6E7A73', inactive='#A6ADA8',
-                  claude='#C0613D', success='#2F8445', error='#C23B4A', warning='#9A6B0C', suggestion='#4B57B8',
-                  diffAdded='#2F8445', diffRemoved='#C23B4A', band='#EFEDE5', caption='#536D62'),
+    'dark': dict(bg='#1B1C30', frame='#363A66', bar='#22243C', text='#ECE9F7', subtle='#9A9AC0', inactive='#8485AC',
+                 claude='#EE9355', success='#8FD3A8', error='#F5909C', warning='#FFC56B', suggestion='#B5B1EE',
+                 diffAdded='#8FD3A8', diffRemoved='#F5909C', band='#2A2C4A', caption='#B9B6E2'),
+    'light': dict(bg='#FBFAFF', frame='#D6D3E8', bar='#F1EFF9', text='#2B2140', subtle='#6B6590', inactive='#77729A',
+                  claude='#C25A22', success='#2C7550', error='#C0353A', warning='#9C5700', suggestion='#5A5299',
+                  diffAdded='#2C7550', diffRemoved='#C0353A', band='#ECE9F7', caption='#5B5480'),
 }
 
 
@@ -75,7 +75,16 @@ def draw_rows(rows, g, x, y, cw, lh, pal, max_cols=None):
         col = 0
         by = y + r * lh + base
         for span in row:
-            colour = pal.get(span['c'], pal['text'])
+            colour = span['c'] if span['c'].startswith('#') else pal.get(span['c'], pal['text'])
+            if span['t'] and set(span['t']) <= {'▀', '▄'}:
+                # The pixels of an animal, two to a cell. Drawn as areas, so that no seams show.
+                wide, upper = len(span['t']) * cw, span['t'][0] == '▀'
+                for tone, half in ((colour, 0 if upper else 1), (span.get('g'), 1)):
+                    if tone and (tone is not colour or half != 1 or not upper):
+                        out.append(f'<rect x="{x + col * cw:.2f}" y="{y + r * lh + half * lh / 2:.2f}" width="{wide:.2f}" '
+                                   f'height="{lh / 2:.2f}" fill="{tone}" shape-rendering="crispEdges"/>')
+                col += len(span['t'])
+                continue
             for ch in span['t']:
                 if max_cols is not None and col >= max_cols:
                     break

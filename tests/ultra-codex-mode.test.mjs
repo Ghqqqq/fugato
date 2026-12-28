@@ -364,6 +364,51 @@ test("ultra and roundtable options survive reactivation, status is read-only and
   }
 });
 
+test("startup shares one legacy listing, ignores fresh modes and never waits on maintenance locks", () => {
+  const f = fixture(), root = path.dirname(resolveStateDir(f.repo, f.env)), modeDir = path.dirname(f.modeFile(SESSION));
+  const legacy = path.join(resolveStateDir(f.repo, f.env), "ultra-codex", SESSION + ".json");
+  fs.mkdirSync(path.dirname(legacy), { recursive: true });
+  fs.writeFileSync(legacy, "{}");
+  setMode(f.repo, "fresh", { name: "pair" }, f.env);
+  defaultModeSetup({ env: f.env, mode: "pair" });
+  const preload = path.join(f.dir, "observe.mjs"), trace = path.join(f.dir, "trace.json");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    const root = ${JSON.stringify(root)}, lock = ${JSON.stringify(path.join(modeDir, ".state-lock"))};
+    const read = fs.readdirSync, rename = fs.renameSync, start = Date.now();
+    let scans = 0, locks = 0, waited = 0;
+    fs.readdirSync = (target, ...args) => { if (target === root) scans++; return read(target, ...args); };
+    fs.renameSync = (src, dst) => { if (dst === lock) locks++; return rename(src, dst); };
+    Date.now = () => start + waited;
+    Atomics.wait = (_, i, v, ms) => { waited += ms; return "timed-out"; };
+    process.on("exit", () => fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ scans, locks, waited })));
+  `);
+  const observe = source => {
+    const args = source === "prompt" ? [promptHook] : [lifecycleHook, "SessionStart"];
+    const result = run(process.execPath, ["--import", preload, ...args], { cwd: f.repo,
+      env: { ...f.env, CODEX_COMPANION_BIN: "fixture-disabled" },
+      input: JSON.stringify({ cwd: f.repo, source, prompt: "task", session_id: SESSION, transcript_path: path.join(f.repo, "transcript") }) });
+    assert.equal(result.status, 0, result.stderr);
+    if (source !== "startup") assert.match(result.stdout, /Pair mode/);
+    return JSON.parse(fs.readFileSync(trace));
+  };
+  const startup = observe("startup");
+  assert.equal(startup.scans, 1);
+  assert.equal(fs.existsSync(legacy), false);
+  assert.deepEqual(observe("resume"), { scans: 1, locks: 0, waited: 0 });
+  assert.deepEqual(observe("prompt"), { scans: 0, locks: 0, waited: 0 });
+  const stale = setMode(f.repo, "expired", { name: "duel" }, f.env).file;
+  fs.utimesSync(stale, 0, 0);
+  for (const dir of [modeDir, path.join(root, "claude-memory")]) {
+    const lock = path.join(dir, ".state-lock");
+    fs.mkdirSync(lock, { recursive: true });
+    fs.writeFileSync(path.join(lock, "owner-" + process.pid + "-abc"), "");
+  }
+  assert.equal(observe("resume").waited, 0);
+  assert.equal(observe("startup").waited, 0);
+  assert.ok(fs.existsSync(stale));
+});
+
 test("pruning rechecks an expired mode file under the replacement lock", t => {
   const f = fixture(), { file } = setMode(f.repo, SESSION, { name: "pair" }, f.env);
   const dir = path.dirname(file);

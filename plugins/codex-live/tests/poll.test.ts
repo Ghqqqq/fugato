@@ -4,7 +4,7 @@ import { ATTENTION_SESSION_LIMIT, attention, attentionCounts, boundState, clearF
 import { feedItems, feedLines, feedWindow, jobRow, jobRowColor, normalizeFeed, scrollFeed, selectedJob, footerLayout, tableRow, timelineAxis, timelineSpans, width } from '../hooks/layout';
 import { createPoller } from '../hooks/poll';
 import { viewports, writeView } from '../hooks/runtime';
-import type { CodexLiveState } from '../types';
+import type { CodexLiveLine, CodexLiveState } from '../types';
 
 const epoch = Date.parse('2026-10-18T00:00:00.000Z');
 const start = { cwd: '/workspace', surface: 'terminal' as const, isInteractive: true };
@@ -60,8 +60,9 @@ function fixture(on: On, failure: () => string | undefined = () => undefined) {
     const reason = failure();
     if (reason) return { deny: reason };
     const result = await next(e);
+    if (e.key !== 'view') return result;
     expect(JSON.stringify(e.value).length <= 900000).toBe(true);
-    writes.push(e.value);
+    writes.push(e.value as CodexLiveState);
     return result;
   });
   function add(id: string, status = 'running', n = 0) {
@@ -99,6 +100,8 @@ function scrollFixture(diagnostics?: Parameters<typeof createPoller>[1], environ
   let state: CodexLiveState = { jobs: [], selectedId: null, nowMs: 0 };
   let version = 0;
   let rejectWrite = false;
+  const values = new Map<string, unknown>();
+  const lines: (CodexLiveLine | null)[] = []; // Every publication of the quiet line.
   const engine = {
     ui: {
       panes: async () => open ? [{ id: 'fugato-live', isFocused: false }] : [],
@@ -117,17 +120,22 @@ function scrollFixture(diagnostics?: Parameters<typeof createPoller>[1], environ
       list: async (path: string) => path === '/jobs'
         ? [...files.keys()].filter(file => file.startsWith('/jobs/')).map(file => ({ name: file.slice(6), kind: 'file' }))
         : markers.map(name => ({ name, kind: 'file' })),
-      read: async (path: string) => {
-        reads.push(path);
+      read: async (path: string, range?: { offset: number; length: number }) => {
+        if (!range?.offset) reads.push(path); // One entry for a file, however many pieces.
         if (unreadable.has(path)) throw new Error('Simulated unreadable job');
-        return files.get(path)!.text;
+        const { text } = files.get(path)!;
+        return range ? text.slice(range.offset, range.offset + range.length) : text;
       },
       stat: async (path: string) => ({ mtimeMs: files.get(path)?.mtime ?? 0,
         size: files.get(path)?.text.length ?? 0, realPath: path }),
     },
     state: {
-      get: async () => { observeStateGet?.(); return { value: state, version }; },
-      set: async (_ref: unknown, value: CodexLiveState) => {
+      get: async (ref: { key: string }) => {
+        if (ref.key !== 'view') return { value: values.get(ref.key), version: 0 };
+        observeStateGet?.(); return { value: state, version };
+      },
+      set: async (ref: { key: string }, value: CodexLiveState) => {
+        if (ref.key !== 'view') { values.set(ref.key, value); lines.push(value as never); return { isSet: true, version: 1 }; }
         if (rejectWrite) { rejectWrite = false; throw new Error('Simulated publication failure'); }
         maxPublishedChars = Math.max(maxPublishedChars, JSON.stringify(value).length); state = value; return { isSet: true, version: ++version };
       },
@@ -171,7 +179,7 @@ function scrollFixture(diagnostics?: Parameters<typeof createPoller>[1], environ
     if (index >= 0) markers.splice(index, 1);
     files.delete(`/home/duet/sessions/session-a/${id}.json`);
   };
-  return { engine, forbidden, poll, add, files, scrolls, opens, reads, logs, statuses, unreadable, removeMarker,
+  return { engine, forbidden, poll, add, files, scrolls, opens, reads, logs, statuses, lines, values, unreadable, removeMarker,
     seedState: (value: CodexLiveState) => { state = value; },
     rejectNextWrite: () => { rejectWrite = true; },
     remove: (id: string) => {
@@ -210,7 +218,7 @@ test('Codex usage replaces per-job snapshots across polls, follow-ups, retention
   const total = 'Codex session total (provider: OpenAI Codex, model gpt-6-astra): 2,200 input · 1,320 cached · 440 output · 2,640 total';
   expect(usageLines(f.latest().usageByJob!)).toEqual([total]);
   const selected = selectedJob(f.latest())!;
-  expect(footerLayout(selected, f.latest(), 100, true, 0).right).toBe('2.64k tokens');
+  expect(footerLayout(selected, f.latest(), 100, true, 0).right).toBe('1s · ↓ 2.6k tokens');
   expect(selected.usage?.totalTokens).toBe(120);
   const reloaded = f.reload();
   f.advance(10000);
@@ -256,6 +264,87 @@ test('LIVE-2 a person can focus a cleared native conversation through the origin
   expect((await $.command.run({ ...command, args: 'Unavailable' })).text).toBe('Fugato activity could not be selected.');
   expect((await $.command.run({ ...command, args: 'Owner' })).text).toBe('Fugato pane opened.');
   expect(f.latest()?.selectedId).toBe('codex:thread:codex-thread');
+});
+
+test('a record and an index beyond one read are taken in pieces, with every character whole', async () => {
+  const f = scrollFixture();
+  const limit = 4 * 1024 * 1024, encoder = new TextEncoder(), decoder = new TextDecoder();
+  const read = f.engine.fs.read, stat = f.engine.fs.stat;
+  const bytes = (path: string) => encoder.encode(f.files.get(path)!.text);
+  let pieces = 0;
+  Object.assign(f.engine.fs, {
+    stat: async (path: string) => ({ ...await stat(path), kind: 'file', size: f.files.has(path) ? bytes(path).length : 0 }),
+    read: async (path: string, range?: { offset: number; length: number }) => {
+      if (!range) {
+        if (f.files.has(path) && bytes(path).length > limit) throw new Error('over 4 MiB');
+        return read(path);
+      }
+      expect(range.length <= limit).toBe(true);
+      if (range.length > 4) pieces++;
+      return decoder.decode(bytes(path).slice(range.offset, range.offset + range.length));
+    },
+  });
+  f.add('Rayleigh');
+  // The cut at 4 MiB falls between characters of three bytes.
+  patchJob(f.files, 'Rayleigh', { status: 'completed', completedAt: created(epoch + 60_000), agentName: 'Rayleigh', request: { model: 'gpt-6.3-astra' },
+    result: { turnEnded: true, commandExecutions: [{ command: 'cat big', output: '界'.repeat(1_500_000) }] } });
+  await f.poll(true);
+  expect(f.latest().jobs[0]).toMatchObject({ status: 'completed', finished: true, detailsUnavailable: false, model: 'gpt-6.3-astra' });
+  expect(pieces).toBe(2);
+  // The private record is gone from view: the index, as large, still tells the end.
+  const g = scrollFixture();
+  Object.assign(g.engine.fs, { stat: async (path: string) => ({ mtimeMs: 1, realPath: path, kind: 'file',
+      size: path === '/state.json' ? encoder.encode(g.files.get(path)!.text).length : 1 }),
+    read: async (path: string, range?: { offset: number; length: number }) => {
+      if (path === '/jobs/Rayleigh.json') throw new Error('unreadable');
+      const text = g.files.get(path)!.text;
+      return range ? decoder.decode(encoder.encode(text).slice(range.offset, range.offset + range.length)) : text;
+    } });
+  g.add('Rayleigh');
+  g.files.set('/state.json', { mtime: 1, text: JSON.stringify({ jobs: [{ id: 'Rayleigh', status: 'completed', turnEnded: true,
+    createdAt: created(epoch), completedAt: created(epoch + 60_000), request: { prompt: '界'.repeat(1_500_000) } }] }) });
+  await g.poll(true);
+  expect(g.latest().jobs[0]).toMatchObject({ status: 'completed', finished: true });
+});
+
+test('the first poll takes back a notice that an earlier load has pinned, and only once', async () => {
+  const f = scrollFixture();
+  await f.poll(true);
+  expect(f.statuses).toEqual([undefined]);
+  f.add('Euler');
+  await f.poll(true);
+  f.advance(1000);
+  await f.poll(true);
+  expect(f.statuses).toEqual([undefined]);
+});
+
+test('inferred answers stay unresolved until recovery and a failed recovery reaches the quiet line', async () => {
+  for (const status of ['blocked', 'needs_input', 'completed']) {
+    const f = scrollFixture();
+    f.add('Euler');
+    patchJob(f.files, 'Euler', { jobClass: 'task', status, agentName: 'Euler', completedAt: created(epoch),
+      result: { inferredCompletion: true, turnEnded: false } });
+    await f.poll(true);
+    expect(f.latest().jobs[0]).toMatchObject({ unresolved: true, finished: false });
+    expect(f.lines.at(-1)?.alerts[0]?.text).toBe('Euler: outcome unknown');
+    f.advance(600_000);
+    patchJob(f.files, 'Euler', { status: 'failed', recovered: true, result: { turnEnded: true } });
+    await f.poll(true);
+    expect(f.latest().unseenFailedIds).toEqual(['Euler']);
+    expect(f.lines.at(-1)?.alerts).toEqual([{ text: 'Euler failed', color: 'error' }]);
+  }
+});
+
+test('a recovered failure replaces an older finished view even after the recent-failure window', async () => {
+  const f = scrollFixture();
+  f.add('Euler');
+  patchJob(f.files, 'Euler', { agentName: 'Euler', status: 'needs_input', completedAt: created(epoch) });
+  await f.poll(true);
+  f.advance(600_000);
+  patchJob(f.files, 'Euler', { status: 'failed', recovered: true, result: { turnEnded: true } });
+  await f.poll(true);
+  expect(f.latest().unseenFailedIds).toEqual(['Euler']);
+  expect(f.lines.at(-1)?.alerts[0]?.text).toBe('Euler failed');
 });
 
 test('first-discovered unresolved jobs initialize and advance their elapsed clock', async () => {
@@ -1375,7 +1464,8 @@ f.onStateGet(() => {
   expect(f.latest().jobsExpanded).toBe(true);
   expect(f.latest().jobs.some(job => job.id === 'follow-up')).toBe(true);
   expect(f.opens.length).toBe(2);
-  expect(f.statuses.at(-1)?.match(/(\d+) running/)?.[1]).toBe('3');
+  // The open pane says it all; closed, the line counts all three.
+  expect(f.lines.at(-1) ?? null).toBe(null);
   await f.poll(true);
   expect(f.latest().selectedId).toBe('first');
   expect(f.latest().jobs.some(job => job.id === 'follow-up')).toBe(true);
@@ -1428,6 +1518,7 @@ test('scroll conflicts on six consecutive polls never starve a waiting follow-up
   patchJob(f.files, 'follow-up', { status: 'completed', completedAt: created(epoch + 6000) });
   await f.poll(true);
   expect(f.statuses.at(-1)).toBe(undefined);
+  expect(f.lines.at(-1) ?? null).toBe(null);
   expect(selectedJob(f.latest())?.finished).toBe(true);
 });
 
@@ -1504,7 +1595,7 @@ test('roundtable expansion persists through polling and reload while new posts s
   await f.clock.advance(1000);
   const mount = () => $.ui.mount({ plugin: 'fugato-live', surface: 'terminal', component: 'Pane', requestId: 'fugato-live', props: forumPane });
   let ui = await mount();
-  expect((await ui.find({ key: 'header-forum:rt-a-local' }))?.text).toContain('◆ Roundtable   Choose a safe release');
+  expect((await ui.find({ key: 'header-forum:rt-a-local' }))?.text).toContain('● Roundtable  Choose a safe release');
   expect((await ui.find({ key: 'header-forum:rt-a-local' }))?.text).toContain('2 posts');
   expect(await ui.find({ key: 'header-forum:rt-b-foreign' })).toBe(undefined);
   expect(f.latest()?.forumRooms?.map(room => room.roomId)).toEqual(['rt-a-local']);
@@ -1622,7 +1713,7 @@ test('closed room rows are clearable before the cap and explicit forum navigatio
   expect(f.opens.at(-1)).toMatchObject({ id: 'fugato-live', title: 'Fugato', focus: true });
   const ui = await $.ui.mount({ plugin: 'fugato-live', surface: 'terminal', component: 'Pane', requestId: 'fugato-live', props: forumPane });
   expect((await ui.find({ key: 'transcript' }))?.text).toContain('No forum posts yet.');
-  expect((await ui.find({ key: 'header-forum:rt-c-closed' }))?.text).toContain('◇ Roundtable  closed · Choose a safe release');
+  expect((await ui.find({ key: 'header-forum:rt-c-closed' }))?.text).toContain('✓ Roundtable  closed · Choose a safe release');
   expect(await ui.find({ key: 'clear-finished' })).not.toBe(undefined);
   const closed = f.latest()!.forumRooms!.find(room => room.status === 'closed')!;
   const paused = { ...closed, roomId: 'rt-p-paused', status: 'paused' as const, postCount: 3, viewedPosts: 0 };
@@ -1633,11 +1724,11 @@ test('closed room rows are clearable before the cap and explicit forum navigatio
     expect(width(closedRow.map(span => span.text).join('')) <= columns).toBe(true);
     expect(width(pausedRow.map(span => span.text).join('')) <= columns).toBe(true);
     if (columns !== 60 && columns !== 100) continue;
-    expect(closedRow.some(span => span.text === '◇ ' && span.color === 'inactive')).toBe(true);
-    expect(closedRow.some(span => span.text.includes('closed · Choose') && span.color === 'subtle')).toBe(true);
-    expect(closedRow.at(-1)?.color).toBe('subtle');
-    expect(pausedRow.some(span => span.text === '◆ ' && span.color === 'suggestion')).toBe(true);
-    expect(pausedRow.some(span => span.text.includes('paused · Choose') && span.color === 'subtle')).toBe(true);
+    expect(closedRow.some(span => span.text === '✓ ' && span.color === 'inactive')).toBe(true);
+    expect(closedRow.some(span => span.text.includes('closed · Choose') && span.color === 'inactive')).toBe(true);
+    expect(closedRow.at(-1)?.color).toBe('inactive');
+    expect(pausedRow.some(span => span.text === '○ ' && span.color === 'inactive')).toBe(true);
+    expect(pausedRow.some(span => span.text.includes('paused · Choose') && span.color === 'inactive')).toBe(true);
   }
   const before = f.opens.length;
   const foreign = await $.command.run({ ...command, args: 'forum rt-e-foreign' });
@@ -1781,8 +1872,8 @@ test('partial Gemini usage is retained across polls without fabricating zero cou
   ]);
   const noTotalJob = f.latest().jobs.find(job => job.id === 'gemini-no-total')!;
   const partialJob = f.latest().jobs.find(job => job.id === 'gemini-partial')!;
-  expect(footerLayout(noTotalJob, f.latest(), 100, true, 0).right).toBe('');
-  expect(footerLayout(partialJob, f.latest(), 100, true, 0).right).toBe('460 tokens');
+  expect(footerLayout(noTotalJob, f.latest(), 100, true, 0).right).not.toContain('token');
+  expect(footerLayout(partialJob, f.latest(), 100, true, 0).right).toMatch(/ · ↓ 460 tokens$/);
   expect(validView(f.latest())).toBe(true);
   expect(f.forbidden).toEqual([]);
 });
@@ -1817,6 +1908,19 @@ test('LIVE-1 an incomplete index preserves an observed unresolved turn until pos
   f.files.set('/state.json', { mtime: 3, text: JSON.stringify({ jobs: [{ ...index, id: 'cold', interruptionConfirmed: false }] }) });
   await f.clock.advance(5000);
   expect(f.latest()?.jobs.find(job => job.id === 'cold')).toMatchObject({ unresolved: true, finished: false });
+});
+
+test('an index-only inferred ending has the same unresolved state on a cold read', async ($, on) => {
+  const f = fixture(on);
+  const jobs = ['completed', 'blocked', 'needs_input'].map(status => {
+    f.add(status);
+    f.errors.set(`/jobs/${status}.json`, 'Private job is unreadable');
+    return { id: status, jobClass: 'task', status, inferredCompletion: true, turnEnded: false, completedAt: created(epoch) };
+  });
+  f.files.set('/state.json', { mtime: 1, text: JSON.stringify({ jobs }) });
+  await $.session.start(start);
+  await f.clock.advance(1000);
+  expect(f.latest()?.jobs.map(job => job.unresolved)).toEqual([true, true, true]);
 });
 
 test('LIVE-5 closed forums keep unread posts and use idle discovery until shown again', async ($, on) => {
@@ -1961,7 +2065,7 @@ test('LIVE-16 cold completed timelines start at the poll clock and advance on a 
     const axis = timelineAxis(jobs, nowMs);
     return jobs.map(job => timelineSpans(job, axis).map(span => span.text).join(''));
   };
-  expect({ nowMs: f.latest().nowMs, bars: bars() }).toEqual({ nowMs: epoch, bars: ['      ━━━━╌╌╌╌', '━━━━╌╌╌╌╌╌╌╌╌╌'] });
+  expect({ nowMs: f.latest().nowMs, bars: bars() }).toEqual({ nowMs: epoch, bars: ['──────━━━━────', '━━━━──────────'] });
   f.advance(1000);
   await f.poll(true);
   expect(f.latest().nowMs).toBe(epoch);
@@ -1971,6 +2075,6 @@ test('LIVE-16 cold completed timelines start at the poll clock and advance on a 
     f.advance(10_000);
     await f.poll(true);
     expect(f.latest().nowMs).toBe(epoch + 11_000);
-    expect(bars()[0]).toBe('     ━━━━╌╌╌╌╌');
+    expect(bars()[0]).toBe('─────━━━━─────');
   } finally { viewports.delete('history-clock'); }
 });

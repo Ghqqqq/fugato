@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { initGitRepo, makeTempDir, run, waitForCondition } from "./helpers.mjs";
 import { buildEnv } from "./fake-codex-fixture.mjs";
 import { installFakeAntigravity } from "./fake-antigravity-fixture.mjs";
-import { handoffSteering, queueGeminiNote, drainGeminiNotes, finalizeUnconsumedGeminiNotes } from "../plugins/codex/scripts/lib/steering.mjs";
+import { handoffSteering, queueGeminiNote, drainGeminiNotes, finalizeUnconsumedGeminiNotes, startSteeringDrain } from "../plugins/codex/scripts/lib/steering.mjs";
 import { registerSteering, GEMINI_BUSY } from "../plugins/codex/hooks/steering.mjs";
 import { reportMarkdown } from "../plugins/codex/hooks/native-agent.mjs";
 import { runAntigravityTurn } from "../plugins/codex/scripts/lib/antigravity.mjs";
@@ -119,6 +119,39 @@ function createSteeringHookHarness(sessionId = "chair-session") {
   const invoke = (event, next = async e => ({ isDelivered: true, fallbackEvent: e })) => handler($, event, next);
   return { $, notices, runs, store, invoke, setAgents: list => { agents = list; }, setRun: fn => { runImpl = fn; } };
 }
+
+test("idle steering skips unchanged inboxes but rechecks replacements and always drains on stop", async t => {
+  const cwd = makeTempDir(), { CODEX_COMPANION_HOME: home } = process.env;
+  const job = seedJob(cwd, home, { id: "job-idle", backend: "codex", request: {} });
+  const file = resolveJobFile(cwd, job.id).replace(/\.json$/, ".steering.json");
+  const publish = deliveries => {
+    fs.writeFileSync(file + ".new", JSON.stringify({ version: 1, deliveries }));
+    fs.renameSync(file + ".new", file);
+  };
+  publish([]);
+  const read = fs.readFileSync;
+  let reads = 0, tick;
+  t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === file) reads++;
+    return read(name, ...args);
+  });
+  t.mock.method(globalThis, "setInterval", callback => { tick = callback; });
+  const sent = [], errors = [];
+  const stop = startSteeringDrain(cwd, job.id, { ...job,
+    request: async message => { sent.push(message.input[0].text); return { turnId: job.turnId }; },
+    onError: error => errors.push(error) });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  for (let i = 0; i < 5; i++) { tick(); await flush(); }
+  assert.equal(reads, 1);
+  const row = { sessionId: job.sessionId, ownerId: job.ownerId, deliveryId: "d1", status: "queued", text: "First" };
+  publish([row]); tick(); await flush();
+  assert.deepEqual(sent, ["First"]);
+  publish([{ ...row, deliveryId: "d2", text: "Final" }]);
+  await stop();
+  assert.deepEqual(errors, []);
+  assert.equal(JSON.parse(read(file)).deliveries[0].status, "deferred");
+});
 
 test("lib/steering validates Gemini admission/IDs/sanitised text, orders deferrals before MAX_DELIVERIES, and seals on finalize", async t => {
   const dir = makeTempDir("steer-gemini-lib-"), repo = path.join(dir, "repo"), isoHome = path.join(dir, "isolated");
@@ -441,7 +474,9 @@ test("pre-submit throw seals inbox, records unconsumed steers on the job record,
   const fakeB = installFakeAntigravity(dirB, "normal");
   process.env.FUGATO_ANTIGRAVITY_BIN = fakeB.binary;
   await withIsolatedHome(isoHomeB, async () => {
-    seedJob(dirB, isoHomeB, { id: "job-corrupt-steer" });
+    // This run owns an unsubmitted job. A live turn would reject a second
+    // submission before the corrupt inbox is finalized.
+    seedJob(dirB, isoHomeB, { id: "job-corrupt-steer", turnSubmission: null, turnId: null, threadId: null });
     fs.writeFileSync(resolveJobFile(dirB, "job-corrupt-steer").replace(/\.json$/, ".steering.json"), "{corrupt json");
     const result = await runAntigravityTurn(dirB, {
       jobId: "job-corrupt-steer", prompt: "Run with corrupt steering inbox.", sandbox: "danger-full-access"

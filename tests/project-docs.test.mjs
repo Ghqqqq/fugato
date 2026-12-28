@@ -196,6 +196,54 @@ test("workers freeze instructions on cold resume; fallback confines imports and 
   assert.deepEqual(ensureProjectDocs({ env: f.env }).fallbackFilenames, ["CLAUDE.md"]);
 });
 
+test("fallback excludes the unselected profile through ancestors, aliases, rules and imports", t => {
+  const home = makeTempDir(), profile = path.join(home, ".claude"), project = path.join(home, "project");
+  const selected = path.join(home, "profile"), alias = path.join(home, "selected");
+  put(path.join(selected, "CLAUDE.md"), "SELECTED_USER\n@user.md");
+  put(path.join(selected, "user.md"), "SELECTED_IMPORT");
+  put(path.join(selected, "rules", "user.md"), "SELECTED_RULE");
+  fs.symlinkSync(selected, alias, "dir");
+  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: alias };
+  put(path.join(profile, "CLAUDE.md"), "EXCLUDED_DEFAULT");
+  put(path.join(profile, "local.md"), "EXCLUDED_LOCAL");
+  put(path.join(profile, "rules", "private.md"), "EXCLUDED_RULE");
+  put(path.join(profile, "imports", "private.md"), "EXCLUDED_IMPORT");
+  fs.symlinkSync(path.join(profile, "local.md"), path.join(home, "CLAUDE.local.md"));
+  fs.symlinkSync(path.join(profile, "imports"), path.join(home, "alias"), "dir");
+  put(path.join(home, "CLAUDE.md"), "HOME_RULE\n@indirect.md");
+  put(path.join(home, "indirect.md"), "HOME_IMPORT\n@alias/private.md");
+  put(path.join(project, "CLAUDE.md"), "PROJECT_RULE\n@safe.md");
+  put(path.join(project, "safe.md"), "PROJECT_IMPORT");
+  fs.mkdirSync(path.join(project, ".claude"));
+  fs.symlinkSync(path.join(profile, "rules"), path.join(project, ".claude", "rules"), "dir");
+  const nested = path.join(profile, "workspace");
+  fs.mkdirSync(nested);
+  const visited = [], readdir = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (dir, ...args) => {
+    if (String(dir).startsWith(profile + path.sep) || dir === path.join(project, ".claude", "rules")) visited.push(dir);
+    return readdir(dir, ...args);
+  });
+  const scan = cwd => prepareClaudeInstructions({ cwd }, env).developerInstructions;
+  const ordinary = scan(project), beneath = scan(nested);
+  for (const rule of ["SELECTED_USER", "SELECTED_IMPORT", "SELECTED_RULE", "HOME_RULE", "HOME_IMPORT", "PROJECT_RULE", "PROJECT_IMPORT"]) {
+    assert.ok(ordinary.includes(rule), rule);
+  }
+  assert.doesNotMatch(ordinary + beneath, /EXCLUDED_/);
+  assert.match(beneath, /SELECTED_USER/);
+  assert.deepEqual(visited, []);
+  const same = path.join(home, "default-alias");
+  fs.symlinkSync(profile, same, "dir");
+  env.CLAUDE_CONFIG_DIR = same;
+  assert.match(scan(project), /EXCLUDED_DEFAULT/);
+  const subprofile = path.join(profile, "profiles", "work"), link = path.join(home, "work");
+  put(path.join(subprofile, "CLAUDE.md"), "NESTED_PROFILE");
+  fs.symlinkSync(subprofile, link, "dir");
+  env.CLAUDE_CONFIG_DIR = link;
+  const nestedProfile = scan(project);
+  assert.match(nestedProfile, /NESTED_PROFILE/);
+  assert.doesNotMatch(nestedProfile, /EXCLUDED_/);
+});
+
 test("fallback scan bounds content reads and reports eligible omitted rules", t => {
   const f = fixture(), config = path.join(f.dir, "profile"), rules = path.join(config, "rules");
   const ruleSize = 65536, largeCount = 20, totalCount = 280;

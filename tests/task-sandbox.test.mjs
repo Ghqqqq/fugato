@@ -248,3 +248,111 @@ test("conflicting speed flags are rejected before launch and help documents --ul
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /--ultrafast/);
 });
+
+test("fresh dispatch refuses damaged safety settings before launch and preserves the file", () => {
+  const f = fixture();
+  f.env.CODEX_COMPANION_HOME = path.join(f.dir, "isolated");
+  const pref = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
+  fs.mkdirSync(path.dirname(pref), { recursive: true });
+  const cases = [
+    ["default_sandbox", '[default_sandbox]\nmode = "read-only"'],
+    ["default_sandbox", 'default_sandbox.mode = "workspace-write"'],
+    ["default_sandbox", 'default_sandbox "read-only"'],
+    ["default_sandbox", 'default_sandbox = "read-only"\n[default_sandbox.extras]'],
+    ["default_sandbox", 'default_sandbox = "read-only"\n"default_sandbox" = "danger-full-access"'],
+    ["permission_mapping", '["permission_mapping"]\nmode = "claude"'],
+    ["permission_mapping", '"permission_mapping".mode = "claude"'],
+    ["permission_mapping", 'permission_mapping: "claude"'],
+    ["permission_mapping", 'permission_mapping = "claude'],
+    ["browser_approval", '"browser_approval" "ask"'],
+    ["browser_approval", 'browser_approval = "unknown"'],
+    ["computer_use_approval", 'computer_use_approval = ["ask"]'],
+    ["computer_use_mirrored_apps", 'computer_use_mirrored_apps = "com.example.App"'],
+    ["computer_use_mirrored_pending_apps", '[[computer_use_mirrored_pending_apps]]'],
+    ["computer_use_revoked_apps", 'computer_use_revoked_apps = ["invalid"]'],
+    ["project_docs", 'project_docs.mode = "agents-only"'],
+    ["max_concurrent", 'max_concurrent.limit = 2'],
+    ["default_max_minutes", 'default_max_minutes : 1'],
+    ["default_max_tokens", 'default_max_tokens = [12]']
+  ];
+  for (const [key, text] of cases) {
+    fs.writeFileSync(pref, text);
+    const result = f.call("task", "--fresh", "--json", "inspect");
+    assert.notEqual(result.status, 0, text);
+    assert.ok(result.stderr.includes(pref) && result.stderr.includes(key), result.stderr);
+    assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
+    assert.equal(fs.readFileSync(pref, "utf8"), text);
+  }
+  const valid = '# [default_sandbox]\n"default_sandbox" = "workspace-write"\npermission_mapping = "off"\n' +
+    'browser_approval = "ask"\ncomputer_use_approval = "ask"\nproject_docs = "agents-only"\n' +
+    'default_max_tokens = 99_999\nmax_concurrent = 2\n[example]\ndefault_sandbox.mode = "demo"\n';
+  fs.writeFileSync(pref, valid);
+  assert.equal(f.json(f.call("task", "--fresh", "--json", "inspect")).sandbox, "workspace-write");
+  assert.equal(fs.readFileSync(pref, "utf8"), valid);
+});
+
+test("rescue routing adds --write only to fresh edits and preserves a resumed workspace-write sandbox", () => {
+  for (const file of ["agents/codex-rescue.md", "skills/codex-cli-runtime/SKILL.md"]) {
+    const text = fs.readFileSync(new URL("../plugins/codex/" + file, import.meta.url), "utf8");
+    assert.match(text, /only for fresh (?:implementation|edit).*--write/i);
+    assert.match(text, /--to.*--resume-last.*(?:omit|never add).*--write.*recorded sandbox/i);
+    assert.doesNotMatch(text, /For implementation and fix requests, add .*--write/);
+  }
+  const f = fixture();
+  f.env.CODEX_COMPANION_SESSION_ID = "rescue-test";
+  f.env.CODEX_COMPANION_HOME = path.join(f.dir, "isolated");
+  defaultSandboxSetup({ env: f.env, mode: "danger-full-access" });
+  const task = (...args) => f.json(run(duet, ["task", "--quiet", ...args], {
+    cwd: f.repo, env: f.env, input: "apply the top fix"
+  }));
+  const first = task("--fresh", "--sandbox", "workspace-write");
+  for (const flags of [["--to", first.jobId], ["--resume-last"]]) {
+    const next = task(...flags);
+    assert.equal(f.stored(next.jobId).threadId, f.stored(first.jobId).threadId);
+    assert.equal(f.state().lastThreadResume.sandbox, "workspace-write");
+    assert.equal(f.state().lastTurnStart.sandboxPolicy.type, "workspaceWrite");
+  }
+});
+
+test("malformed isolated approval fields stop dispatch and doctor identifies the file and key", () => {
+  for (const [directory, key, content] of [
+    ["browser", "approval_mode", '[approval_mode]\nmode = "ask"'],
+    ["browser", "origins.denied", '[origins]\ndenied = "not-an-array"'],
+    ["computer-use", "apps.allowed", 'apps.allowed.mode = "ask"']
+  ]) {
+    const f = fixture();
+    f.env.CODEX_COMPANION_HOME = path.join(f.dir, "isolated");
+    const file = path.join(f.env.CODEX_COMPANION_HOME, directory, "config.toml");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+    const result = f.call("task", "--fresh", "--json", "inspect");
+    assert.notEqual(result.status, 0, key);
+    assert.ok(result.stderr.includes(file) && result.stderr.includes(key), result.stderr);
+    assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
+    const doctor = f.call("doctor", "--offline", "--json");
+    assert.equal(doctor.status, 1);
+    assert.ok(JSON.parse(doctor.stdout).checks.some(check => check.status === "fail" && check.summary.includes(key) && check.summary.includes(file)));
+    assert.equal(fs.readFileSync(file, "utf8"), content);
+  }
+});
+
+test("failed browser approval reconciliation cannot retain unrestricted access after ask", () => {
+  const f = fixture();
+  f.env.CODEX_COMPANION_HOME = path.join(f.dir, "isolated");
+  const browser = path.join(f.env.CODEX_COMPANION_HOME, "browser", "config.toml");
+  const prefs = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
+  for (const file of [browser, prefs]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(browser, 'approval_mode = "never_ask"\n');
+  fs.writeFileSync(prefs, 'browser_approval = "ask"\n');
+  const fault = path.join(f.dir, "browser-fault.cjs");
+  fs.writeFileSync(fault, `const fs = require("node:fs"), rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (to === ${JSON.stringify(browser)}) throw new Error("Write refused");
+  return rename(from, to);
+};`);
+  const result = run(process.execPath, ["-r", fault, f.script, "task", "--fresh", "inspect"], { cwd: f.repo, env: f.env });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /browser_approval.*ask.*browser\/config\.toml/);
+  assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
+  assert.equal(fs.readFileSync(browser, "utf8"), 'approval_mode = "never_ask"\n');
+});

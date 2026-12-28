@@ -9,6 +9,7 @@ import { resolveIsolatedCodexHome, resolveCodexRuntimeIdentity } from "./lib/cod
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient, createJsonLineReader, createOutboundQueue } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { retireOwnBroker } from "./lib/broker-lifecycle.mjs";
 import { ServerRequestRelay, logServerRequest } from "./lib/server-requests.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
@@ -230,6 +231,9 @@ async function main() {
       }
       await appClient.close().catch(() => {});
       await listenerClosed;
+      // A published broker retires its generation under the spawn lock.
+      // Standalone callers supply their own endpoint and retain their log.
+      if (await retireOwnBroker(cwd, endpoint, pidFile).catch(() => true)) return;
       if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
         fs.rmSync(listenTarget.path, { force: true });
       }

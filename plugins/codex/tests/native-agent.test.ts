@@ -161,7 +161,7 @@ test('report blocks preserve summary lines, ordered facts, colours and the sixty
   expect(rows.filter((row: string) => /^  [a-z]/.test(row)).map((row: string) => row.slice(2, 12).trim()))
     .toEqual(['changed', 'checks', 'claimed', 'findings']);
   expect(rows.find((row: string) => row.startsWith('  changed'))).toContain('src/c.mjs · +2 more');
-  expect(rows).toContain('  checks    7 captured · 2 failed');
+  expect(rows).toContain('  checks    7 shown · 2 failed · 2 not shown');
   expect(rows).toContain('            +2 more');
   expect(rows.slice(-2)).toEqual([' ', 'done · 200k tokens']);
   expect(nodes(drawn).some(node => node.props?.color === 'error' && plain(node) === '2 failed')).toBe(true);
@@ -173,7 +173,7 @@ test('report blocks preserve summary lines, ordered facts, colours and the sixty
     '            1. main  2. rc-int', ' ', 'asks Claude']);
   expect(nodes(asked).some(node => node.props?.color === 'warning' && plain(node) === 'Which branch should I use?')).toBe(true);
   const passed = reportMarkdown({ text: JSON.stringify({ ...question, checks: { ran: ['check'], failed: 0 } }) });
-  expect(passed.children.map(plain)).toContain('  checks    1 captured');
+  expect(passed.children.map(plain)).toContain('  checks    1 shown');
   expect(JSON.stringify(report)).toBe(input);
   expect(reportMarkdown({ text: input, isSummary: true })).toBe(null);
 });
@@ -555,6 +555,11 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
   });
   on('process.run', (_: any, e: any) => {
     const argv = [...e.argv];
+    if (argv[1]?.endsWith('/plugins/codex/scripts/codex-companion.mjs') && argv[2] === 'help') {
+      expect(argv.slice(2)).toEqual(['help', '--native-capabilities']);
+      return { value: { exitCode: 0, stdout: JSON.stringify({ nativeReportFlags: ['native-defer-ack', 'native-inspect'] }),
+        stderr: '', isStdoutTruncated: false, isStderrTruncated: false } };
+    }
     if (argv[1]?.endsWith('/plugins/codex/scripts/lib/report-delivery.mjs')) argv[1] = '/plugin/scripts/lib/report-delivery.mjs';
     if (JSON.stringify(argv) === JSON.stringify(['node', '/plugin/scripts/lib/report-delivery.mjs', '--claim-unreported'])) {
       return { value: { exitCode: 0, stdout: '[]', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } };
@@ -679,6 +684,17 @@ function fixture(on: any, observeProgress?: (notices: any) => Promise<void>) {
   };
 }
 
+// The engine assigns opaque references when composing render hooks. Check
+// that the host subtree survives exactly once, in the requested position.
+function expectEngine(tree: any, child?: number) {
+  const count = (node: any): number => Number(node.type === 'engine')
+    + (node.children ?? []).reduce((sum: number, item: any) => sum + count(item), 0);
+  const host = child === undefined ? tree : tree.children[child];
+  expect(count(tree)).toBe(1);
+  expect(host).toEqual({ type: 'engine', ref: expect.any(Number) });
+  expect(Number.isSafeInteger(host.ref) && host.ref >= 0).toBe(true);
+}
+
 for (const [index, capture] of captures.entries()) {
   test(`native replay ${index + 1}: ${capture.behavior}`, { timeoutMs: 30000 }, async ($, on) => {
     const f = fixture(on), prompts: any[] = [];
@@ -692,12 +708,12 @@ for (const [index, capture] of captures.entries()) {
       }
     }
     try {
-      for (const ui of prompts) expect(await ui.drawn()).toEqual(engine);
+      for (const ui of prompts) expectEngine(await ui.drawn());
       await f.replay($, capture);
       for (const ui of prompts) {
         const tree = await ui.drawn();
         expect(tree.children[0].children[0].children[0].props.bold).toBe(true);
-        expect(tree.children[1]).toEqual(engine);
+        expectEngine(tree, 1);
         expect(tree.children.length > 1).toBe(true);
       }
     } finally { for (const ui of prompts) await ui.unmount(); }
@@ -823,7 +839,9 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
   const step = capture.events.find((e: any) => e.event === 'turn.step');
   const reload = capture.events.find((e: any) => e.event === 'reload');
   capture.events = capture.events.slice(0, capture.events.indexOf(reload));
-  capture.processes = capture.processes.slice(0, step.processCount);
+  // The acceptance marker belongs to turn.complete, after the final chunk.
+  expect(capture.processes[step.processCount].request.argv[2]).toBe('--mark-emitted');
+  capture.processes = capture.processes.slice(0, step.processCount + 1);
   const task = capture.processes.find((p: any) => p.kind === 'spawn' && p.request.argv[2] === 'task');
   const lines = Array.from({ length: 245 }, (_, i) => `burst ${i}`);
   lines.splice(0, 6, 'Codex: progress · running', 'Bash(example) · Done (1s)', 'Bash(example) · Error: exit 1 (1s)',
@@ -867,8 +885,8 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
     expect(nativeSpinnerHostCalls).toBe(0);
     const tree = await promptRow.drawn();
     expect(tree.children[0].children[0].children[0].props.bold).toBe(true);
-    expect(tree.children[1]).toEqual(engine);
-    expect((await toolRow.drawn()).children[0]).toEqual(engine);
+    expectEngine(tree, 1);
+    expectEngine(await toolRow.drawn(), 0);
     endedLog = clone(tree);
   });
   on('ui.render', { component: 'Spinner' }, () => { nativeSpinnerHostCalls++; return engine as any; });
@@ -883,7 +901,7 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
     props: { tool_use_id: 'spawn-1', tool: 'Agent', input: { subagent_type: TYPE },
       isRunning: false, isErrored: false, isInterrupted: false } });
   try {
-    expect(await spinner.drawn()).toEqual(engine);
+    expectEngine(await spinner.drawn());
     nativeSpinnerHostCalls = 0;
     replayedChunks = await f.replay($, capture);
     expect(counts).toEqual([1, 5, capture.notices.length]);
@@ -897,6 +915,7 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
     const refused = await drain($.turn.step({ ...step.input, turnId: 'refused-turn' }));
     expect(JSON.parse(refused.result.answer).status).toBe('blocked');
     refusedRow = await toolRow.drawn();
+    expectEngine(refusedRow);
   } finally {
     for (const ui of [spinner, toolRow, promptRow]) await ui.unmount();
   }
@@ -906,8 +925,8 @@ test('progress is bounded, split lines survive, duplicate notices collapse, and 
   expect(thinking.every((chunk: any) => chunk.text.trimEnd().length <= 200)).toBe(true);
   expect(step.result.answer.includes('burst') || step.result.answer.includes('repeat')).toBe(false);
   const append = await faultKeepalives('append'), queue = await faultKeepalives('queue'), display = await displayReplay();
-  expect({ refusedRow, append, queue, display }).toEqual({
-    refusedRow: engine, append: { thinking: 4, notices: 1, finalChunks: 0, liveUpdates: 3 },
+  expect({ append, queue, display }).toEqual({
+    append: { thinking: 4, notices: 1, finalChunks: 0, liveUpdates: 3 },
     queue: { maxHeartbeatPending: 1, heartbeatPending: 1 }, display: {
       parent: engine, unidentified: engine, decorated: [true, true, true], firstRetained: true, oldTurnsRetained: [true, true],
       phases: [['claude'], ['claude', 'claude'], ['success', 'claude'], ['success', 'success']], appendCalls: 15,

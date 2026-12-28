@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
-import { resolveJobFile, resolveStateRoot, trustedLegacyWorkspace, validMigrationMarker, unresolvedTask } from "./state.mjs";
+import { resolveJobFile, resolveStateRoot, trustedLegacyWorkspace, validMigrationMarker, isTerminalStatus, unresolvedTask } from "./state.mjs";
 
 export function resolveSessionMarkersRoot(env = process.env) {
   return path.join(resolveIsolatedCodexHome(env), "duet", "sessions");
@@ -70,8 +70,6 @@ function processAlive(pid) {
   catch (error) { return error.code !== "ESRCH"; }
 }
 
-const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted", "blocked", "needs_input", "error"]);
-
 function indexedMarkerJobProtected(workspace, jobId, privateJob = null) {
   const file = path.join(workspace, "state.json"), stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return privateJob === null;
@@ -85,7 +83,7 @@ function indexedMarkerJobProtected(workspace, jobId, privateJob = null) {
   if (matches.length > 1) return true;
   if (!matches.length) return false;
   const job = matches[0];
-  return typeof job.status !== "string" || !TERMINAL_STATUSES.has(job.status) ||
+  return !isTerminalStatus(job.status) ||
     Boolean(job.ownerAttached) || processAlive(job.pid) || processAlive(job.launcherPid) ||
     unresolvedTask(privateJob ? { ...job, ...privateJob } : job);
 }
@@ -113,7 +111,7 @@ export function markerJobProtected(target, env) {
   if (!stat.isFile()) return true;
   const job = JSON.parse(fs.readFileSync(file, "utf8"));
   if (!job || typeof job !== "object" || Array.isArray(job)) return true;
-  if (typeof job.status !== "string" || !TERMINAL_STATUSES.has(job.status) ||
+  if (!isTerminalStatus(job.status) ||
       (job.id !== undefined && job.id !== marker.jobId) ||
       Boolean(job.ownerAttached) || processAlive(job.pid) || processAlive(job.launcherPid) || unresolvedTask(job)) return true;
   return indexedMarkerJobProtected(workspace, marker.jobId, job);

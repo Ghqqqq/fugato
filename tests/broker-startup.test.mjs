@@ -12,12 +12,15 @@ import assert from "node:assert/strict";
 import { makeTempDir, requireLocalSockets, run, readyBroker, waitForCondition } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { CodexAppServerClient, createJsonLineReader, createOutboundQueue, MAX_OUTBOUND_BYTES, BROKER_BUSY_RPC_CODE } from "../plugins/codex/scripts/lib/app-server.mjs";
-import { ensureBrokerSession, loadBrokerSession, restartBrokerRuntime, saveBrokerSession, spawnBrokerProcess, teardownBrokerSession, waitForBrokerEndpoint, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { createBrokerSessionDir, ensureBrokerSession, loadBrokerSession, restartBrokerRuntime, retireDeadBroker, retireOwnBroker, saveBrokerSession, spawnBrokerProcess, teardownBrokerSession, waitForBrokerEndpoint, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { processStartIdentity } from "../plugins/codex/scripts/lib/acp-process.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { readAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { resolveCodexRuntimeIdentity, resolveIsolatedCodexHome } from "../plugins/codex/scripts/lib/codex-home.mjs";
 import { spawnDetached, spawnOwned, stopOwnedProcessGroup } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveStateDir, tryAcquirePidLock } from "../plugins/codex/scripts/lib/state.mjs";
+import { runDoctor } from "../plugins/codex/scripts/lib/doctor.mjs";
+import { runAutomaticRetention } from "../plugins/codex/scripts/lib/retention.mjs";
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } };
@@ -63,6 +66,235 @@ async function serve(f, handler) {
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(f.socketPath, resolve); });
   return async () => { for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); };
 }
+
+function savedGeneration(pid) {
+  const sessionDir = createBrokerSessionDir();
+  const session = { sessionDir, pid, endpoint: createBrokerEndpoint(sessionDir),
+    pidFile: path.join(sessionDir, "broker.pid"), logFile: path.join(sessionDir, "broker.log") };
+  fs.writeFileSync(session.pidFile, String(pid));
+  fs.writeFileSync(session.logFile, "private broker log");
+  return session;
+}
+
+// Inject a start time and a detached-launch receipt. Only the test's local
+// sockets are real. No PID is signalled, even if a regression attempts it.
+function brokerPidFixture(t, { unknown = false } = {}) {
+  const f = fixture(), session = savedGeneration(process.pid);
+  saveBrokerSession(f.dir, session);
+  const state = resolveStateDir(f.dir), published = new Date("2025-01-01T00:00:01Z");
+  for (const file of [session.pidFile, path.join(state, "broker.json")]) fs.utimesSync(file, published, published);
+  const signals = [], spawnSync = childProcess.spawnSync;
+  t.mock.method(process, "kill", (pid, signal) => { if (signal !== 0) signals.push([pid, signal]); return true; });
+  t.mock.method(childProcess, "spawnSync", (command, ...args) => {
+    if (command === process.execPath) return { status: 0, stdout: String(process.pid) };
+    if (command === "/bin/ps" || command.endsWith("powershell.exe")) {
+      if (unknown) return { status: 1 };
+      return { status: 0, stdout: command === "/bin/ps" ? "Wed Jan  1 00:00:02 2025"
+        : JSON.stringify({ started: "2025-01-01T00:00:02Z" }) };
+    }
+    return spawnSync(command, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); assert.deepEqual(signals, []); });
+  const retire = () => retireDeadBroker(state, session, f.env, Date.now() + 5000);
+  const start = async () => {
+    const endpoint = createBrokerEndpoint(f.dir);
+    t.after(await serve({ socketPath: parseBrokerEndpoint(endpoint).path }, () => {}));
+    return ensureBrokerSession(f.dir, { env: f.env, killProcess: pid => signals.push(pid), createBrokerEndpoint() {
+      if (unknown) assert.deepEqual(loadBrokerSession(f.dir), session);
+      return endpoint;
+    } });
+  };
+  return { ...f, session, retire, start };
+}
+
+test("broker maintenance recognizes a reused PID from a legacy publication or a different start identity", async t => {
+  const f = brokerPidFixture(t);
+  await f.retire();
+  assert.equal(loadBrokerSession(f.dir), null);
+  assert.equal(fs.existsSync(f.session.sessionDir), false);
+  Object.assign(f.session, savedGeneration(process.pid), {
+    startedAt: "2025-01-01T00:00:10Z",
+    processStart: process.platform === "linux" ? "linux:previous-boot:123" :
+      process.platform === "win32" ? "win:2025-01-01T00:00:01.000Z" : "ps:Wed Jan  1 00:00:01 2025"
+  });
+  saveBrokerSession(f.dir, f.session);
+  await f.retire();
+  assert.equal(loadBrokerSession(f.dir), null);
+  assert.equal(fs.existsSync(f.session.sessionDir), false);
+});
+
+test("broker startup replaces an unreachable generation after PID reuse and records the new identity", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = brokerPidFixture(t);
+  const next = await f.start();
+  assert.ok(next);
+  assert.ok(Number.isFinite(Date.parse(next.startedAt)));
+  assert.equal(next.processStart, processStartIdentity(next.pid));
+  assert.deepEqual(loadBrokerSession(f.dir), next);
+  assert.equal(fs.existsSync(f.session.sessionDir), false);
+});
+
+test("unknown broker identity preserves the old files and pointer until a new broker is ready", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = brokerPidFixture(t, { unknown: true });
+  await f.retire();
+  assert.deepEqual(loadBrokerSession(f.dir), f.session);
+  const next = await f.start();
+  assert.ok(next);
+  assert.notEqual(next.endpoint, f.session.endpoint);
+  assert.deepEqual(loadBrokerSession(f.dir), next);
+  assert.equal(fs.readFileSync(f.session.logFile, "utf8"), "private broker log");
+  assert.ok(fs.existsSync(f.session.pidFile));
+});
+
+test("a live broker with a matching identity or a slow handshake keeps its generation", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = brokerPidFixture(t);
+  f.session.processStart = processStartIdentity(f.session.pid);
+  saveBrokerSession(f.dir, f.session);
+  await f.retire();
+  assert.equal(await ensureBrokerSession(f.dir, { env: f.env }), null);
+  assert.deepEqual(loadBrokerSession(f.dir), f.session);
+  const methods = [];
+  t.after(await serve({ socketPath: parseBrokerEndpoint(f.session.endpoint).path }, (_, msg) => methods.push(msg.method)));
+  assert.equal(await ensureBrokerSession(f.dir, { env: f.env, connectDeadline: Date.now() + 500 }), null);
+  assert.deepEqual(methods, ["initialize"]);
+  assert.deepEqual(loadBrokerSession(f.dir), f.session);
+  assert.ok(fs.existsSync(f.session.logFile));
+});
+
+test("a ready broker whose publication fails is stopped by its creator", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = fixture(), state = resolveStateDir(f.dir, f.env);
+  const scriptPath = path.join(f.dir, "listening.mjs");
+  fs.writeFileSync(scriptPath, `import net from "node:net";
+    const endpoint = process.argv[process.argv.indexOf("--endpoint") + 1];
+    net.createServer(socket => socket.end()).listen(endpoint.slice(5));`);
+  let ready;
+  const write = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (file, data, ...args) => {
+    if (file === path.join(state, "broker.json")) {
+      ready = JSON.parse(data);
+      assert.ok(alive(ready.pid));
+      throw Object.assign(new Error("publication failed"), { code: "EIO" });
+    }
+    return write(file, data, ...args);
+  });
+  await assert.rejects(ensureBrokerSession(f.dir, { env: f.env, scriptPath, timeoutMs: 10000 }), { code: "EIO" });
+  assert.ok(ready);
+  assert.equal(alive(ready.pid), false);
+  assert.equal(fs.existsSync(ready.sessionDir), false);
+  assert.equal(loadBrokerSession(f.dir, f.env), null);
+});
+
+test("only the verified broker-only folder is removed with its pointer under the startup lock", async t => {
+  const f = fixture(), dir = resolveStateDir(f.dir), bare = path.join(path.dirname(dir), "bare-0123456789abcdef");
+  fs.mkdirSync(bare, { recursive: true });
+  const lock = path.join(resolveIsolatedCodexHome(), "duet", "broker-spawn", path.basename(dir) + ".lock");
+  const remove = fs.rmdirSync;
+  t.mock.method(fs, "rmdirSync", (target, ...args) => {
+    if (target === dir) {
+      assert.ok(fs.existsSync(lock));
+      assert.ok(!args[0]?.recursive);
+    }
+    return remove(target, ...args);
+  });
+  const own = savedGeneration(process.pid);
+  saveBrokerSession(f.dir, own);
+  assert.equal(await retireOwnBroker(f.dir, own.endpoint, own.pidFile), true);
+  assert.equal(fs.existsSync(dir), false);
+  const dead = savedGeneration(2147483647);
+  saveBrokerSession(f.dir, dead);
+  await retireDeadBroker(dir, dead, f.env, Date.now() + 5000);
+  assert.equal(fs.existsSync(dir), false);
+  const shared = savedGeneration(process.pid);
+  saveBrokerSession(f.dir, shared);
+  fs.writeFileSync(path.join(dir, "note"), "keep");
+  await retireOwnBroker(f.dir, shared.endpoint, shared.pidFile);
+  assert.deepEqual(fs.readdirSync(dir), ["note"]);
+  assert.ok(fs.existsSync(bare));
+});
+
+test("idle broker removes its pointer and private files before repeated read-only doctor checks", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = fixture();
+  f.env.CODEX_COMPANION_BROKER_IDLE_SEC = "1";
+  const session = await ensureBrokerSession(f.dir, { env: f.env, timeoutMs: 30000 });
+  assert.ok(session);
+  await until(() => !alive(session.pid));
+  for (let i = 0; i < 2; i++) {
+    const report = await runDoctor({ cwd: f.dir, env: f.env, offline: true });
+    assert.equal(report.checks.find(check => check.id === "runtime.broker").status, "pass");
+    assert.equal(loadBrokerSession(f.dir), null);
+    assert.equal(fs.existsSync(session.sessionDir), false);
+  }
+});
+
+test("orderly broker shutdown waits for publication and preserves a replacement generation", async t => {
+  if (!await requireLocalSockets(t)) return;
+  const f = fixture();
+  f.env.CODEX_COMPANION_BROKER_IDLE_SEC = "60";
+  const session = await ensureBrokerSession(f.dir, { env: f.env, timeoutMs: 30000 });
+  assert.ok(session);
+  const lock = path.join(resolveIsolatedCodexHome(f.env), "duet", "broker-spawn", path.basename(resolveStateDir(f.dir)) + ".lock");
+  const release = tryAcquirePidLock(lock), replacement = savedGeneration(process.pid);
+  assert.ok(release);
+  try {
+    await sendBrokerShutdown(session.endpoint);
+    await until(() => !fs.existsSync(parseBrokerEndpoint(session.endpoint).path));
+    assert.deepEqual(loadBrokerSession(f.dir), session);
+    saveBrokerSession(f.dir, replacement);
+  } finally { release(); }
+  await until(() => !alive(session.pid));
+  assert.deepEqual(loadBrokerSession(f.dir), replacement);
+  assert.equal(fs.readFileSync(replacement.logFile, "utf8"), "private broker log");
+  assert.equal(fs.existsSync(session.sessionDir), false);
+});
+
+test("maintenance retires only dead unreachable broker generations in validated temporary directories", async t => {
+  const f = fixture(), dead = 2147483647;
+  const save = session => {
+    const cwd = makeTempDir("saved-broker-");
+    saveBrokerSession(cwd, session);
+    return () => loadBrokerSession(cwd);
+  };
+  const gone = savedGeneration(dead), retired = save(gone);
+  const live = savedGeneration(process.pid), running = save(live);
+  const unsafe = savedGeneration(dead), foreign = save({ ...unsafe, logFile: live.logFile });
+  const changed = savedGeneration(dead), replaced = save(changed);
+  fs.writeFileSync(changed.pidFile, String(process.pid));
+  const maintenance = () => runAutomaticRetention({ cwd: f.dir, env: f.env, broker: null });
+  const publishing = savedGeneration(dead);
+  saveBrokerSession(f.dir, publishing);
+  const lockDir = path.join(resolveIsolatedCodexHome(f.env), "duet", "broker-spawn");
+  fs.mkdirSync(lockDir, { recursive: true });
+  const release = tryAcquirePidLock(path.join(lockDir, path.basename(resolveStateDir(f.dir)) + ".lock"));
+  assert.ok(release);
+  try {
+    await maintenance();
+    assert.deepEqual(loadBrokerSession(f.dir), publishing);
+    assert.ok(fs.existsSync(publishing.logFile));
+    saveBrokerSession(f.dir, live);
+  } finally { release(); }
+  assert.equal(retired(), null);
+  assert.equal(fs.existsSync(gone.sessionDir), false);
+  assert.deepEqual(running(), live);
+  assert.equal(foreign().logFile, live.logFile);
+  assert.ok(fs.existsSync(live.logFile));
+  assert.deepEqual(replaced(), changed);
+  if (!await requireLocalSockets(t)) return;
+  const listening = savedGeneration(dead), reachable = save(listening);
+  const close = await serve({ socketPath: parseBrokerEndpoint(listening.endpoint).path }, () => {});
+  try {
+    assert.equal((await maintenance()).reason, "interval");
+    assert.deepEqual(reachable(), listening);
+  } finally { await close(); }
+  await maintenance();
+  assert.equal(reachable(), null);
+  assert.deepEqual(loadBrokerSession(f.dir), live);
+  assert.ok(fs.existsSync(live.logFile));
+});
 
 test("concurrent first callers publish and reuse one workspace broker", async t => {
   if (!await requireLocalSockets(t)) return;

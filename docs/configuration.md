@@ -74,6 +74,15 @@ use `task --sandbox read-only` for one call. Review commands and the optional
 stop review gate always run read-only, including in plan mode; the configured
 default does not apply to the gate.
 
+An absent preference keeps its default. A malformed or conflicting safety
+setting in `<isolated-home>/duet/config.toml` stops task dispatch. This includes
+the sandbox, permission mapping, browser and Computer Use approval preferences,
+mirrored and revoked app lists, project instructions, memory and worker limits.
+Codex tasks also check the isolated browser and Computer Use approval files
+before updating either one. A failed switch to browser ask mode stops the start.
+Run `fugato doctor --offline` to identify the file and key. Repair the setting
+and start again. Fugato leaves the damaged preference file unchanged.
+
 The browser is unrestricted by default. Before every task the plugin mirrors
 top-level `approval_mode = "never_ask"` into the isolated `browser/config.toml`
 when the key is absent, so any website opens without a per-origin prompt, and
@@ -242,6 +251,15 @@ or reset `high-stakes` and reports
 `the high-stakes tuple is fixed at gpt-6.2-astra/xhigh`.
 Use `/fugato:setup` for the same flags in Claude Code.
 
+Setup's `--role-model` and `--persona-model` and the per-room
+`roundtable start --persona-model` first look for the full model name in
+the isolated cache or a fresh saved snapshot. If there is no exact match,
+the last colon separates the effort. To make the choice explicit even
+offline, use `id=model@` or `id=model@effort`. For example,
+`implement=vendor:high@` selects the model `vendor:high` alone,
+`implement=vendor@high` selects `vendor` with high effort, and
+`critic=vendor:v1@low` selects `vendor:v1` with low effort.
+
 The legacy `--ultra-routine-model` shortcut supplies the model for `scan`,
 `implement`, `investigate` and `review` only when the saved value is a Codex
 model. Use `--ultra-routine-model default` to clear it. A saved Codex
@@ -250,7 +268,10 @@ model. Use `--ultra-routine-model default` to clear it. A saved Codex
 these legacy settings. Roleless Codex dispatches use `--default-model` and
 `--default-effort` (built-in `gpt-6-astra` / `xhigh`). The three legacy
 flags can be used alone or together. Use `default` to clear a saved legacy
-setting. Run model setup changes separately from other setup actions.
+setting. Both model shortcuts reject `claude` and `gemini-*`. Fugato ignores
+incompatible values already on disk. Use `--dry-run` to see the resulting
+role table, including any role overrides. Run model setup changes separately
+from other setup actions.
 
 `gemini-*` model names select the Antigravity backend. When `agy` is
 unavailable, the effective row uses its built-in Codex fallback. When present,
@@ -258,7 +279,10 @@ use `fugato:gemini-native` for Gemini rows. A role/backend mismatch fails
 before launch and names the agent to use. Set a role to `claude` to route it to
 a Claude subagent with an inherited model and no effort, for example
 `fugato setup --role-model verify=claude`. Dispatch Claude rows with the Agent
-tool without a `DUET:` header. See [Gemini dispatch](antigravity.md).
+tool without a `DUET:` header. In [pair](pair.md) and [duel](duel.md), a required
+Codex participant keeps its backend. Claude reports the role's built-in Codex
+fallback and passes its model and effort without `--role` for that participant.
+See [Gemini dispatch](antigravity.md).
 
 ### Model discovery and validation
 
@@ -310,7 +334,8 @@ rather than disable a tool: explicit native calls remain possible. See the
 for different personas; `<id>=default` removes both saved fields. A model-only
 change clears an earlier saved effort, allowing the intensity's built-in effort
 adjustment. With no persona override, the model comes from the persona's worker
-role. Gemini-backed roles supply their Codex fallback to a persona.
+role. Claude-backed and Gemini-backed roles supply their built-in Codex
+fallback. Setup and `roundtable status` show the standard-intensity settings.
 
 Run mapping changes separately from all other setup changes. `--dry-run --json`
 validates and previews without writing. Before any write, persona ids and model
@@ -322,7 +347,7 @@ lookup and emit a warning. Actual provider support for the selected model and
 effort is verified at launch. Setup JSON includes `personaModels.<id>.model` and
 `.effort`, each `{ value, source }`: `model.source` is `saved` (persona or role
 override), `legacy` (inherited legacy tier), `fallback` (Codex fallback for a
-Gemini-backed role), or `built-in`; `effort.source` is `saved` or `built-in`
+Claude-backed or Gemini-backed role), or `built-in`. `effort.source` is `saved` or `built-in`
 (standard intensity).
 See [Roundtable models](roundtable.md#models-and-redefinition) for defaults,
 intensity shifts, per-room overrides and examples.
@@ -527,9 +552,10 @@ values fall back to `~/.claude` for instruction scanning and transcript imports.
 Real-path exclusions also cover symlinked profile and memory directories; the
 loaded inventory, when available, remains authoritative.
 When the selected profile resolves to a different directory from `HOME/.claude`,
-the fallback ancestor scan skips that unselected default profile's CLAUDE.md and
-rules. A workspace under HOME therefore does not pick them up as project
-instructions. The comparison uses real paths, including symlinked profiles.
+the fallback scan excludes the default profile from project and local files,
+rules, imports and declared skill lookup. This also covers symlinks into the
+default profile and workspaces beneath it. A symlinked selected profile still
+supplies its own instructions.
 
 Threads retain the instructions captured at their creation. Start a new Claude
 session and a fresh task to apply changed instructions. To disable forwarding,
@@ -568,7 +594,7 @@ use `--to` after the fork completes.
 
 | Environment variable | Effect |
 | --- | --- |
-| `CLAUDE_CONFIG_DIR` | Absolute Claude profile root for fallback instructions/rules, auto-memory exclusions, transcript discovery/validation and import staging/cleanup; missing, empty or relative values use `~/.claude` for these operations |
+| `CLAUDE_CONFIG_DIR` | Absolute Claude profile root for retention settings, fallback instructions/rules, auto-memory exclusions, transcript discovery/validation and import staging/cleanup. Missing, empty or relative values use `~/.claude` for these operations |
 | `CODEX_COMPANION_CLAUDE_MD=0` | Disable instruction capture/forwarding; use a fresh thread to opt out |
 | `CODEX_COMPANION_CONNECT_TIMEOUT_MS` | Positive integer deadline for starting and initializing the Codex runtime (broker startup and direct fallback included) for tasks, reviews and transfers; default 60,000 ms |
 | `CODEX_COMPANION_IMPORT_MAX_BYTES` | Positive integer cap on the Claude transcript read for `--fork`; default 128 MiB |

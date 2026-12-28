@@ -1,4 +1,4 @@
-<!-- Fugato protocol pair v8f0225d7 -->
+<!-- Fugato protocol pair vceeb5562 -->
 
 ## Pair mode
 
@@ -8,6 +8,7 @@ Reuse **Dispatch**, **Writing a brief**, **Accepting a result (every worker repo
 
 - Choose pair for a bounded task that one executor can complete end to end with Claude reviewing every delivery; do not distribute implementation or broad discovery among workers.
 - Claude owns the task plan, numbered acceptance criteria, full implementer brief, evidence checks, acceptance of every diff and arbitration. Use the `implement` role for the persistent executor and `verify` for the optional read-only worker. The executor owns execution and substantive fixes. The executor must not recursively delegate. Preserve explicit user model, effort and speed choices.
+- If the role for the executor or a chosen Codex verifier points to Claude or Gemini, report the Codex fallback to the user. Pass its built-in `--model` and `--effort` without `--role` as described in **Dispatch**. A Claude verifier remains optional and read-only. Use the role headers below only for Codex rows.
 - Choose the executor's sandbox once at initial dispatch: use `--sandbox read-only` only for a wholly read-only task; otherwise keep its writable sandbox throughout the task. Native `SendMessage` follow-ups inherit the recorded sandbox when no override is given. Keep the role's sandbox by never passing a `--sandbox` override on follow-ups; a role change needs a fresh thread.
 - Allow at most one optional read-only verifier assignment per execution round, after the executor returns; never let it accept the executor's work. Keep the executor idle while verification runs. A Claude subagent is a verifier only, with no writable paths; it must never edit files owned by Codex, concurrently or otherwise.
 - Recommend **ultra** when the work-list requires independent execution owners, competing investigation lenses, or verification coverage beyond the single-verifier allowance. After one failed live fix or any unexplained live behaviour, stop further fixes and recommend ultra's **Live debugging** recipe to the user; do not switch or attempt another fix without explicit authorization.

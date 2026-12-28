@@ -29,8 +29,9 @@ attached. A normal return leaves the lease protecting the job; observation-only
 status/result calls do not renew it.
 
 To stop all active jobs of this Claude session in the current workspace, run
-`fugato cancel --all`. It attempts each job and prints per-job outcomes, including
-unconfirmed interruption or errors; inspect those outcomes before assuming all
+`fugato cancel --all`. It records the stops first, then checks the jobs together
+with a shared six-second confirmation deadline. It prints per-job outcomes, including
+unconfirmed interruption or errors. Inspect those outcomes before assuming all
 work has stopped. Other sessions' jobs are untouched. It cannot be combined with
 a worker argument. Outside a Claude session, use `--session <id>` to select the
 session explicitly; `--cwd <dir>` selects the workspace. Use `fugato cancel
@@ -107,13 +108,22 @@ cancels a job and costs no Claude tokens.
 
 New task records carry `reportTracking: 1`. Terminal reports record
 `reportEmittedAt` through foreground output, `fugato result` (compact or details),
-an owner wait's final or owner-stop line, task-notification delivery, or the
-native adapter's synthesized stop on abort. A native-dispatched job's owner-stop
-line is not marked by the companion, because the host discards an aborted native
-stream; the adapter marks the stop it actually returns. Index reads retry briefly
-when a concurrent write replaces the file. These markers are best effort.
-A task-notification attachment is marked only after the prompt carrying it is
-accepted; a dropped notification leaves the ending eligible for a notice.
+an owner wait's final or owner-stop line, task-notification delivery, or a
+native agent's report. The native adapter checks the installed CLI's capabilities
+before requesting deferred acknowledgement. It verifies the job and owner and
+records delivery in that job's workspace when Claude accepts the report.
+Internal reads for cleanup and stop confirmation leave an unseen report eligible
+for a notice when the CLI supports inspection.
+If either side is still on 1.12.1, the CLI records delivery when it writes a
+terminal report, including on a result lookup. Replacing the CLI in place
+refreshes the capability check without resubmitting the job.
+On abort, the adapter can acknowledge a synthesized stop even when the host
+discarded the companion's output. Index reads retry briefly when a concurrent
+write replaces the file. These markers are best effort.
+A task notification uses the same stored outcome as `wait` and `result`, including
+a cancellation recovered before the worker started. An attachment is marked
+only after the prompt carrying it is accepted. A dropped notification leaves
+the ending eligible for a notice.
 
 On the next typed prompt (`origin.kind === "composer"`), Claude receives one
 context line for up to five tracked jobs in this session that ended at least
@@ -136,9 +146,9 @@ is dropped or downstream handling fails, the claim is released. Jobs created bef
 Claude to read the result, not a restart or a substitute for accepting it.
 
 Lookup errors, invalid/oversized state or the 2-second lookup timeout leave the
-prompt unchanged. The scan allows at most 256 state-root entries (including
-non-directories), 2 MiB per index and 8 MiB of indexes in total; exceeding a
-limit produces no notice. Claims expire after `ENDING_CLAIM_TTL_MS` (10 minutes), so a
+prompt unchanged. A complete crew index locates candidate workspaces, otherwise
+the scan allows up to 256 workspaces with indexed jobs, and both paths allow
+2 MiB per state index and 8 MiB of indexes in total. Claims expire after `ENDING_CLAIM_TTL_MS` (10 minutes), so a
 crash, a lost helper response or a failed release only delays the notice to a
 later prompt. If confirming an accepted notice fails, the hook remembers it and
 confirms it silently when it is claimed again; a plugin reload or new hook
@@ -278,8 +288,11 @@ characters and six options of 160 characters. For `question.kind: "action-approv
 `questionMessage` preserves newlines and allows inline text up to 16 KiB raw
 UTF-8 bytes (exempt from the 2,000-byte compact-report envelope; larger
 operations are staged to a private artifact file behind a compact card).
-Answers are bounded to 8,000 characters. Neither is copied into progress logs. The worker's
-contract forbids secrets/page content in questions. The default timeout is 900
+Fugato preserves the exact approval choices in pending reports and native
+cards so an answer can be matched literally. Archived approvals and finished
+reports apply credential redaction to those choices.
+Answers are bounded to 8,000 characters. Progress logs omit question and answer
+text. The worker's contract forbids secrets/page content in questions. The default timeout is 900
 seconds (`task --question-timeout-sec`), after which a live callback uses the same
 response channel to instruct conservative assumptions and final `needs_input`
 for essential missing input. A dead bridge cannot deliver timeout guidance.
@@ -483,6 +496,10 @@ synchronously. Transport-loss recovery reports `blocked` with
 `codex_runtime_restarted` only after finding a persisted `interrupted` turn
 without a recorded Fugato stop. Unreadable or in-progress turns stay unresolved;
 a runtime exit alone does not prove an ending or authorize a rerun.
+While waiting, repeated remote recovery reads back off from one second to at
+most 30 seconds. Local polling continues so a changed turn handle, stop or
+terminal result is visible promptly. A wait also rechecks review wrapper
+liveness and reports `review_wrapper_exited` if the wrapper dies mid-wait.
 A dead worker with no thread handle is resolved as failed on refresh. If a
 thread exists but the turn handle is missing, read-only `thread/read` can recover
 a turn only when exactly one candidate started at or after the job's start, no
@@ -555,7 +572,9 @@ left behind by a dead worker are released at the next start or recovery.
 
 SessionEnd, for every end reason including `/clear` and logout, requests
 cancellation of this Claude session's running workers by writing cancellation
-controls. It waits up to four seconds inside the hook's five-second budget,
+controls. While waiting it checks again for new workers and jobs adopted into
+the session. It verifies ownership under the job lock before each cancellation.
+It waits up to four seconds inside the hook's five-second budget,
 across worktrees sharing the state root `<isolated-home>/duet/state`. Busy state
 locks are reported unconfirmed without blocking; lease expiry remains the
 fallback. Finish the work or let workers complete before ending the session to
@@ -584,7 +603,8 @@ with no Fugato jobs running; legacy migration does not make mixed-version writes
 It never shuts down a shared broker used by another session. The broker interrupts
 turns when their owner socket disconnects and closes its server group after a
 bounded failure deadline. With no clients or active turns it exits after 60 seconds
-(CODEX_COMPANION_BROKER_IDLE_SEC). SessionStart prewarms detached and does not wait
+(CODEX_COMPANION_BROKER_IDLE_SEC). On exit it removes its own `broker.json`,
+socket, PID file and temporary log under the broker startup lock. SessionStart prewarms detached and does not wait
 for readiness. Cleanup signals only child/process groups spawned by this runtime.
 SIGKILL and host crashes cannot run signal handlers; the detached owner's lease
 and broker disconnect handling are the supported recovery paths. No blanket

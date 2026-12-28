@@ -249,6 +249,61 @@ test("pruneSessionMarkers removes only stale markers without following symlinks"
   assert.deepEqual(fs.readdirSync(externalRoot), ["stale"], "no marker directory is written outside the isolated home");
 });
 
+test("SessionEnd refreshes late publications and adoptions, even with a busy lock or empty first scan", () => {
+  for (const empty of [false, true]) {
+    const f = fixture(), chair = path.join(f.dir, "chair"), other = path.join(f.dir, "other");
+    fs.mkdirSync(chair); fs.mkdirSync(other);
+    const state = resolveStateDir(f.repo, f.env), index = path.join(state, "state.json");
+    const job = (id, sessionId, workspaceRoot = f.repo) => ({ id, jobClass: "task", status: "running", sessionId, workspaceRoot });
+    const before = [job("in", "elsewhere"), ...(empty ? [] : [job("old", "ending"), job("out", "ending")])];
+    const after = [job("in", "ending"), job("late", "ending"), job("out", "elsewhere"),
+      ...(empty ? [] : [job("old", "ending")])];
+    const put = (dir, jobs) => {
+      fs.mkdirSync(path.join(dir, "jobs"), { recursive: true });
+      for (const record of jobs) fs.writeFileSync(path.join(dir, "jobs", record.id + ".json"), JSON.stringify(record));
+      fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ jobs }));
+    };
+    put(state, after);
+    const second = resolveStateDir(other, f.env), duplicate = job("late", "ending", other);
+    put(second, [duplicate]);
+    const preload = path.join(f.dir, "publish.mjs"), trace = path.join(f.dir, "elapsed");
+    fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      import path from "node:path";
+      const start = Date.now(), read = fs.readFileSync;
+      let elapsed = 0, release;
+      Date.now = () => start + elapsed;
+      globalThis.setTimeout = (fn, ms) => { elapsed += ms; release?.(); queueMicrotask(fn); };
+      Atomics.wait = (_, i, v, ms) => { elapsed += ms; };
+      process.on("exit", () => fs.writeFileSync(${JSON.stringify(trace)}, String(elapsed)));
+      const index = ${JSON.stringify(index)}, lock = ${JSON.stringify(path.join(state, ".state-lock"))};
+      const owner = path.join(lock, "owner-" + process.pid + "-abc");
+      // The first inventory sees the snapshot from immediately before publication.
+      const initial = new Map([[index, ${JSON.stringify(before)}], [${JSON.stringify(path.join(second, "state.json"))}, []]]);
+      fs.readFileSync = (file, ...args) => {
+        if (!initial.has(file)) return read(file, ...args);
+        const jobs = initial.get(file);
+        initial.delete(file);
+        if (file === index) {
+          fs.mkdirSync(lock); fs.writeFileSync(owner, "");
+          release = () => { fs.unlinkSync(owner); fs.rmdirSync(lock); release = null; };
+        }
+        return JSON.stringify({ jobs });
+      };
+    `);
+    const result = run(process.execPath, ["--import", preload, hook, "SessionEnd"], { cwd: chair, env: f.env,
+      input: JSON.stringify({ cwd: chair, session_id: "ending" }) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(Number(fs.readFileSync(trace, "utf8")) <= 4000);
+    const reason = (dir, id) => readJobFile(path.join(dir, "jobs", id + ".json")).cancelRequested?.reason;
+    assert.equal(reason(state, "out"), undefined);
+    assert.equal(reason(state, "in"), "session_end");
+    assert.equal(reason(state, "late"), "session_end");
+    assert.equal(reason(second, "late"), "session_end");
+    if (!empty) assert.equal(reason(state, "old"), "session_end");
+  }
+});
+
 test("SessionEnd retries a busy workspace lock before its deadline", () => {
   const f = fixture(), dir = resolveStateDir(f.repo, f.env), id = "a", sessionCwd = path.join(f.dir, "chair");
   fs.mkdirSync(sessionCwd);

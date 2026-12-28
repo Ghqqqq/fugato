@@ -182,7 +182,8 @@ The read-only `fugato-live` pane shows prompts, messages, commands, file changes
 tool calls, plans and questions at no Claude token cost. Resolved `ask_parent`
 answers are matched by Codex's `_meta.callId`, preserved by the MCP bridge on
 fresh and resumed threads; missing/invalid call IDs remain unmatched. New jobs
-request a pane; `/fugato-live` opens it at any width. It never starts, answers or cancels jobs.
+request a pane; `/fugato-live` opens it at any width. A pane closed by hand stays
+closed for that session until `/fugato-live`. It never starts, answers or cancels jobs.
 
 The Haiku `fugato:codex-worker` remains a fallback when native dispatch and
 background Bash are unavailable, or for a requested forwarding-agent transcript.
@@ -423,8 +424,10 @@ captured evidence. Report v2 arrives with the completion notification:
   `cachedInputTokens`, `outputTokens`, `reasoningOutputTokens`, `totalTokens` for
   this turn only; omitted when unknown). Lists/text may be shortened;
   `changedFilesOmitted`, `checks.omitted` and `question.optionsOmitted` count
-  omissions. `checks.ran` is captured command evidence;
-  `checks.claimed` is the worker's account.
+  omissions. `checks.ran` samples captured commands and `checks.claimed` is
+  the worker's account. `checks.total` covers the full run. `checks.failed`
+  counts failed attempts and `checks.passedLater` counts those whose final
+  rerun passed in the same working directory.
 - `next` suggests an action or is null; `details` supplies `fugato result '<jobId>'
   --details`, always targeting the exact job even after a follow-up, for handles,
   settings, tracking basis, artifact paths and fuller evidence.
@@ -433,7 +436,8 @@ captured evidence. Report v2 arrives with the completion notification:
   unclassified nonzero exits remain `failed` and retain captured blockers).
   Structured reports use the declared `status`, except that nonempty `blockers`
   force `blocked`, a nonempty `question` without blockers forces `needs_input`,
-  and an unfinished-work opening changes `completed` to `needs_input`; broader
+  and a clear plan-only answer or explicit wait for input changes `completed`
+  to `needs_input`. Broader
   plan-or-question prose heuristics apply only to unstructured answers. Neither
   `blocked` nor `needs_input` counts as accepted work.
 

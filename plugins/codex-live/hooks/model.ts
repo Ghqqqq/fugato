@@ -1,11 +1,12 @@
-import { limitChars } from './text';
-import type { CodexLiveBackend, CodexLiveEvent, CodexLiveJob, CodexLiveMarker, CodexLiveSession, CodexLiveState, CodexLiveUsage, CodexLiveUsageEntry, ForumRoom } from '../types';
+import { fit, limitChars } from './text';
+import type { CodexLiveBackend, CodexLiveEvent, CodexLiveJob, CodexLiveLine, CodexLiveMarker, CodexLiveSession, CodexLiveState, CodexLiveUsage, CodexLiveUsageEntry, ForumRoom } from '../types';
 
 export const EXPANDED_ID_LIMIT = 5000;
 const EXPANDED_ID_LENGTH = 200;
 const FORUM_FEED_LIMIT = 20;
 const FORUM_FEED_BUDGET = 100_000;
 export const forumFeedId = (id: string) => /^forum:rt-[a-z0-9]+-[a-z0-9-]+$/.test(id) && id.length <= 134;
+export const CLAUDE_AGENT_PREFIX = 'claude:agent:';
 
 const object = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -34,12 +35,14 @@ export function usageView(value: unknown): CodexLiveUsage | undefined {
   return present ? result : undefined;
 }
 export function jobBackend(value: { backend?: CodexLiveBackend }): CodexLiveBackend {
-  return value.backend === 'antigravity' ? 'antigravity' : 'codex';
+  return value.backend === 'antigravity' || value.backend === 'claude' ? value.backend : 'codex';
 }
 export function providerLabel(backend?: CodexLiveBackend): string {
+  if (backend === 'claude') return 'Anthropic Claude';
   return backend === 'antigravity' ? 'Google Antigravity' : 'OpenAI Codex';
 }
 export function runtimeLabel(backend?: CodexLiveBackend): string {
+  if (backend === 'claude') return 'Claude';
   return backend === 'antigravity' ? 'Antigravity' : 'Codex';
 }
 export function usageSnapshots(previous: CodexLiveState['usageByJob'], jobs: readonly CodexLiveJob[]) {
@@ -91,7 +94,7 @@ export function validView(value: unknown): value is CodexLiveState {
   const event = (v: unknown) => record(v) && finite(v.seq) && text(v.type) &&
     optional(v, ['at', 'status', 'lifecycle', 'text', 'body', 'command', 'path', 'kind', 'server', 'tool', 'questionText', 'answer'], text) &&
     optional(v, ['exitCode', 'durationMs', 'added', 'removed'], finite) && optional(v, ['steps', 'statuses'], strings);
-  const validBackend = (v: unknown) => v === 'codex' || v === 'antigravity';
+  const validBackend = (v: unknown) => v === 'codex' || v === 'antigravity' || v === 'claude';
   const validSpeed = (v: unknown) => v === 'normal' || v === 'fast' || v === 'ultrafast';
   const approvals = (v: unknown) => record(v) && isUsageCount(v.pending) && isUsageCount(v.answered) &&
     optional(v, ['expiresAt'], finite);
@@ -99,6 +102,10 @@ export function validView(value: unknown): value is CodexLiveState {
     ['id', 'label', 'status', 'createdAt', 'startedAt', 'completedAt', 'model', 'effort', 'sandbox', 'finalStatus'].every(key => text(v[key])) &&
     ['active', 'finished', 'fast', 'detailsUnavailable'].every(key => bool(v[key])) &&
     optional(v, ['backend'], validBackend) &&
+    (v.backend !== 'claude' || typeof v.agentId === 'string' && !!v.agentId && v.agentId.length <= 180 &&
+      clean(v.agentId) === v.agentId && v.id === CLAUDE_AGENT_PREFIX + v.agentId && !v.threadId) &&
+    optional(v, ['agentId', 'parentId'], text) && optional(v, ['tokenCount'], isUsageCount) &&
+    optional(v, ['claudeCursor'], c => record(c) && text(c.after) && isUsageCount(c.seq) && isUsageCount(c.toolUses)) &&
     optional(v, ['speed'], validSpeed) &&
     optional(v, ['threadId', 'agentName', 'role', 'homeDir', 'cwd', 'workspaceRoot', 'prompt', 'currentOperation', 'lastActivityAt', 'terminalQuestion'], text) &&
     optional(v, ['blockerCode'], validBlockerCode) &&
@@ -127,8 +134,8 @@ export function validView(value: unknown): value is CodexLiveState {
     optional(value, ['sessionId', 'discoveryWarning', 'openedJobId'], text) && optional(value, ['jobsExpanded'], bool) &&
     optional(value, ['forumDiscovery'], v => v === 'scanning' || v === 'unavailable') &&
     optional(value, ['approvalsByJob'], v => dictionary(v, approvals)) &&
-    optional(value, ['hiddenFinishedBefore', 'spinnerTick', 'historyPage', 'attentionOmitted'], finite) &&
-    optional(value, ['newSessionIds', 'viewedSessionIds', 'hiddenJobIds', 'recentEndedIds', 'seenJobIds', 'autoOpenedJobIds'], strings) &&
+    optional(value, ['hiddenFinishedBefore', 'historyPage', 'attentionOmitted'], finite) &&
+    optional(value, ['newSessionIds', 'viewedSessionIds', 'hiddenJobIds', 'recentEndedIds', 'seenJobIds', 'autoOpenedJobIds', 'unseenFailedIds'], strings) &&
     optional(value, ['hiddenRoomIds'], ids => list(ids, id => typeof id === 'string' && forumFeedId(`forum:${id}`)) &&
       (ids as string[]).length <= 2000) &&
     optional(value, ['turnCounts', 'firstEndedAtMs'], v => dictionary(v, finite)) &&
@@ -173,7 +180,7 @@ export function isAbsolutePath(text: string): boolean {
 
 export function markerView(value: unknown): CodexLiveMarker {
   const m = object(value);
-  if (m.v !== 1 || !string(m.jobId) || !isAbsolutePath(string(m.jobFile))) {
+  if (m.v !== 1 || !string(m.jobId) || string(m.jobId).startsWith(CLAUDE_AGENT_PREFIX) || !isAbsolutePath(string(m.jobFile))) {
     throw new Error('Invalid session marker');
   }
   return {
@@ -242,7 +249,12 @@ export function jobLifecycle(job: { status: string; completedAt: string; finalSt
   return { status, finished, active: !finished && ['running', 'queued', 'waiting'].includes(status) };
 }
 
-// Mirror plugins/codex/scripts/lib/state.mjs:356-374 (unresolvedTask).
+export function unresolvedInferred(status: unknown, evidence: Record<string, unknown>): boolean {
+  return ['completed', 'needs_input', 'blocked'].includes(string(status)) &&
+    evidence.inferredCompletion === true && evidence.turnEnded === false;
+}
+
+// Mirror plugins/codex/scripts/lib/state.mjs (unresolvedTask).
 // The hook sandbox has no PID-liveness API and must not spawn processes.
 // Keep queued/running records active; conservatively apply the result checks
 // to terminal task records even when a recorded PID may still be alive.
@@ -257,9 +269,7 @@ function unresolvedTask(job: Record<string, unknown>): boolean {
   if (['interrupted', 'cancelled'].includes(string(job.status))) {
     return Boolean(job.turnId || job.turnSubmission) && result.turnEnded === false && result.interruptionConfirmed !== true;
   }
-  if (job.status === 'completed' && result.inferredCompletion === true) {
-    return Boolean(job.turnId) && result.turnEnded === false;
-  }
+  if (unresolvedInferred(job.status, result)) return true;
   if (job.status !== 'failed' || result.turnEnded || result.structured) return false;
   if (result.failureSource === 'transport') return true;
   if (result.workerStatus) return false;
@@ -470,31 +480,58 @@ export function attentionCounts(jobs: readonly CodexLiveJob[], attentionOmitted 
   return counts;
 }
 
-export function reusedAgentName(job: Pick<CodexLiveJob, 'agentName'>): boolean {
-  return /-\d+$/.test(job.agentName ?? '');
+export function reusedAgentName(job: Pick<CodexLiveJob, 'backend' | 'agentName'>): boolean {
+  return job.backend !== 'claude' && /-\d+$/.test(job.agentName ?? '');
 }
 
-export function statusLine(jobs: readonly CodexLiveJob[], attentionOmitted = 0): string | undefined {
-  const counts = attentionCounts(jobs, attentionOmitted);
-  jobs = groupedSessions(jobs);
-  const waiting = jobs.filter(job => attention(job));
-  const running = jobs.filter(job => jobLifecycle(job).active && job.status === 'running' && !job.question).length;
-  const queued = jobs.filter(job => jobLifecycle(job).active && job.status === 'queued' && !job.question).length;
-  const otherWaiting = jobs.filter(job => jobLifecycle(job).active && job.status === 'waiting' && !job.question).length;
-  const parts = [counts.question ? `${counts.question} ${counts.question === 1 ? 'question' : 'questions'} for Claude` : '',
-    counts.blocked ? `${counts.blocked} needs your attention` : '',
-    counts.unresolved ? `${counts.unresolved} outcome unknown` : '',
-    running ? `${running} running` : '', queued ? `${queued} queued` : '',
-    otherWaiting ? `${otherWaiting} waiting for answer` : '', attentionOmitted
-      ? `${attentionOmitted} older attention sessions omitted · attention cap ${ATTENTION_SESSION_LIMIT}, subject to state budget` : ''].filter(Boolean);
-  const active = jobs.filter(job => jobLifecycle(job).active);
-  const name = active.length === 1 ? active[0]?.agentName
-    : !active.length && waiting.length === 1 && !attentionOmitted ? waiting[0]?.agentName : undefined;
-  const shown = jobs.filter(job => jobLifecycle(job).active || attention(job));
-  const backends = new Set(shown.map(jobBackend));
-  const fallback = backends.has('antigravity')
-    ? (backends.size === 1 && !attentionOmitted ? 'Google Antigravity' : 'Fugato') : 'Codex';
-  return parts.length ? `${name || fallback} · ${parts.join(' · ')}` : undefined;
+// Whole minutes only: the line is published when its words change, so a running
+// worker costs one redraw a minute.
+function lineAge(ms: number): string {
+  const minutes = Math.max(0, Math.floor(ms / 60_000)), hours = Math.floor(minutes / 60);
+  return minutes < 1 ? '<1m' : hours < 1 ? `${minutes}m` : `${hours}h${minutes % 60 ? ` ${minutes % 60}m` : ''}`;
+}
+
+// What the quiet line says while the pane is off screen; null draws no row.
+// Work, queues and questions for Claude need nobody. Alerts need the person,
+// most urgent first. The render fits these words to its width.
+export function liveLine(state: Pick<CodexLiveState, 'jobs' | 'attentionOmitted' | 'unseenFailedIds'>, nowMs: number,
+  isListIncomplete = false, nativeRows?: ReadonlySet<string>): CodexLiveLine | null {
+  const sessions = groupedSessions(state.jobs);
+  const name = (job: CodexLiveJob) => fit(clean(job.agentName) || taskText(job.label), 24);
+  const say = (jobs: readonly CodexLiveJob[], one: string, many: string, omitted = 0) => {
+    const count = jobs.length + omitted;
+    return !count ? [] : [count === 1 ? `${jobs[0] ? name(jobs[0]) : '1 worker'}${one}` : `${count} ${many}`];
+  };
+  const started = (job: CodexLiveJob) => Date.parse(job.startedAt);
+  // Only the calm part yields to Claude Code's agent list. Alerts still
+  // consider every worker, including a failure observed in a Claude agent.
+  const active = sessions.filter(job => job.active && job.backend !== 'claude' &&
+    !(job.agentName && nativeRows?.has(job.agentName)));
+  const working = active.filter(job => job.status === 'running' && !job.question)
+    .sort((a, b) => (started(a) || nowMs) - (started(b) || nowMs) || a.id.localeCompare(b.id));
+  const names = [...new Set(working.map(name))];
+  const oldest = Math.min(...working.map(started).filter(Number.isFinite));
+  const waiting = [
+    ...say(active.filter(job => job.question), ' asks Claude', 'workers ask Claude'),
+    ...say(active.filter(job => job.status === 'waiting' && !job.question), ' waits for Claude', 'workers wait for Claude'),
+    ...say(active.filter(job => job.status === 'queued' && !job.question), ' queued', 'queued'),
+  ];
+  const stuck = sessions.filter(job => attention(job) === 'blocked');
+  const omitted = state.attentionOmitted ?? 0;
+  const blocked = stuck.filter(job => job.status === 'blocked');
+  const alert = (color: 'error' | 'warning', texts: string[]) => texts.map(text => ({ text, color }));
+  const alerts = [
+    ...(omitted || blocked.length && blocked.length < stuck.length ? alert('error', say(stuck, ' needs you', 'workers need you', omitted))
+      : blocked.length ? alert('error', say(stuck, ' blocked', 'workers blocked'))
+        : alert('warning', say(stuck, ' needs an answer', 'workers need an answer'))),
+    ...alert('error', say(sessions.filter(job => job.status === 'failed' && state.unseenFailedIds?.includes(job.lifecycleJobId)),
+      ' failed', 'workers failed')),
+    ...alert('warning', say(sessions.filter(job => attention(job) === 'unresolved'), ': outcome unknown', 'outcomes unknown')),
+    ...alert('warning', isListIncomplete ? ['worker list may be incomplete'] : []),
+  ];
+  if (!working.length && !waiting.length && !alerts.length) return null;
+  return { ...(working.length ? { working: { count: working.length, age: Number.isFinite(oldest) ? lineAge(nowMs - oldest) : '',
+    names: working.length <= 3 && names.length === working.length ? names : [] } } : {}), waiting, alerts };
 }
 
 export function sessionId(job: CodexLiveJob): string {
@@ -694,7 +731,7 @@ export function clearFinished(state: CodexLiveState, nowMs: number): CodexLiveSt
 export function jobSummary(job: CodexLiveJob): CodexLiveJob {
   const lifecycle = jobLifecycle(job);
   return { ...job, ...lifecycle, ...summaryFields(job), events: [], detailsLoaded: false,
-    prompt: undefined, promptReport: undefined,
+    prompt: undefined, promptReport: undefined, claudeCursor: undefined,
     terminalQuestion: job.terminalQuestion ? questionExcerpt(job.terminalQuestion) : undefined,
     toolUses: job.toolUses ?? job.events.filter(event => ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall'].includes(event.type)).length,
     question: lifecycle.active && job.question ? { text: questionExcerpt(job.question.text), options: [],
@@ -779,6 +816,7 @@ export function fitState(state: CodexLiveState): CodexLiveState {
     return { ...value,
       seenJobIds: value.seenJobIds?.filter(id => jobIds.has(id)),
       autoOpenedJobIds: value.autoOpenedJobIds?.filter(id => jobIds.has(id)),
+      unseenFailedIds: value.unseenFailedIds?.filter(id => jobIds.has(id)),
       // Tombstones also cover cleared jobs no longer in the visible cache.
       hiddenJobIds: value.hiddenJobIds?.slice(-2000),
       hiddenRoomIds: value.hiddenRoomIds?.slice(-2000),
@@ -803,6 +841,14 @@ export function fitState(state: CodexLiveState): CodexLiveState {
   state = trim(state);
   let size = JSON.stringify(state).length;
   if (size < 900_000) return state;
+  // Large Claude teams can fill the budget with just active headers and
+  // the selected feed. Trim off-screen detail before sacrificing history.
+  if (state.jobs.some(job => job.backend === 'claude')) {
+    state = { ...state, jobs: state.jobs.map(job => job.backend === 'claude' && job.id !== state.selectedId
+      ? { ...job, label: markedLimit(job.label, 160), cwd: job.cwd && markedLimit(job.cwd, 160) } : job) };
+    size = JSON.stringify(state).length;
+    if (size < 900_000) return state;
+  }
   const sessions = groupedSessions(state.jobs, state.turnCounts);
   const latestIds = new Set(sessions.flatMap(session => [session.turns.at(-1)!.id, session.lifecycleJobId]));
   const removed = new Set<string>();

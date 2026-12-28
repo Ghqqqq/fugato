@@ -234,3 +234,18 @@ test("default sandbox persists plugin-wide in the isolated home regardless of CL
   assert.equal(setup().defaultSandbox, "workspace-write");
   assert.equal(fs.existsSync(path.join(f.env.CLAUDE_PLUGIN_DATA, "config.toml")), false);
 });
+
+test("setup refuses malformed selected assignments, tables and descendants without writing a replacement", () => {
+  const f = fixture(), file = path.join(f.env.CODEX_COMPANION_HOME, "duet", "config.toml");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  for (const [key, flag, value] of [["default_sandbox", "--default-sandbox", "read-only"], ["permission_mapping", "--permission-mapping", "claude"],
+    ["browser_approval", "--browser-approval", "ask"], ["computer_use_approval", "--computer-use-approval", "ask"]]) {
+    for (const text of [`[${key}]\nmode = "${value}"`, `${key}.mode = "${value}"`, `${key}: "${value}"`]) {
+      fs.writeFileSync(file, text);
+      const result = f.call(flag, value, "--json");
+      assert.notEqual(result.status, 0, text);
+      assert.ok(result.stderr.includes(file) && result.stderr.includes(key), result.stderr);
+      assert.equal(fs.readFileSync(file, "utf8"), text);
+    }
+  }
+});

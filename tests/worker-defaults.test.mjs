@@ -114,6 +114,48 @@ test("worker defaults preview, save and reset together while preserving unrelate
   assert.equal(fs.readFileSync(file, "utf8"), original);
 });
 
+test("legacy shortcut previews match applied role tables for changes, resets and role overrides", () => {
+  const f = fixture(), file = preferenceFile(f);
+  roleModelsSetup({ env: f.env, models: ["implement=pinned:low", "judge=claude"] });
+  fs.writeFileSync(path.join(f.dir, "local-agy"), "", { mode: 0o755 });
+  f.env.FUGATO_ANTIGRAVITY_BIN = "./local-agy";
+  const setup = (...args) => json(f.call("setup", "--cwd", f.dir, "--json", ...args));
+  for (const value of ["custom", "default"]) {
+    const args = ["--default-model", value, "--ultra-routine-model", value === "custom" ? "routine" : value];
+    const before = fs.readFileSync(file, "utf8"), preview = setup(...args, "--dry-run");
+    assert.equal(fs.readFileSync(file, "utf8"), before);
+    assert.deepEqual(preview.backups, []);
+    const applied = setup(...args);
+    for (const key of ["defaultModel", "ultraRoutineModel", "defaultEffort", "roles"]) assert.deepEqual(preview[key], applied[key]);
+    assert.equal(preview.roles.gemini.installed, true);
+    const rows = Object.fromEntries(preview.roles.roles.map(row => [row.id, row]));
+    assert.equal(rows.verify.model, value === "default" ? BUILTIN_ROLES.verify.model : "custom");
+    assert.equal(rows.scan.model, value === "default" ? BUILTIN_ROLES.scan.model : "routine");
+    assert.deepEqual([rows.implement.model, rows.implement.effort, rows.judge.backend], ["pinned", "low", "claude"]);
+  }
+});
+
+test("both Codex model shortcuts reject incompatible flags and ignore incompatible saved values", () => {
+  const f = fixture(), file = preferenceFile(f);
+  for (const flag of ["--default-model", "--ultra-routine-model"]) {
+    for (const model of ["gemini-4-neon", "claude"]) {
+      const result = f.call("setup", flag, model, "--json");
+      assert.equal(result.status, 1, `${flag} ${model}`);
+      assert.match(result.stderr, new RegExp(`${flag}.*Codex`));
+      assert.equal(fs.existsSync(file), false);
+    }
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  for (const model of ["gemini-4-neon", "claude"]) {
+    const saved = `defaultModel = "${model}"\nultraRoutineModel = "${model}"\ndefaultEffort = "low"\n`;
+    fs.writeFileSync(file, saved);
+    assert.deepEqual(readWorkerDefaults(f.env), { ...BUILTIN, effort: "low" });
+    const summary = workerDefaultsSetup({ env: f.env });
+    for (const key of ["defaultModel", "ultraRoutineModel"]) assert.equal(summary[key].source, "built-in");
+    assert.equal(fs.readFileSync(file, "utf8"), saved);
+  }
+});
+
 test("worker defaults reject unsafe tokens without writes and tolerate malformed preferences", () => {
   const f = fixture(), file = preferenceFile(f), before = snapshot(f.dir);
   for (const options of [{ defaultModel: "../model" }, { ultraRoutineModel: "has spaces" }, { defaultEffort: "unlisted" }]) {

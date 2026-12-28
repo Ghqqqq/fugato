@@ -78,6 +78,49 @@ async function expectSuccess(run) {
   assert.equal(result.code, 0, result.stderr);
 }
 
+test("a job writer starting inside retirement survives removal of the empty jobs directory", async t => {
+  const cwd = fixture(t), dir = resolveStateDir(cwd), jobs = path.join(dir, "jobs");
+  const marker = path.join(dir, ".legacy-migration.json"), old = new Date(Date.now() - 2 * 86400000);
+  fs.mkdirSync(jobs, { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify({ version: 1, migratedAt: old.toISOString(), sources: {}, pending: [] }));
+  for (const file of [jobs, marker, dir]) fs.utimesSync(file, old, old);
+  const retention = new URL("../plugins/codex/scripts/lib/retention.mjs", import.meta.url).href;
+  const barrier = path.join(cwd, "writer-started");
+  const writer = worker(t, cwd, `
+    await ready();
+    const mkdir = fs.mkdirSync;
+    fs.mkdirSync = (target, ...args) => {
+      if (target.startsWith(${JSON.stringify(path.join(dir, ".owner-"))})) fs.writeFileSync(${JSON.stringify(barrier)}, "waiting");
+      return mkdir(target, ...args);
+    };
+    const job = { id: "new-job", status: "queued", workspaceRoot: cwd };
+    state.writeJobFile(cwd, job.id, job);
+    state.upsertJob(cwd, job);
+  `);
+  await writer.ready;
+  const cleaner = worker(t, cwd, `
+    const { runAutomaticRetention } = await import(${JSON.stringify(retention)});
+    const rmdir = fs.rmdirSync;
+    fs.rmdirSync = (target, ...args) => {
+      if (target === ${JSON.stringify(jobs)}) {
+        assert.ok(fs.existsSync(${JSON.stringify(path.join(dir, ".state-lock"))}));
+        process.send("retiring");
+        const deadline = Date.now() + 5000;
+        while (!fs.existsSync(${JSON.stringify(barrier)}) && Date.now() < deadline) pause(5);
+        assert.ok(fs.existsSync(${JSON.stringify(barrier)}), "writer reached the held lock");
+      }
+      return rmdir(target, ...args);
+    };
+    const result = await runAutomaticRetention({ broker: null });
+    assert.deepEqual(result.errors, []);
+  `);
+  assert.equal(await cleaner.ready, "retiring");
+  writer.child.send("go");
+  await Promise.all([expectSuccess(writer), expectSuccess(cleaner)]);
+  assert.equal(loadState(cwd).jobs[0].id, "new-job");
+  assert.equal(JSON.parse(fs.readFileSync(resolveJobFile(cwd, "new-job"))).status, "queued");
+});
+
 test("concurrent processes retain every job, progress update, and artifact", async t => {
   const cwd = fixture(t);
   const runs = Array.from({ length: 4 }, (_, index) => worker(t, cwd, `

@@ -26,12 +26,29 @@ umask. The location depends only on the isolated home
 session and the SessionEnd hook read and write the same records;
 `CLAUDE_PLUGIN_DATA` is no longer involved.
 
+Outside readers can list a Claude session's workers in the
+[read-only crew index](crew-index.md) under `duet/crew/<sessionId>/`. Check
+`session.json` for coverage and each job's lease and PID for liveness. Fugato
+removes entries when it prunes jobs and moves them when ownership changes.
+Retention also sweeps orphaned entries and old empty session directories.
+
+An older Fugato can keep writing jobs after a plugin upgrade. Before narrowing
+an ending-notice or SessionEnd scan, Fugato checks the session markers against
+the crew entries and compares each entry's file timestamp with its private job
+file. A missing or mismatched entry or a newer job file triggers a full scan.
+Resume and compact repeat the inventory in the background. Coverage can return
+to `complete: false` while the inventory runs or if it finds active jobs.
+SessionEnd also refreshes across all workspaces because older foreground
+reviews can start without a task marker.
+
 Earlier releases stored state under `CLAUDE_PLUGIN_DATA/state`, which Claude Code
 derives from the plugin ID (`~/.claude/plugins/data/codex-codex-isolated-local`,
 then `~/.claude/plugins/data/codex-duet`), and under
 `$TMPDIR/codex-companion-isolated` when the companion ran outside Claude. The
 first command that touches a workspace merges those directories into the new one,
-once, under the new directory's state lock:
+once, under the new directory's state lock. When there is no workspace state
+or matching trusted legacy directory, status, lookups, Stop and SessionEnd
+leave the workspace directory absent. Later reads still check for legacy data.
 
 - Migration keeps the newer `updatedAt` record per job ID and applies the normal
   history cap; legacy directories stay in place. Pruning can delete records and
@@ -47,6 +64,8 @@ once, under the new directory's state lock:
 - `status`/`result`/`wait`/`adopt`/`cancel`/`task --continue` with a job or thread
   ID that is unknown to the new directory look in the legacy directories and
   import the match, so a job an older session writes after the merge is found.
+  A late import reconciles additions to the same source before refreshing its
+  fingerprint. Pending workers and unverified changes still block cleanup.
 
 Migration preserves existing record fields and owner/lease semantics.
 Once no older release runs anymore, remove a legacy directory by hand only when
@@ -122,7 +141,8 @@ preserve the active record and options.
 SessionEnd keeps the record for resume or compaction of the same session.
 Fresh SessionStart and `/clear` reset it and apply the saved default mode;
 SessionStart for `resume`/`compact` preserves it. Stale mode records older than
-30 days are pruned at SessionStart in both global and legacy locations. This fixed lifecycle is
+30 days are pruned at SessionStart in both global and legacy locations. Startup
+skips busy mode locks and retries stale cleanup on a later start. This fixed lifecycle is
 separate from configurable job retention. Mode changes do not cancel workers;
 conflicting writes must settle before new work. The cap and round limits are
 advisory protocol rules, not runtime scheduling or counters. Sixteen native
@@ -134,8 +154,9 @@ their current hash are described in [the ultra guide](ultra.md#protocol-content-
 
 At session start, Fugato's detached prewarm child cleans ended job records, session
 markers and old Codex threads that no retained job uses, at most once every 12
-hours. It follows `cleanupPeriodDays` in `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`
-(default 30 days); `CODEX_COMPANION_RETENTION_DAYS` overrides it. Values below one
+hours. It reads `cleanupPeriodDays` from the absolute Claude profile's `settings.json`
+(default 30 days). A missing, empty or relative `CLAUDE_CONFIG_DIR` selects
+`~/.claude/settings.json`. `CODEX_COMPANION_RETENTION_DAYS` overrides it. Values below one
 are clamped to one day and reported. Age cleanup protects running/queued jobs,
 attached owners, live worker or launcher PIDs (on either the index entry or the job record) and unresolved turns (a lost or unconfirmed
 turn that may still run on the server). Dead orphan records whose outcome is
@@ -146,15 +167,29 @@ only when it shows a terminal status, has no protection (including a live
 launcher PID) and every recorded timestamp is past the cutoff; a stale `running`
 entry without its record stays until recovery or manual cleanup.
 
+A finished job releases a dead wait's attachment when its owner, token and PID
+still match under the job lock. Cleanup keeps live readers and older attachments
+whose identity cannot be checked.
+
+With `--max-concurrent`, recovery releases the dead worker's slot as soon as it
+confirms the turn ended. Count and age cleanup repeat that check before deleting
+the job. If a submitted turn's private record is missing or unreadable, the
+counter reserves the slot for 24 hours from the first check that also finds the
+worker dead. This allows a full maximum lease for the record to reappear. A
+live worker or a readable record resets that clock. Expiry frees capacity only.
+It leaves the turn outcome unknown and never authorizes a replay.
+
 Worker-name reservations are kept per session while any retained job can still
 be addressed. Age cleanup retires a session's reservations once no surviving job
 belongs to that session, no live writer holds a claim and the folder is past the
 cutoff. Stale claim temporaries from dead processes are also removed. Partial,
 locked or unreadable job inventories retain every reservation.
 
-Closed roundtable rooms under `duet/roundtables/<roomId>/` whose `room.json`
-records `status: "closed"` and `closedAt` older than the retention cutoff are
-planned for removal. Open or paused rooms, closed rooms newer than the cutoff,
+Closed roundtable rooms under `duet/roundtables/<roomId>/` are eligible only
+when the forum reader validates `room.json` and `events.jsonl` and finds a
+closed room with `closedAt` older than the retention cutoff. Unexpected entries
+keep the room and are reported. Cleanup unlinks only those two files and removes
+empty directories non-recursively. Open or paused rooms, newer closed rooms,
 unparsable/invalid room records and symlinked room directories are never
 removed; unsafe rooms are reported in `roomsRetained` and `errors`. Before
 removing a room, retention checks every member worktree with
@@ -187,8 +222,21 @@ applies the same plan with no extra throttle.
 
 Every detached session-start prewarm also runs stale-job maintenance, independently
 of the 12-hour age-cleanup interval, under the same retention lock. A pass has a
-five-second budget and at most five exact-turn recovery attempts. Candidates must
-be nonactive unresolved tasks with recorded thread and turn IDs, no attached owner
+five-second budget and at most five exact-turn recovery attempts. It reserves
+two seconds for recovery and saves its position across workspaces and jobs so a
+slow scan can continue on the next start. It also removes
+a saved broker and its private temporary files when the recorded process has
+exited or its PID has been reused, the endpoint is absent or refuses connections
+and the same generation is still recorded under the broker startup lock.
+When removing a verified broker pointer leaves its workspace empty, Fugato
+removes that directory non-recursively under the same lock. Unrelated bare
+directories stay in place. If publishing a ready broker fails, its creator
+stops the process it started.
+For older records, a process that started after publication proves PID reuse.
+If the process identity is unavailable, maintenance preserves the record.
+Startup can replace the pointer once a new broker is ready, leaving the old
+files untouched. Candidates for turn recovery must
+be nonactive unresolved tasks with recorded thread and turn IDs, no live attached owner
 or live worker/launcher PID, and all recorded activity older than 30 minutes or
 the lease plus one minute, whichever is longer. A recorded lease must also have
 expired at least a minute earlier. Only terminal server evidence is reconciled;
@@ -196,13 +244,28 @@ unavailable or still-running turns remain unchanged. Missing handles, locked or
 incomplete state and pending migrations are skipped. Recovery never starts a turn.
 
 The pass scans at most 100 session marker files, using a persisted cursor across
-all session folders so retained markers do not starve later folders. It removes
+all session folders. Empty folders also advance the cursor. It removes
 an orphan only when the marker points to its expected owned job path, the state
 and jobs directories are readable, the job file is absent and no state lock is
 present. Ordinary retention also removes markers for jobs it deletes, even when
 those markers are newer than the age cutoff.
 
-Count pruning separately keeps active/unresolved jobs, the 50 newest ended jobs
+Maintenance also checks up to 256 workspace folders per pass, continuing from
+a saved cursor. It waits for full sweeps of both session markers and crew
+entries that began after the workspace became empty. This preserves the job
+directories and state index until orphan checks can finish.
+Only folders older than a day with a valid blank migration
+marker, no sources or pending jobs, and at most an empty `jobs/` and a default
+empty `state.json` qualify. A broker pointer, runs, approvals, symlinks, custom
+settings or unknown files keep the folder. Maintenance takes the broker startup
+lock and the workspace lock without waiting, rechecks the contents and unlinks
+the known files. It holds the startup lock until the empty directory is removed.
+This sweep runs separately from manual cleanup and dry runs.
+
+Both age and count pruning require a recognized terminal status in the index
+and in any private record. A running or queued private record protects its job
+even when the index says it ended. The dead orphan exception above applies
+only to age cleanup. Count pruning keeps active/unresolved jobs, the 50 newest ended jobs
 and, for settings inheritance, the newest ended job that started a turn on each
 of the 200 most recent threads (a newer refused or never-started attempt does not
 replace it). Those 200 thread anchors are protected from count pruning only:

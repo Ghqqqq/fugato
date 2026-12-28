@@ -67,19 +67,39 @@ export async function pendingLifecycle($, state) {
     && stop.pending.sourceJobId === state.jobId && state.intent?.attemptId !== stop.pending.id;
 }
 
-export async function captureStartContext($, e, result) {
+function addContexts(contexts, additionalContext) {
+  let room = CONTEXT_LIMIT - contexts.reduce((sum, entry) => sum + entry.text.length, 0), changed = false;
+  for (const text of additionalContext.slice(0, CONTEXT_ENTRIES)) {
+    if (typeof text !== 'string' || !text.trim() || contexts.some(entry => entry.text === text)) continue;
+    if (room <= 0 || contexts.length >= CONTEXT_ENTRIES) break;
+    const entry = { text: bounded(text, room) };
+    contexts.push(entry); room -= entry.text.length; changed = true;
+  }
+  return changed;
+}
+
+// SubagentStart can finish before spawn returns its id. Until admission tells
+// us whether the id was recycled, retain this generation's bounded input
+// separately from the sidecar's deduplication against earlier deliveries.
+export async function captureStartContext($, e, result, generation, current) {
   if (!Array.isArray(result?.additionalContext) || !result.additionalContext.length) return;
   const key = lifecycleKey(e.session_id, e.agent_id);
   await serialized(key, async () => {
     const value = await $.store.get(key) || {}, contexts = value.contexts || [];
-    let room = CONTEXT_LIMIT - contexts.reduce((sum, entry) => sum + entry.text.length, 0), changed = false;
-    for (const text of result.additionalContext.slice(0, CONTEXT_ENTRIES)) {
-      if (typeof text !== 'string' || !text.trim() || contexts.some(entry => entry.text === text)) continue;
-      if (room <= 0 || contexts.length >= CONTEXT_ENTRIES) break;
-      const entry = { text: bounded(text, room) };
-      contexts.push(entry); room -= entry.text.length; changed = true;
-    }
-    if (changed) await $.store.set(key, { at: await $.clock.now(), ...value, contexts });
+    if (!current()) return;
+    if (generation.early) addContexts(generation.early, result.additionalContext);
+    if (addContexts(contexts, result.additionalContext)) await $.store.set(key, { at: await $.clock.now(), ...value, contexts });
+  });
+}
+
+export async function bindLifecycle($, session, agentId, generation, recycled) {
+  const key = lifecycleKey(session, agentId);
+  await serialized(key, async () => {
+    const contexts = generation?.early;
+    if (generation) delete generation.early;
+    if (!recycled) return;
+    if (contexts?.length) await $.store.set(key, { at: await $.clock.now(), contexts });
+    else await $.store.delete(key);
   });
 }
 

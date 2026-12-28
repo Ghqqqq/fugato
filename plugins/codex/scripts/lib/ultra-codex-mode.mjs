@@ -62,7 +62,7 @@ function modeDir(env) {
   return directory;
 }
 function realDirectory(directory) {
-  try { return fs.lstatSync(directory).isDirectory() && fs.realpathSync(directory) === directory; } catch { return false; }
+  try { return fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() && fs.realpathSync(directory) === directory; } catch { return false; }
 }
 function legacyModeDirs(env) {
   const root = resolveStateRoot(env);
@@ -105,7 +105,7 @@ export function readMode(cwd, sessionId, env = process.env, { sweepLegacy = true
   } catch (error) { if (strict && error.code && error.code !== "ENOENT") throw error; return null; }
 }
 
-export function setMode(cwd, sessionId, input = {}, env = process.env, onPrevious = undefined) {
+export function setMode(cwd, sessionId, input = {}, env = process.env, onPrevious = undefined, { sweepLegacy = true, lockTimeoutMs = undefined } = {}) {
   if (!isObject(input)) throw new Error("Mode input must be an object.");
   const named = Object.hasOwn(input, "name") || Object.hasOwn(input, "options");
   const name = named ? input.name : "ultra";
@@ -122,7 +122,7 @@ export function setMode(cwd, sessionId, input = {}, env = process.env, onPreviou
   const file = modeFile(cwd, sessionId, env);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   return withJournalLock(path.dirname(file), () => {
-    const previous = readMode(cwd, sessionId, env, { strict: true });
+    const previous = readMode(cwd, sessionId, env, { strict: true, sweepLegacy });
     onPrevious?.(previous);
     const matching = previous?.name === name ? previous : null;
     const options = name === "ultra"
@@ -134,13 +134,13 @@ export function setMode(cwd, sessionId, input = {}, env = process.env, onPreviou
     fs.writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(temp, file);
     return { ...record, file };
-  });
+  }, { lockTimeoutMs });
 }
 
-export function clearMode(cwd, sessionId, env = process.env, { name = undefined, onPrevious = undefined } = {}) {
+export function clearMode(cwd, sessionId, env = process.env, { name = undefined, onPrevious = undefined, sweepLegacy = true, lockTimeoutMs = undefined } = {}) {
   let file;
   try { file = modeFile(cwd, sessionId, env); } catch (error) { if (name) throw error; return false; }
-  clearLegacyModes(sessionId, env);
+  if (sweepLegacy) clearLegacyModes(sessionId, env);
   if (!fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })) return false;
   return withJournalLock(path.dirname(file), () => {
     if (name) {
@@ -149,12 +149,12 @@ export function clearMode(cwd, sessionId, env = process.env, { name = undefined,
       if (current?.name !== name) return false;
     }
     try { fs.unlinkSync(file); return true; } catch (error) { if (error.code === "ENOENT") return false; throw error; }
-  });
+  }, { lockTimeoutMs });
 }
 
 // SessionEnd preserves mode files for resume; SessionStart bounds retained
 // records by age and resets its own mode on a fresh start.
-export function pruneModes(cwd, maxAgeMs = 30 * 24 * 60 * 60 * 1000, env = process.env) {
+export function pruneModes(cwd, maxAgeMs = 30 * 24 * 60 * 60 * 1000, env = process.env, { sessionId = undefined, lockTimeoutMs = undefined } = {}) {
   let removed = 0;
   let directory;
   try { directory = modeDir(env); } catch { return removed; }
@@ -163,15 +163,24 @@ export function pruneModes(cwd, maxAgeMs = 30 * 24 * 60 * 60 * 1000, env = proce
   for (const dir of [directory, ...legacyModeDirs(env)].filter(realDirectory)) {
     let names;
     try { names = fs.readdirSync(dir); } catch { continue; }
-    for (const name of names) {
-      if (!name.endsWith(".json") || !SESSION_ID.test(name.slice(0, -5))) continue;
-      const file = path.join(dir, name);
-      try {
-        withJournalLock(dir, () => {
-          const stat = fs.lstatSync(file);
-          if (stat.isFile() && Date.now() - stat.mtimeMs > maxAgeMs) { fs.unlinkSync(file); removed += 1; }
-        });
-      } catch (error) { if (error.code !== "ENOENT") throw error; }
+    const removable = name => {
+      const stat = fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
+      return stat?.isFile() && (Date.now() - stat.mtimeMs > maxAgeMs ||
+        (dir !== directory && typeof sessionId === "string" && name === sessionId + ".json"));
+    };
+    // The hook sweeps this session's legacy copies in the same enumeration.
+    // Skip fresh directories before contending and recheck under the lock.
+    const candidates = names.filter(name => name.endsWith(".json") && SESSION_ID.test(name.slice(0, -5))
+      && (lockTimeoutMs !== 0 || removable(name)));
+    if (!candidates.length) continue;
+    try {
+      withJournalLock(dir, () => {
+        for (const name of candidates) if (removable(name)) {
+          fs.unlinkSync(path.join(dir, name)); removed += 1;
+        }
+      }, { lockTimeoutMs });
+    } catch (error) {
+      if (error.code !== "ENOENT" && !(lockTimeoutMs === 0 && error.code === "ERR_CODEX_STATE_BUSY")) throw error;
     }
   }
   return removed;

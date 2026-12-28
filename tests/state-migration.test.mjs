@@ -6,12 +6,14 @@ import assert from "node:assert/strict";
 import { makeTempDir, initGitRepo, run } from "./helpers.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { spawnOwned } from "../plugins/codex/scripts/lib/process.mjs";
+import { readStoredJob } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { resolveSessionMarkersRoot, writeSessionMarker } from "../plugins/codex/scripts/lib/session-markers.mjs";
 import {
   getConfig,
   importLegacyJob,
   legacyStateRoots,
   listJobs,
+  lookupJobFile,
   loadState,
   resolveJobFile,
   resolveJobLogFile,
@@ -105,6 +107,25 @@ function fixture() {
   const marker = () => JSON.parse(fs.readFileSync(path.join(stateDir, ".legacy-migration.json"), "utf8"));
   return { dir, repo, env, stateDir, key, legacyRoots, call, json, relocate, readState, marker, fake: () => JSON.parse(fs.readFileSync(path.join(dir, "fake-codex-state.json"))) };
 }
+
+test("status, missing job lookups, Stop and SessionEnd leave untouched workspaces absent and retry later migration", t => {
+  const f = unitFixture(t);
+  const hook = name => fileURLToPath(new URL("../plugins/codex/scripts/" + name + ".mjs", import.meta.url));
+  for (const args of [[script, "status", "--json"], [hook("stop-review-gate-hook")], [hook("session-lifecycle-hook"), "SessionEnd"]]) {
+    const result = run(process.execPath, args, { cwd: f.repo, env: f.env, input: JSON.stringify({ cwd: f.repo, session_id: "fixture-session" }) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(f.stateDir), false, args.join(" "));
+  }
+  withEnv(f.env, () => {
+    assert.deepEqual(listJobs(f.repo), []);
+    assert.equal(getConfig(f.repo).stopReviewGate, false);
+    assert.equal(fs.existsSync(lookupJobFile(f.repo, "task-missing-a")), false);
+    assert.equal(readStoredJob(f.repo, "task-missing-a"), null);
+    assert.equal(fs.existsSync(f.stateDir), false);
+    f.seed(f.legacyRoots.pluginData, [{ id: "task-old-a", status: "completed", workspaceRoot: f.repo }]);
+    assert.deepEqual(listJobs(f.repo).map(job => job.id), ["task-old-a"]);
+  });
+});
 
 test("jobs written under the old plugin-data directory are found by status, result and --continue", () => {
   const f = fixture();

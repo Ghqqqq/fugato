@@ -1,5 +1,87 @@
 # Changelog
 
+## 1.14.1
+
+- New README art in the look of Herdr Link: a shared banner with Anti-Fugato and
+  Codex Fugato, the pane with its animals, and the modes in the same lavender.
+- Both plugins have an icon.
+
+## 1.14.0
+
+- **fugato-live shows each worker as a small pixel animal**, the ones of the Herdr
+  Link app: a sheep for Codex, an owl for Gemini, a dog for Claude's own agents.
+  It walks while the worker runs, sits while it waits and lies when it has ended.
+  `!` beside it needs you, `✗` failed. Each worker has two lines there, so the
+  task has a line of its own also in a narrow pane, and its page begins with the
+  whole animal. It moves only while a worker runs, the window has the focus and
+  you did not ask for less motion. A pane below 36 columns or 28 rows, and the
+  apps outside the terminal, keep the list with marks.
+
+## 1.13.0
+
+- The read-only crew index under `duet/crew/` lets other apps list a Claude
+  session's workers and check their status, pending questions and liveness
+  without scanning private job records. Entries follow ownership changes and
+  disappear when the job is pruned. Resumed sessions backfill older jobs.
+  New jobs record their round, so follow-ups keep their place even after older
+  jobs have been pruned. See `docs/crew-index.md`.
+- **fugato-live:** normal work no longer shows a yellow notice. A dim row under
+  the prompt says who works and for how long, below your own status line; only
+  blocked, failed or unknown results and an incomplete worker list have a
+  colour. The row is hidden while the pane is on screen. A pane you close by
+  hand stays closed for that session until `/fugato-live`. The pane redraws less
+  often, and an unseen failure stays listed until you have looked.
+- **fugato-live** reads records and indexes beyond 4 MiB in pieces. A finished
+  worker with very long command output no longer stays "stale" with a running
+  clock.
+- **fugato-live** takes back the yellow notice of an earlier version when the
+  plugins are reloaded in a running session.
+- **fugato-live also lists Claude's own agents**, in one list with Codex and
+  Gemini workers: task, state, model, time and tokens, with agents started by
+  another agent below it. Select one to read its conversation, or open it in
+  Claude Code's own view. Claude agents never open the pane by themselves, and
+  the row under the prompt leaves out workers that Claude Code's own agent list
+  already shows. The pane has no ground or rules of its own any more and follows
+  the form of that list.
+- A recorded stop always wins: it prevents Codex turns, Gemini prompts and
+  denial resumes, and native reviews from starting, and a stopped or superseded
+  worker can no longer edit files, post to the forum or ask through the bridge.
+  Direct launches track their owner before the worker starts. `cancel --all`
+  records every stop first, then confirms them together within six seconds.
+- Native agents lose neither instructions nor reports. SendMessage steers a
+  running turn exactly once while an earlier answer is still returning, a report
+  counts as delivered only after Claude has accepted it, and a follow-up waits
+  for its own admission instead of failing with "Another turn is active". A
+  stopped or rejected launch frees its place and keeps the original folder.
+- Reports show the outcome. The card counts all commands, failures and those
+  that passed later, and shows the note about shared edits. A finished summary
+  that mentions starting something is no longer turned into a question.
+  Credentials are masked by value, so the text around them stays readable.
+- Access limits hold. Gemini's Git reads resolve revisions to local objects and
+  refuse paths outside the worktree. A damaged safety setting stops dispatch
+  instead of falling back to full access. A removed Computer Use grant that
+  can't be written stops the start, doctor doesn't touch a rejected home, and
+  rescue follow-ups keep their recorded sandbox.
+- Crashes leave nothing behind. Recovery and pruning release concurrency slots,
+  a dead wait no longer protects a finished job for ever, waits notice a dead
+  review, recovered cancellations keep their status, and brokers retire their
+  own files. A reused process ID no longer blocks the shared broker.
+- Cleanup removes only files it recognizes as its own. Reading no longer creates
+  workspace folders, and maintenance retires empty ones over a few passes, so
+  ending notices also work with many workspaces.
+- Running-time budgets exclude sleep and Gemini's cleanup. Session hooks don't
+  wait for busy maintenance locks, stop jobs that appear while the session ends,
+  and never use the settings or instructions of an unselected Claude profile.
+  Linking jobs across workspaces takes its locks in one order.
+- Sessions that still run 1.12.1 and the new files work together, in both
+  directions: the native agent asks the installed command what it supports,
+  and a worker list written by an older version is checked before it is
+  trusted. Ending a session also finds work that an older version started.
+- Model settings check the backend of every shortcut, accept model names with a
+  colon (`role=vendor:v1@` or `role=vendor:v1@high`), and dry runs show exactly
+  what will apply. Pair and duel use a role's Codex fallback when it points to
+  Claude or Gemini.
+
 ## 1.12.3
 
 - The test suite is leaner and faster: the 1.12 workstream tests are merged

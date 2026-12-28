@@ -6,6 +6,7 @@ import process from "node:process";
 import { binaryAvailable, executableOnPath, spawnDetached } from "./process.mjs";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { processStartIdentity } from "./acp-process.mjs";
 import { resolveStateDir, tryAcquirePidLock } from "./state.mjs";
 import { resolveIsolatedCodexHome, resolveCodexRuntimeIdentity, resolveCodexSelection } from "./codex-home.mjs";
 import { stopOwnedProcessGroup } from "./process.mjs";
@@ -114,12 +115,12 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
   }
 }
 
-function resolveBrokerStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
+function resolveBrokerStateFile(cwd, env = process.env) {
+  return path.join(resolveStateDir(cwd, env), BROKER_STATE_FILE);
 }
 
-export function loadBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
+export function loadBrokerSession(cwd, env = process.env) {
+  const stateFile = resolveBrokerStateFile(cwd, env);
   if (!fs.existsSync(stateFile)) {
     return null;
   }
@@ -131,10 +132,10 @@ export function loadBrokerSession(cwd) {
   }
 }
 
-export function saveBrokerSession(cwd, session) {
-  const stateDir = resolveStateDir(cwd);
+export function saveBrokerSession(cwd, session, env = process.env) {
+  const stateDir = resolveStateDir(cwd, env);
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
+  fs.writeFileSync(path.join(stateDir, BROKER_STATE_FILE), `${JSON.stringify(session, null, 2)}\n`, "utf8");
 }
 
 function unlinkIfPresent(file) {
@@ -142,8 +143,131 @@ function unlinkIfPresent(file) {
   catch (error) { if (error.code !== "ENOENT") throw error; }
 }
 
-export function clearBrokerSession(cwd) {
-  unlinkIfPresent(resolveBrokerStateFile(cwd));
+// Callers hold the publication lock and have verified the generation. Only
+// removing its pointer proves the provenance of an otherwise bare workspace.
+function removeBrokerPointer(file) {
+  const dir = path.dirname(file), before = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!before?.isDirectory() || !fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+  try {
+    fs.unlinkSync(file);
+    const current = fs.lstatSync(dir);
+    if (before.dev === current.dev && before.ino === current.ino) fs.rmdirSync(dir);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  }
+}
+
+export function clearBrokerSession(cwd, env = process.env) {
+  removeBrokerPointer(resolveBrokerStateFile(cwd, env));
+}
+
+const sameGeneration = (current, session) => current && current.endpoint === session.endpoint &&
+  current.pid === session.pid && current.sessionDir === session.sessionDir;
+
+const samePublication = (current, session) => sameGeneration(current, session) &&
+  current.startedAt === session.startedAt && current.processStart === session.processStart;
+
+const managedDirectory = dir => typeof dir === "string" && path.dirname(dir) === os.tmpdir() &&
+  /^cxc-[a-zA-Z0-9]{6}$/.test(path.basename(dir));
+
+// Only the exact private layout created by ensureBrokerSession may be reaped
+// from saved state. Never follow arbitrary file names or a replaced directory.
+function managedGeneration(session) {
+  const { sessionDir, endpoint, pid, pidFile, logFile } = session;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !managedDirectory(sessionDir) ||
+      endpoint !== createBrokerEndpoint(sessionDir) || pidFile !== path.join(sessionDir, "broker.pid") ||
+      logFile !== path.join(sessionDir, "broker.log")) return false;
+  const dir = fs.lstatSync(sessionDir, { throwIfNoEntry: false });
+  if (!dir) return true;
+  if (!dir.isDirectory() || (process.getuid && (dir.uid !== process.getuid() || (dir.mode & 0o022)))) return false;
+  for (const file of [pidFile, logFile]) {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) return false;
+    if (stat && file === pidFile && (stat.size > 64 || fs.readFileSync(file, "utf8").trim() !== String(pid))) return false;
+  }
+  const socket = parseBrokerEndpoint(endpoint);
+  const stat = socket.kind === "unix" && fs.lstatSync(socket.path, { throwIfNoEntry: false });
+  return !stat || stat.isSocket();
+}
+
+export async function retireOwnBroker(cwd, endpoint, pidFile) {
+  if (!pidFile) return false;
+  const sessionDir = path.dirname(pidFile);
+  const session = { endpoint, pid: process.pid, pidFile, sessionDir, logFile: path.join(sessionDir, "broker.log") };
+  if (!managedDirectory(sessionDir) || endpoint !== createBrokerEndpoint(sessionDir)) return false;
+  const release = await acquireBrokerLock(resolveStateDir(cwd), {});
+  if (!release) return true; // Leave the pointer and evidence for maintenance.
+  try {
+    const current = loadBrokerSession(cwd);
+    const own = sameGeneration(current, session);
+    if (!own && current && (current.sessionDir === sessionDir || current.endpoint === endpoint ||
+        current.pidFile === pidFile || current.logFile === session.logFile)) return true;
+    if (!managedGeneration(session)) return true;
+    teardownBrokerSession(session);
+    if (own) clearBrokerSession(cwd);
+    return true;
+  } finally { release(); }
+}
+
+// Called only after proving that the endpoint is unreachable. PID reuse is
+// evidence that the saved broker exited, never authority to signal its PID.
+function brokerProcessState(session, file) {
+  const { pid, processStart } = session;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return "unknown";
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === "ESRCH" ? "gone" : "unknown"; }
+
+  const start = processStartIdentity(pid, { wallClock: !processStart });
+  if (!start) return "unknown";
+  if (processStart) {
+    if (start === processStart) return "possible";
+    if (typeof processStart !== "string" || !processStart.startsWith(start.split(":")[0] + ":")) return "unknown";
+    if (start.startsWith("linux:")) return /^linux:[^:]+:\d+$/.test(processStart) ? "gone" : "unknown";
+  }
+  const startTime = value => value.startsWith("ps:") ? Date.parse(value.slice(3) + " GMT") : Date.parse(value.slice(4));
+  const started = startTime(start);
+  if (processStart) {
+    const saved = startTime(processStart);
+    if (!Number.isFinite(started) || !Number.isFinite(saved)) return "unknown";
+    return started === saved ? "possible" : "gone";
+  }
+  // A legacy PID starting in the same second could still be the broker.
+  const published = session.startedAt ? Date.parse(session.startedAt) : fs.lstatSync(file, { throwIfNoEntry: false })?.mtimeMs;
+  if (!Number.isFinite(started) || !Number.isFinite(published)) return "unknown";
+  return started > published ? "gone" : "possible";
+}
+
+// A timeout, access error or a listener that does not speak the expected
+// protocol is inconclusive. Only absence or refusal proves unreachability.
+function unreachableEndpoint(endpoint, timeoutMs) {
+  return new Promise(resolve => {
+    let socket;
+    try { socket = connectToEndpoint(endpoint); }
+    catch { resolve(false); return; }
+    const finish = value => { clearTimeout(timer); socket.destroy(); resolve(value); };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once("connect", () => finish(false));
+    socket.once("error", error => finish(["ENOENT", "ECONNREFUSED"].includes(/** @type {NodeJS.ErrnoException} */ (error).code)));
+    socket.once("close", () => finish(false));
+  });
+}
+
+export async function retireDeadBroker(stateDir, session, env, deadline) {
+  if (!session || !managedGeneration(session)) return;
+  // Maintenance never queues behind startup. Check the generation again
+  // under the same lock as publication, including after the asynchronous probe.
+  const release = await acquireBrokerLock(stateDir, { env, timeoutMs: 0 });
+  if (!release) return;
+  try {
+    const file = path.join(stateDir, BROKER_STATE_FILE);
+    const matches = () => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() &&
+      samePublication(JSON.parse(fs.readFileSync(file, "utf8")), session);
+    const remaining = Math.min(150, deadline - Date.now());
+    if (remaining <= 0 || !matches() || !await unreachableEndpoint(session.endpoint, remaining)) return;
+    if (brokerProcessState(session, file) !== "gone" || !matches() || !managedGeneration(session)) return;
+    teardownBrokerSession(session);
+    removeBrokerPointer(file);
+  } finally { release(); }
 }
 
 async function inspectBrokerRuntime(endpoint, { env = process.env, timeoutMs = 1000, restart = false } = {}) {
@@ -219,7 +343,7 @@ export async function getWorkspaceRuntimeStatus(cwd, options = {}) {
   const home = resolveIsolatedCodexHome(env);
   const version = binaryAvailable(executable, ["--version"], { cwd, timeoutMs: 5000,
     env: { ...env, CODEX_HOME: home, CODEX_SQLITE_HOME: home } });
-  const session = loadBrokerSession(cwd);
+  const session = loadBrokerSession(cwd, env);
   const probe = session ? await inspectBrokerRuntime(session.endpoint, options) : null;
   return { runtime: { binary: selection.binary, executable, source: selection.source,
     version: version.available ? version.detail : null, available: version.available,
@@ -227,20 +351,20 @@ export async function getWorkspaceRuntimeStatus(cwd, options = {}) {
 }
 
 export async function restartBrokerRuntime(cwd, options = {}) {
-  const session = loadBrokerSession(cwd);
+  const session = loadBrokerSession(cwd, options.env);
   if (!session) return { status: "not_running", reason: null, broker: null,
     detail: "No shared broker is recorded for this workspace. The next task starts a fresh broker." };
-  const release = await acquireBrokerLock(cwd, options);
+  const release = await acquireBrokerLock(resolveStateDir(cwd, options.env), options);
   if (!release) return { status: "refused", reason: "busy", broker: null, detail: "Broker startup or retirement is in progress." };
   try {
-    const current = loadBrokerSession(cwd);
-    if (current?.endpoint !== session.endpoint || current?.pid !== session.pid) {
+    const current = loadBrokerSession(cwd, options.env);
+    if (!sameGeneration(current, session)) {
       return { status: "refused", reason: "runtime_changed", broker: null, detail: "The recorded broker changed during restart." };
     }
     const probe = await inspectBrokerRuntime(session.endpoint, { ...options, restart: true });
-    if (probe.shutdown) {
+    if (probe.shutdown && sameGeneration(loadBrokerSession(cwd, options.env), session)) {
       teardownBrokerSession(session);
-      clearBrokerSession(cwd);
+      clearBrokerSession(cwd, options.env);
     }
     return { status: probe.shutdown ? "retired" : "refused", reason: probe.reason,
       broker: brokerStatus(session, probe), detail: probe.detail };
@@ -294,7 +418,7 @@ async function probeBrokerRuntime(endpoint, { env = process.env, timeoutMs = 100
   });
 }
 
-async function acquireBrokerLock(cwd, options) {
+export async function acquireBrokerLock(stateDir, options) {
   const home = resolveIsolatedCodexHome(options.env ?? process.env);
   // Keep the lock beside, not inside, workspace state: a failed spawn must not
   // create a workspace record.
@@ -302,7 +426,7 @@ async function acquireBrokerLock(cwd, options) {
   fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
   const lockDeadline = options.connectDeadline ?? Date.now() + (options.timeoutMs ?? DEFAULT_BROKER_TIMEOUT_MS);
   let release;
-  while (!(release = tryAcquirePidLock(path.join(lockDir, `${path.basename(resolveStateDir(cwd))}.lock`), { deadOwnerGraceMs: 30_000 }))) {
+  while (!(release = tryAcquirePidLock(path.join(lockDir, `${path.basename(stateDir)}.lock`), { deadOwnerGraceMs: 30_000 }))) {
     if (options.signal?.aborted) return null;
     const remaining = lockDeadline - Date.now();
     if (remaining <= 0) return null;
@@ -313,11 +437,11 @@ async function acquireBrokerLock(cwd, options) {
 
 export async function ensureBrokerSession(cwd, options = {}) {
   const budget = ms => Math.max(0, Math.min(ms, (options.connectDeadline ?? Infinity) - Date.now()));
-  const release = await acquireBrokerLock(cwd, options);
+  const release = await acquireBrokerLock(resolveStateDir(cwd, options.env), options);
   if (!release) return null;
   try {
     // Re-read only after admission: another caller may have published a broker.
-    const existing = loadBrokerSession(cwd);
+    const existing = loadBrokerSession(cwd, options.env);
     if (existing) {
       // Reserve part of a short connection budget for private initialization.
       const timeoutMs = Math.min(1000, Math.floor(budget(Infinity) / 2));
@@ -332,15 +456,19 @@ export async function ensureBrokerSession(cwd, options = {}) {
     if (!budget(Infinity)) return null;
 
     if (existing) {
-      teardownBrokerSession({
-        endpoint: existing.endpoint ?? null,
-        pidFile: existing.pidFile ?? null,
-        logFile: existing.logFile ?? null,
-        sessionDir: existing.sessionDir ?? null,
-        pid: existing.pid ?? null,
-        killProcess: options.killProcess ?? null
-      });
-      clearBrokerSession(cwd);
+      if (!await unreachableEndpoint(existing.endpoint, budget(150))) return null;
+      const owner = brokerProcessState(existing, resolveBrokerStateFile(cwd, options.env));
+      if (owner === "possible" || !samePublication(loadBrokerSession(cwd, options.env), existing)) return null;
+      if (owner === "gone") {
+        if (managedDirectory(existing.sessionDir)) {
+          if (!managedGeneration(existing)) return null;
+          teardownBrokerSession(existing);
+        }
+        clearBrokerSession(cwd, options.env);
+      }
+      // Unknown ownership leaves the files intact. Keep the pointer too
+      // until a replacement has actually reached listen under this lock.
+      if (!budget(Infinity)) return null;
     }
 
     const sessionDir = createBrokerSessionDir();
@@ -364,30 +492,22 @@ export async function ensureBrokerSession(cwd, options = {}) {
     const readyTimeoutMs = budget(
       options.timeoutMs ?? (options.connectDeadline != null ? MAX_CONNECT_DEADLINE_WAIT_MS : DEFAULT_BROKER_TIMEOUT_MS)
     );
-    const ready = await waitForBrokerEndpoint(endpoint, readyTimeoutMs, { child, signal: options.signal });
-    if (!ready) {
-      // This target PID was spawned here; never kill an inherited saved PID.
-      if (isProcessGroupAlive(child)) await stopOwnedProcessGroup(child);
-      teardownBrokerSession({
-        endpoint,
-        pidFile,
-        logFile,
-        sessionDir,
-        pid: child.pid ?? null,
-        killProcess: options.killProcess ?? null
-      });
-      return null;
+    const owned = { endpoint, pidFile, logFile, sessionDir, pid: child.pid ?? null };
+    let published = false;
+    try {
+      if (!await waitForBrokerEndpoint(endpoint, readyTimeoutMs, { child, signal: options.signal })) return null;
+      const session = { ...owned, processStart: processStartIdentity(child.pid), startedAt: new Date().toISOString() };
+      saveBrokerSession(cwd, session, options.env);
+      published = true;
+      return session;
+    } finally {
+      // Listening alone does not transfer ownership. Never signal a PID
+      // obtained from an inherited pointer, even if publishing failed.
+      if (!published) {
+        if (isProcessGroupAlive(child)) await stopOwnedProcessGroup(child);
+        teardownBrokerSession({ ...owned, killProcess: options.killProcess ?? null });
+      }
     }
-
-    const session = {
-      endpoint,
-      pidFile,
-      logFile,
-      sessionDir,
-      pid: child.pid ?? null
-    };
-    saveBrokerSession(cwd, session);
-    return session;
   } finally {
     release();
   }

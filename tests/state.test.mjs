@@ -166,6 +166,20 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
   assert.equal(listJobs(preserved).length, 52);
 });
 
+test("count pruning keeps active private records and unknown states beyond the ended history cap", () => {
+  const cwd = makeTempDir();
+  const retained = ["running", "queued", "paused", "unknown", "missing", "index"].map(id =>
+    ({ id, status: id === "index" ? "paused" : "completed", updatedAt: "2000-01-01" }));
+  for (const job of retained) writeJobFile(cwd, job.id, { ...job, status: job.id === "index" ? "completed" : job.id === "missing" ? undefined : job.id });
+  const newer = Array.from({ length: 51 }, (_, i) => ({ id: "new-" + i, status: "completed", updatedAt: "2001-01-01" }));
+  const { jobs } = saveState(cwd, { jobs: [...newer, ...retained] });
+  assert.equal(jobs.length, 50 + retained.length);
+  for (const job of retained) {
+    assert.ok(jobs.some(row => row.id === job.id));
+    assert.ok(fs.existsSync(resolveJobFile(cwd, job.id)));
+  }
+});
+
 test("unreadable indexes degrade for reads and are rebuilt, never emptied, by writers", t => {
   const missing = makeTempDir();
   assert.deepEqual(loadState(missing).jobs, []);

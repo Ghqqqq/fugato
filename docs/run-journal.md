@@ -289,8 +289,12 @@ and its readable job record is queued or running; missing or unreadable job
 records do not protect a run. The window follows `--days`,
 `CODEX_COMPANION_RETENTION_DAYS`, Claude's `cleanupPeriodDays`, then the 30-day
 default (minimum one day). Reads do not count as activity. Cleanup rechecks
-activity and active linked jobs under the journal lock before deletion. Job
-retention and the latest-50 job cap never delete run copies.
+activity and active linked jobs under the journal lock before deletion. When
+cleanup retires a run, it records that retirement on the linked jobs. An unwritten
+finish can then expire with the job under either age or count pruning. A missing
+or damaged journal alone leaves pending finishes protected. An interrupted
+retirement resumes on a later cleanup. Job retention and the latest-50 job cap
+never delete run copies.
 
 Automatic linking first uses the Claude session's active run, including tasks
 using other workspaces or worktrees as `--cwd`. Another session can select that

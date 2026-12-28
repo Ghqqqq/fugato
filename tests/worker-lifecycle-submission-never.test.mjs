@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { lifecycleHarness, buildEnv, installFakeCodex } from './fake-codex-fixture.mjs';
+import { installFakeAntigravity } from './fake-antigravity-fixture.mjs';
+import { contextSetup } from '../plugins/codex/scripts/lib/setup-config.mjs';
 import { makeTempDir, readyBroker, requireLocalSockets, waitForCondition } from './helpers.mjs';
 import { sendBrokerShutdown } from '../plugins/codex/scripts/lib/broker-lifecycle.mjs';
 const {
@@ -9,6 +11,70 @@ const {
 } = await lifecycleHarness();
 
 const storedJob = (f, id) => readJobFile(path.join(resolveStateDir(f.repo, f.env), "jobs", `${id}.json`));
+
+for (const backend of ["codex", "antigravity", "review"]) {
+  test(`cancellation wins the submission lock for ${backend} and releases the slot`, () => {
+    const f = fixture("review-ok"), preload = path.join(f.dir, "stop-at-submit.mjs");
+    const agy = installFakeAntigravity(f.dir);
+    f.env.FUGATO_ANTIGRAVITY_BIN = agy.binary;
+    contextSetup({ env: f.env, maxConcurrent: 1 });
+    const scripts = new URL("../plugins/codex/scripts/lib/", import.meta.url);
+    fs.writeFileSync(preload, `import fs from "node:fs";
+      import { requestCancel } from "${scripts}job-runtime.mjs";
+      import { listJobs } from "${scripts}state.mjs";
+      import { AcpClient } from "${scripts}acp-client.mjs";
+      const backend = ${JSON.stringify(backend)};
+      let armed = false;
+      function stop() {
+        armed = false;
+        const job = listJobs(process.cwd())[0];
+        requestCancel(process.cwd(), job.id);
+      }
+      const append = fs.appendFileSync;
+      fs.appendFileSync = function(file, data, ...rest) {
+        if (String(data).includes("Thread ready (")) {
+          if (backend === "review") stop();
+          else armed = true;
+        }
+        return append.call(this, file, data, ...rest);
+      };
+      const request = AcpClient.prototype.request;
+      AcpClient.prototype.request = async function(method, ...args) {
+        const result = await request.call(this, method, ...args);
+        if (method === "session/new") armed = true;
+        return result;
+      };
+      // Commit after the last poll, just before the submission writer acquires its lock.
+      const rename = fs.renameSync;
+      fs.renameSync = function(from, to, ...args) {
+        if (armed && String(to).endsWith(".state-lock")) {
+          const stack = new Error().stack;
+          if (stack.includes("at updateJob (") && !stack.includes("at renewLease (") &&
+              (backend === "antigravity" || stack.includes("at captureTurn ("))) stop();
+        }
+        return rename.call(this, from, to, ...args);
+      };`);
+    const args = backend === "review" ? ["review", "--scope", "working-tree"] :
+      ["task", "--fresh", "--json", "--backend", backend, "Submission barrier"];
+    const result = run(process.execPath, ["--import", preload, script, ...args], { cwd: f.repo, env: f.env });
+    const id = /Job handle: ([^;]+)/.exec(result.stderr)?.[1];
+    assert.ok(id, result.stderr);
+    const saved = storedJob(f, id);
+    assert.equal(saved.cancelRequested?.reason, "cancelled_by_user", result.stderr);
+    const requests = backend === "antigravity" ? agy.requests() :
+      fs.existsSync(path.join(f.dir, "fake-codex-state.json.requests.jsonl")) ? f.requests() : [];
+    assert.deepEqual(requests.filter(row => ["turn/start", "review/start", "session/prompt"].includes(row.method)).map(row => row.method), []);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(saved.status, "cancelled");
+    assert.equal(saved.turnSubmission, null);
+    assert.equal(saved.result.turnStatus, "notStarted");
+    assert.equal(saved.result.turnEnded, true);
+    assert.equal(saved.result.interruptionConfirmed, true);
+    if (backend === "review") assert.equal(result.stdout, "Review interrupted.\n");
+    else assert.equal(saved.report.status, "cancelled");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.env.CODEX_COMPANION_HOME, "duet", "concurrency", "slots.json"))), []);
+  });
+}
 
 test("submission records distinguish a dead wrapper's pending start from a never-submitted turn (never submitted)", async t => {
   if (!await requireLocalSockets(t)) return;

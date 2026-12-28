@@ -29,7 +29,9 @@ the Codex runtime nor its cache can supply the catalog, run `/fugato:setup`.
 | `research` | Source research and synthesis | `gemini-4-neon` / `high` | `gpt-6.2-sol` / `high` |
 | `alt-design` | Independent alternative designs | `gemini-4-neon` / `xhigh` | `gpt-6.2-astra` / `xhigh` |
 
-A role override may opt into Claude with `fugato setup --role-model verify=claude`. The effective row is `claude` / `inherit` with no effort. Dispatch it with the Agent tool as a Claude subagent, without a `DUET:` header.
+A role override may opt into Claude with `fugato setup --role-model verify=claude`. The effective row is `claude` / `inherit` with no effort. Normally dispatch it with the Agent tool as a Claude subagent, without a `DUET:` header.
+
+Pair and duel require a Codex participant. If its role points to Claude or Gemini, report the Codex fallback and pass the role's built-in Codex `--model` and `--effort` without `--role`. Check `fugato pair status` or `fugato duel status` for those settings. Honor explicit user choices and the high-stakes rule below. A pair verifier may still be a read-only Claude subagent.
 
 ## Dispatch
 
@@ -83,6 +85,12 @@ fugato setup --role-model id=default
 
 Repeat `--role-model` with each role at most once per command. Omitting the
 effort clears its saved value. `id=default` clears both saved fields.
+For role and persona mappings, including `roundtable start --persona-model`,
+an exact match in the isolated cache or a fresh saved snapshot wins. Otherwise
+the last colon separates the effort. To avoid ambiguity offline, use
+`implement=vendor:high@` for the model `vendor:high` alone or
+`critic=vendor:v1@high` for the model `vendor:v1` with high effort.
+
 Setting or resetting `high-stakes` returns
 `the high-stakes tuple is fixed at gpt-6.2-astra/xhigh`.
 The legacy `--ultra-routine-model` shortcut supplies a saved Codex model for
@@ -91,7 +99,9 @@ The legacy `--ultra-routine-model` shortcut supplies a saved Codex model for
 supplies the model for `debug`, `architect`, `verify` and `judge`. Saved role
 settings take precedence. Roles inherit only models from these legacy
 settings. Roleless Codex dispatches still use `--default-model` and
-`--default-effort`.
+`--default-effort`. Both model shortcuts accept only Codex models. A
+roundtable persona whose role points to Claude or Gemini uses the role's
+built-in Codex fallback unless a persona or room override applies.
 
 Check the effective table (`fugato models` or `fugato <mode> status`) after
 applying changes. Ultra, pair and duel mode reminders print `roles: default`

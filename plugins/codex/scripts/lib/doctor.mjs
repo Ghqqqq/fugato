@@ -20,12 +20,13 @@ import { cleanDisplayText } from "./display-text.mjs";
 import { binaryAvailable } from "./process.mjs";
 import { backendForModel } from "./roles.mjs";
 import {
-  defaultSandboxSetup,
+  BUILTIN_DEFAULT_SANDBOX,
   dispatchPreference,
   effectiveRoleTable,
-  permissionMappingSetup,
+  inspectSafetyPreferences,
   readNativeUnavailable,
-  readPersonaModels
+  readPersonaModels,
+  runtimeApprovalErrors
 } from "./setup-config.mjs";
 import { resolveStateDir, resolveStateRoot } from "./state.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
@@ -253,7 +254,7 @@ function inspectCodexHome(env) {
 }
 
 function inspectCodexBinary(cwd, env, homeInfo, probeTimeoutMs) {
-  if (!homeInfo.resolvedHome) {
+  if (!homeInfo.valid || !homeInfo.resolvedHome) {
     return {
       available: false,
       check: check(
@@ -640,7 +641,7 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
         "warn",
         code,
         `Stale broker ${socketExists ? "socket" : "session"} (${label}${processState}, unreachable)${staleLocks ? ` and ${staleLocks} stale broker spawn lock(s)` : ""}.`,
-        envEndpoint ? `Check ${BROKER_ENDPOINT_ENV} and run \`fugato runtime status\`.` : `Run \`fugato runtime status\` to confirm no broker is active; remove the stale broker.json/socket${staleLocks ? " and duet/broker-spawn lock(s)" : ""} or start a task to recreate the broker.`
+        envEndpoint ? `Check ${BROKER_ENDPOINT_ENV} and run \`fugato runtime status\`.` : "Run `fugato runtime status` to check the broker. The next session checks for dead brokers during maintenance, and a new task can start a fresh broker."
       )
     };
   }
@@ -653,7 +654,7 @@ async function inspectBroker(workspaceRoot, env, homeInfo, offline, probeTimeout
         "warn",
         "broker_stale_lock",
         `Found ${staleLocks} stale broker spawn lock(s) with dead owner PIDs.`,
-        "Wait for the 30s dead-owner grace period or remove stale lock directories under duet/broker-spawn/ while no broker is starting."
+        "The next broker startup can reclaim its lock after the 30s dead-owner grace period."
       )
     };
   }
@@ -694,7 +695,7 @@ function inspectCodexAuth(env, homeInfo, brokerProbe, offline) {
     return check("codex.auth", "pass", "codex_auth_skipped_offline", "Skipped (--offline).");
   }
 
-  const loginHint = homeInfo.resolvedHome
+  const loginHint = homeInfo.valid && homeInfo.resolvedHome
     ? `Run \`${isolatedCodexCommand(["login"], env)}\` or \`fugato setup\` to sign in.`
     : "Run `fugato setup` to initialize the isolated Codex home and sign in.";
 
@@ -1155,9 +1156,14 @@ function inspectConfigConflicts(cwd, env, homeInfo) {
     ...(geminiSeats.length ? [`Gemini roundtable seats (${geminiSeats.join(", ")})`] : [])
   ];
 
+  const { values, errors } = inspectSafetyPreferences(env);
+  const invalid = Object.entries({ ...errors, ...runtimeApprovalErrors(env) }).map(([key, error]) => check(
+    "config." + key, "fail", key.replace(/[.-]/g, "_") + "_invalid", error.message,
+    "Repair the selected setting in the indicated file and rerun `fugato doctor`."
+  ));
   let permissionCheck;
-  try {
-    const { permissionMapping } = permissionMappingSetup({ env, dryRun: true });
+  if (Object.hasOwn(values, "permission_mapping")) {
+    const permissionMapping = values.permission_mapping ?? "off";
     if (permissionMapping === "claude" && geminiTargets.length) {
       permissionCheck = check(
         "config.permission_mapping",
@@ -1176,19 +1182,11 @@ function inspectConfigConflicts(cwd, env, homeInfo) {
           : "permission_mapping=off."
       );
     }
-  } catch (error) {
-    permissionCheck = check(
-      "config.permission_mapping",
-      "fail",
-      "permission_mapping_invalid",
-      `Invalid permission_mapping configuration (${errorCode(error)}).`,
-      "Repair with `fugato setup --permission-mapping off` or `fugato setup --permission-mapping claude`."
-    );
   }
 
   let sandboxCheck;
-  try {
-    const { defaultSandbox } = defaultSandboxSetup({ env, dryRun: true });
+  if (Object.hasOwn(values, "default_sandbox")) {
+    const defaultSandbox = values.default_sandbox ?? BUILTIN_DEFAULT_SANDBOX;
     if (defaultSandbox !== "danger-full-access" && geminiTargets.length) {
       sandboxCheck = check(
         "config.default_sandbox",
@@ -1205,17 +1203,9 @@ function inspectConfigConflicts(cwd, env, homeInfo) {
         `default_sandbox is '${defaultSandbox}'.`
       );
     }
-  } catch (error) {
-    sandboxCheck = check(
-      "config.default_sandbox",
-      "fail",
-      "default_sandbox_invalid",
-      `Invalid default_sandbox configuration (${errorCode(error)}).`,
-      "Repair with `fugato setup --default-sandbox danger-full-access` (or read-only / workspace-write)."
-    );
   }
 
-  return [permissionCheck, sandboxCheck];
+  return [permissionCheck, sandboxCheck, ...invalid].filter(Boolean);
 }
 
 function inspectAdmissionLocks(env, homeInfo) {

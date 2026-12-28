@@ -85,6 +85,25 @@ test("concurrent cross-workspace thread admissions serialize while terminal live
   assert.ok(winnerId);
 });
 
+test("name backfill attempts one exclusive reservation per case-insensitive historical name", t => {
+  const cwd = makeTempDir(), sessionId = "name-reuse", threadId = "thread-reuse";
+  for (let i = 0; i < 50; i++) {
+    const job = { id: "task-reuse-" + i, status: "completed", workspaceRoot: cwd, sessionId, threadId,
+      agentName: i % 2 ? "Ada" : "ADA", createdAt: new Date().toISOString() };
+    upsertJob(cwd, job);
+    writeJobFile(cwd, job.id, job);
+    writeSessionMarker(job);
+  }
+  const write = fs.writeFileSync;
+  let attempts = 0;
+  t.mock.method(fs, "writeFileSync", (file, data, opts) => {
+    if (opts?.flag === "wx" && typeof file === "string" && /^[a-f0-9]{64}$/.test(path.basename(file))) attempts++;
+    return write(file, data, opts);
+  });
+  assert.equal(reserveAgentName(["Ada"], { cwd, sessionId, threadId, preferredName: "Ada" }), "Ada");
+  assert.equal(attempts, 1);
+});
+
 test("worker names survive exhaustion, reservations, 50-job pruning and CLI handoff", t => {
   const first = pickAgentName([], () => 0);
   assert.notEqual(pickAgentName([first], () => 0), first);

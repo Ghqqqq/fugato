@@ -31,6 +31,8 @@ Effective task settings, in order: (1) this explicitly invoked command selects p
 
 Pair has no mode tuning options. Use one persistent executor with `--role implement` and an optional sequential read-only verifier with `--role verify`, as specified in Pair mode. Allow at most two rework rounds after the initial result. Follow the protocol's high-stakes rule. Use `--normal` by default; use `--fast` when the user requests fast speed, or `--ultrafast` only when the user explicitly names ultrafast, and honor explicit user model and effort choices.
 
+If the role for the executor or a chosen Codex verifier points to Claude or Gemini, report the Codex fallback to the user. Pass its built-in `--model` and `--effort` without `--role` as described in **Dispatch**. A Claude verifier remains optional and read-only.
+
 Start a fresh primary Codex thread for a new substantive task and retain its identity for that task's rework. Claude supplies the full implementer brief, reads every diff and reruns checks itself. Recommend ultra for breadth or duel for contested/high-risk work; do not switch without explicit authorization.
 
 Use the shared **Dispatch** section for native Agent dispatch from the first assignment, assigned-name `SendMessage` follow-ups, pending questions, approvals, terminal status gates and the narrowly permitted fallbacks. Do not copy a second dispatch implementation here. Task text belongs in briefs, never control-CLI arguments or a generated shell command. If native dispatch returns `native_adapter_unavailable` or `native_capacity`, needs a per-call option the `DUET:` line rejects, or you must follow up a worker launched through Bash, load the `fugato:native-fallback` skill and follow it.

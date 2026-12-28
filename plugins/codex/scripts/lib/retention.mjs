@@ -1,27 +1,29 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 import { readBookkeeping } from "./fs.mjs";
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
-import { resolveStateRoot, resolveStateDirForRoot, removeJobsFromState, journalFinishPending, legacyStateSources, legacySourceFingerprint, trustedLegacyPath, validMigrationMarker, unresolvedTask, withJournalLock } from "./state.mjs";
+import { deadOwnerWait, resolveStateRoot, resolveStateDirForRoot, removeJobsFromState, retireEndedSlots, isTerminalStatus, journalFinishPending, legacyStateSources, legacySourceFingerprint, trustedLegacyPath, validMigrationMarker, unresolvedTask, withJournalLock } from "./state.mjs";
 import { spawnOwned } from "./process.mjs";
 import { inertIndexlessWorkspace, WORKSPACE_KEY_PATTERN } from "./indexless-state.mjs";
 import { resolveSessionMarkersRoot, markerJobProtected, pendingMarkerJob, planSessionMarkers, pruneSessionMarkers } from "./session-markers.mjs";
+import { pruneCrewIndex, removeCrewJob } from "./crew-index.mjs";
 import { planRuns, pruneRuns, showRun, RUN_SESSIONS_DIR } from "./run-journal.mjs";
 import { CodexAppServerClient } from "./app-server.mjs";
-import { ensureBrokerSession } from "./broker-lifecycle.mjs";
+import { acquireBrokerLock, ensureBrokerSession, retireDeadBroker } from "./broker-lifecycle.mjs";
 import { CLAUDE_MEMORY_DIR, planClaudeSnapshots, pruneClaudeSnapshots } from "./claude-memory.mjs";
-import { planClaudeImports, sweepClaudeImports } from "./claude-session-transfer.mjs";
+import { planClaudeImports, resolveClaudeConfigRoot, sweepClaudeImports } from "./claude-session-transfer.mjs";
 import { planAgentNames, pruneAgentNames } from "./agent-names.mjs";
 import { memberWorkspaceStatus } from "./roundtable-workspaces.mjs";
-import { PERSONA_IDS } from "./roundtable-personas.mjs";
+import { loadStoredRoom } from "./forum.mjs";
 
 const DAY = 86400000;
 const INTERVAL = 12 * 60 * 60 * 1000;
 const RECONCILE_LIMIT = 5;
 const MAINTENANCE_BUDGET_MS = 5000;
+const WORKSPACE_SCAN_LIMIT = 256;
 const LOST_TURN_GRACE_MS = 30 * 60 * 1000;
 const LEASE_MARGIN_MS = 60 * 1000;
 const ADMISSION_LOCK_GRACE_MS = 60 * 1000;
@@ -62,7 +64,7 @@ function retentionPolicy(env, override) {
     if (env.CODEX_COMPANION_RETENTION_DAYS !== undefined && requested === null) warnings.push("Invalid CODEX_COMPANION_RETENTION_DAYS; using Claude settings or 30 days.");
     if (requested === null) {
       source = "cleanupPeriodDays";
-      const settings = path.join(env.CLAUDE_CONFIG_DIR || path.join(env.HOME || env.USERPROFILE || os.homedir(), ".claude"), "settings.json");
+      const settings = path.join(resolveClaudeConfigRoot(env), "settings.json");
       try {
         const value = JSON.parse(fs.readFileSync(settings, "utf8")).cleanupPeriodDays;
         requested = integer(value);
@@ -105,7 +107,7 @@ function readJson(file, cache = null) {
 // a later owner must win over an old wrapper outcome. Missing/invalid history
 // is not evidence that it is safe to reconcile automatically.
 function staleTask(job, now, requireUnresolved = true) {
-  if (!job || job.jobClass !== "task" || active(job) || job.ownerAttached || alive(job.pid) || alive(job.launcherPid) || (requireUnresolved && !unresolvedTask(job))) return false;
+  if (!job || job.jobClass !== "task" || active(job) || (job.ownerAttached && !deadOwnerWait(job)) || alive(job.pid) || alive(job.launcherPid) || (requireUnresolved && !unresolvedTask(job))) return false;
   // ACP has no exact-turn recovery API. Exclude Google records from both
   // the bounded candidate scan and the child's final check before recovery.
   if ([job.backend, job.request?.backend, job.result?.backend].includes("antigravity")) return false;
@@ -166,7 +168,7 @@ async function recoverInEnvironment(file, now, deadline, env) {
 }
 
 function pruneMissingJobMarkers({ env, jobFiles = null, deadline = Infinity, limit = 100, after = "" }) {
-  const report = { markersDeleted: 0, bytesFreed: 0, errors: [], cursor: after };
+  const report = { markersDeleted: 0, bytesFreed: 0, errors: [], cursor: after, complete: true, wrapped: false };
   const root = resolveSessionMarkersRoot(env);
   function* candidates() {
     try {
@@ -174,27 +176,41 @@ function pruneMissingJobMarkers({ env, jobFiles = null, deadline = Infinity, lim
       // Include the separator so session order agrees with full-path cursors.
       const sessions = fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name)
         .sort((a, b) => a + path.sep < b + path.sep ? -1 : a + path.sep > b + path.sep ? 1 : 0);
-      // Resume after the previous scan, wrapping once. Examine at most limit
-      // marker files, including retained ones, so old live markers cannot starve
-      // later sessions and the pass never parses the entire marker history.
-      for (const wrap of [false, true]) for (const session of sessions) {
-        if (Date.now() >= deadline) return;
-        const directory = path.join(root, session);
+      // Rotate directories before opening them. Only the cursor directory
+      // can straddle the wrap point, so save its prefix for the end.
+      const cursorDir = path.dirname(after), prefix = [];
+      const offset = Math.max(0, sessions.findIndex(name => {
+        const dir = path.join(root, name);
+        return dir === cursorDir || dir + path.sep > after;
+      }));
+      for (let i = 0; i < sessions.length; i++) {
+        if (Date.now() >= deadline || scanned >= limit) return;
+        const directory = path.join(root, sessions[(offset + i) % sessions.length]);
         try {
           realDirectory(directory);
           for (const name of fs.readdirSync(directory).sort()) {
+            if (Date.now() >= deadline || scanned >= limit) return;
             if (!name.endsWith(".json")) continue;
             const file = path.join(directory, name);
-            if ((file <= after) !== wrap) continue;
-            yield file;
+            if (directory === cursorDir && file <= after) prefix.push(file);
+            else yield file;
           }
         } catch (error) { report.errors.push(errorEntry({ path: directory }, error)); }
+        // An empty folder can exhaust the slice. Count crossing the start
+        // here too, but never count the deferred cursor-directory prefix.
+        if (report.cursor === after || path.dirname(report.cursor) !== directory) {
+          report.cursor = directory + path.sep;
+          if (directory !== cursorDir && report.cursor <= after) report.wrapped = true;
+        }
       }
+      yield* prefix;
     } catch (error) { if (error.code !== "ENOENT") report.errors.push(errorEntry({ path: root }, error)); }
   }
   let scanned = 0;
   for (const candidate of candidates()) {
-    if (Date.now() >= deadline || scanned++ >= limit) break;
+    if (Date.now() >= deadline || scanned >= limit) break;
+    scanned++;
+    if (candidate <= after) report.wrapped = true;
     report.cursor = candidate;
     try {
       if (!fs.lstatSync(candidate).isFile()) continue;
@@ -218,44 +234,175 @@ function pruneMissingJobMarkers({ env, jobFiles = null, deadline = Infinity, lim
       if (error.code !== "ENOENT") report.errors.push(errorEntry({ path: candidate }, error));
     }
   }
+  if (Date.now() >= deadline || scanned >= limit) report.complete = false;
   return report;
+}
+
+function pruneCrew(env, cutoff, after, deadline) {
+  const root = resolveStateRoot(env);
+  return pruneCrewIndex({ env, cutoff, after, deadline, removeIfGone(entry, remove) {
+    const file = entry.jobFile;
+    if (typeof file !== "string" || !path.isAbsolute(file)) return;
+    const jobs = path.dirname(file), workspace = path.dirname(jobs);
+    if (path.dirname(workspace) !== root || !WORKSPACE_KEY_PATTERN.test(path.basename(workspace)) ||
+        file !== path.join(workspace, "jobs", entry.jobId + ".json")) return;
+    realDirectory(root); realDirectory(workspace); realDirectory(jobs);
+    if (fs.lstatSync(file, { throwIfNoEntry: false }) || fs.existsSync(path.join(workspace, ".state-lock"))) return;
+    // A queued reservation can be index-only. Recheck both sources under
+    // the existing workspace lock before removing just the derived file.
+    withJournalLock(workspace, () => {
+      const state = readJson(path.join(workspace, "state.json"));
+      if (!Array.isArray(state?.jobs) || state.jobs.some(job => !safeId(job?.id) || job.id === entry.jobId) ||
+          pendingMarkerJob(workspace, entry.jobId) || fs.lstatSync(file, { throwIfNoEntry: false })) return;
+      remove();
+    }, { lockTimeoutMs: 0 });
+  } });
+}
+
+// Require the exact empty writer layout. In particular, an imported:0 source
+// still carries history, and only the broker can retire its own pointer.
+function emptyWorkspace(workspace, cutoff, sources, locked = false) {
+  const dir = fs.lstatSync(workspace);
+  if (!dir.isDirectory() || fs.realpathSync.native(workspace) !== workspace ||
+      (!locked && dir.mtimeMs >= cutoff)) return null;
+  const names = fs.readdirSync(workspace);
+  if (!names.includes(".legacy-migration.json") || names.some(name =>
+    !["jobs", "state.json", ".legacy-migration.json"].includes(name) && !(locked && name === ".state-lock"))) return null;
+  if (sources.some(({ root, rule }) => trustedLegacyPath(path.join(root, path.basename(workspace)), "directory", rule, true))) return null;
+  const identity = { dev: dir.dev, ino: dir.ino, files: {}, bytes: 0 };
+  for (const name of names) {
+    if (name === ".state-lock") continue;
+    const file = path.join(workspace, name), stat = fs.lstatSync(file);
+    if (stat.mtimeMs >= cutoff) return null;
+    identity.files[name] = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
+    if (name === "jobs") {
+      if (!stat.isDirectory() || fs.readdirSync(file).length) return null;
+      continue;
+    }
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4096) return null;
+    const value = readJson(file);
+    if (name === "state.json") {
+      if (!isDeepStrictEqual(value, { version: 1, config: { stopReviewGate: false }, jobs: [] }) &&
+          !isDeepStrictEqual(value, { version: 1, config: {}, jobs: [] })) return null;
+    } else if (!validMigrationMarker(workspace, value) || Object.keys(value.sources).length || value.pending.length ||
+        Object.keys(value).some(key => !["version", "sources", "pending", "migratedAt"].includes(key)) ||
+        (value.migratedAt != null && (typeof value.migratedAt !== "string" || !(Date.parse(value.migratedAt) < cutoff)))) return null;
+    identity.bytes += stat.size;
+  }
+  return identity;
+}
+
+async function retireEmptyWorkspace(workspace, cutoff, sources, report, env) {
+  const before = emptyWorkspace(workspace, cutoff, sources);
+  if (!before) return;
+  // Broker publication uses only the external lock. Keep it across both the
+  // final layout check and rmdir, without queuing behind a starting broker.
+  const release = await acquireBrokerLock(workspace, { env, timeoutMs: 0 });
+  if (!release) return;
+  try {
+    // Acquiring .state-lock changes the parent mtime. Check the original age
+    // before locking and compare the directory identity and every child inside.
+    const removed = withJournalLock(workspace, () => {
+      if (!isDeepStrictEqual(before, emptyWorkspace(workspace, cutoff, sources, true))) return false;
+      if (before.files.jobs) fs.rmdirSync(path.join(workspace, "jobs"));
+      if (before.files["state.json"]) fs.unlinkSync(path.join(workspace, "state.json"));
+      fs.unlinkSync(path.join(workspace, ".legacy-migration.json"));
+      return true;
+    }, { lockTimeoutMs: 0 });
+    if (!removed) return;
+    report.bytesFreed += before.bytes;
+    // The state lock lives inside the workspace. After release, a new writer's
+    // candidate, lock or files all prevent this non-recursive removal.
+    const current = fs.lstatSync(workspace);
+    if (current.dev !== before.dev || current.ino !== before.ino) return;
+    fs.rmdirSync(workspace);
+    report.workspacesDeleted++;
+  } finally { release(); }
 }
 
 async function maintainStaleJobs({ env, now, directory, broker }) {
   const deadline = Date.now() + MAINTENANCE_BUDGET_MS;
+  // Reserve two seconds for exact-turn recovery, including child startup.
+  const scanDeadline = deadline - 2000;
   const file = path.join(directory, "maintenance.json"), previous = readBookkeeping(file, value =>
-    [value.markerCursor, value.jobCursor].every(cursor => cursor === undefined || typeof cursor === "string")) ?? {};
-  const markers = pruneMissingJobMarkers({ env, deadline, after: previous.markerCursor });
-  const report = { jobsReconciled: 0, reconciliationAttempts: 0, markersDeleted: markers.markersDeleted, bytesFreed: markers.bytesFreed, errors: markers.errors };
+    [value.markerCursor, value.crewCursor, value.workspaceCursor, value.retireCursor, value.jobCursor, value.resumeJobId].every(cursor => cursor === undefined || typeof cursor === "string") &&
+    [value.markerScanAt, value.markersThrough, value.crewScanAt, value.crewThrough].every(at => at === undefined || Number.isFinite(at))) ?? {};
+  const markers = pruneMissingJobMarkers({ env, deadline: Math.min(scanDeadline, Date.now() + 750), after: previous.markerCursor });
+  // A marker beyond the current page still needs its readable jobs/ directory
+  // to prove the job is gone. Only retire folders that predate a full sweep.
+  let markerScanAt = previous.markerScanAt ?? (previous.markerCursor ? 0 : now);
+  let markersThrough = previous.markersThrough ?? 0;
+  if (markers.complete || markers.wrapped) {
+    markersThrough = markers.complete ? now : markerScanAt;
+    markerScanAt = now;
+  }
+  // The crew sweep needs the same evidence as the marker sweep. Its start
+  // time covers only workspaces already empty before the first page.
+  const crewAfter = previous.crewScanAt === undefined ? "" : previous.crewCursor;
+  const crew = pruneCrew(env, now - resolveRetentionDays(env) * DAY, crewAfter, Math.min(scanDeadline, Date.now() + 750));
+  let crewScanAt = crewAfter ? previous.crewScanAt : now;
+  if (crew.failed) crewScanAt = 0; // Finish paging, but do not certify a sweep with a read or cleanup error.
+  const crewThrough = crew.complete && crewScanAt ? crewScanAt : previous.crewThrough ?? 0;
+  const report = { jobsReconciled: 0, reconciliationAttempts: 0, workspacesDeleted: 0, markersDeleted: markers.markersDeleted, bytesFreed: markers.bytesFreed, errors: markers.errors };
   const candidates = [];
   const root = resolveStateRoot(env);
+  let workspaceCursor = previous.workspaceCursor ?? "", resumeJobId = previous.resumeJobId ?? "", retireCursor = previous.retireCursor ?? "";
   try {
     realDirectory(root);
-    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      if (Date.now() >= deadline) break;
-      if (!entry.isDirectory()) continue;
-      const workspace = path.join(root, entry.name);
+    const names = fs.readdirSync(root, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && WORKSPACE_KEY_PATTERN.test(entry.name)).map(entry => entry.name).sort();
+    // Retirement keeps its own cursor and time slice, so neither the empty
+    // folders nor the job scan below can starve the other.
+    const start = names.findIndex(name => name > retireCursor);
+    const sources = legacyStateSources(env, true);
+    const cutoff = Math.min(now - DAY, markersThrough, crewThrough), retireDeadline = Math.min(scanDeadline, Date.now() + 750);
+    for (let i = 0; cutoff > 0 && i < Math.min(names.length, WORKSPACE_SCAN_LIMIT) && Date.now() < retireDeadline; i++) {
+      retireCursor = names[(Math.max(start, 0) + i) % names.length];
+      const workspace = path.join(root, retireCursor);
+      try { await retireEmptyWorkspace(workspace, cutoff, sources, report, env); }
+      catch (error) {
+        if (!["ENOENT", "ENOTEMPTY", "EEXIST", "ERR_CODEX_STATE_BUSY"].includes(error.code) && !(error instanceof SyntaxError)) {
+          report.errors.push(errorEntry({ workspace }, error));
+        }
+      }
+    }
+    // A missing, locked or empty workspace still advances the scan. Resume
+    // within a large workspace if the budget ran out between private records.
+    const offset = names.findIndex(name => name > workspaceCursor || (resumeJobId && name === workspaceCursor));
+    scan: for (const name of names.slice(Math.max(0, offset))) {
+      if (Date.now() >= scanDeadline) break;
+      const workspace = path.join(root, name);
+      workspaceCursor = name;
+      resumeJobId = "";
       try {
         realDirectory(workspace);
-        if (fs.existsSync(path.join(workspace, ".state-lock")) || readJson(path.join(workspace, ".legacy-migration.json"))?.pending?.length) continue;
+        // Broker-only workspaces need no state.json or jobs directory.
+        try {
+          const session = readJson(path.join(workspace, "broker.json"));
+          if (session) await retireDeadBroker(workspace, session, env, scanDeadline);
+        } catch { /* An unreadable broker must not prevent job maintenance. */ }
         const state = readJson(path.join(workspace, "state.json"));
-        if (!Array.isArray(state?.jobs)) continue;
+        if (!Array.isArray(state?.jobs) || !state.jobs.length) continue;
+        if (fs.existsSync(path.join(workspace, ".state-lock")) || readJson(path.join(workspace, ".legacy-migration.json"))?.pending?.length) continue;
         realDirectory(path.join(workspace, "jobs"));
-        for (const index of state.jobs) {
-          if (Date.now() >= deadline) break;
-          if (!safeId(index.id) || !staleTask(index, now, false)) continue;
+        const jobs = state.jobs.filter(index => safeId(index?.id)).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+        for (const index of jobs) {
+          if (name === previous.workspaceCursor && previous.resumeJobId && index.id < previous.resumeJobId) continue;
+          if (Date.now() >= scanDeadline || candidates.length >= RECONCILE_LIMIT) { resumeJobId = index.id; break scan; }
+          if (!staleTask(index, now, false)) continue;
           const file = path.join(workspace, "jobs", `${index.id}.json`), record = readJson(file);
           if (staleTask(record, now) && staleTask({ ...record, ...index, result: record.result }, now)) candidates.push(file);
         }
       } catch { /* Locked, malformed or incomplete workspaces are not candidates. */ }
     }
   } catch (error) { if (error.code !== "ENOENT") report.errors.push(errorEntry({ scope: "reconciliation" }, error)); }
-  candidates.sort();
-  const cursor = previous.jobCursor ?? "";
-  const ordered = [...candidates.filter(item => item > cursor), ...candidates.filter(item => item <= cursor)];
-  let jobCursor = cursor;
-  for (const candidate of ordered) {
-    if (report.reconciliationAttempts >= RECONCILE_LIMIT || deadline - Date.now() < 1500) break;
+  let jobCursor = previous.jobCursor ?? "";
+  for (const candidate of candidates) {
+    if (deadline - Date.now() < 1500) {
+      workspaceCursor = path.basename(path.dirname(path.dirname(candidate)));
+      resumeJobId = path.basename(candidate, ".json");
+      break;
+    }
     jobCursor = candidate;
     report.reconciliationAttempts += 1;
     const recoveryEnv = broker?.endpoint ? { ...env, CODEX_COMPANION_APP_SERVER_ENDPOINT: broker.endpoint } : env;
@@ -263,7 +410,8 @@ async function maintainStaleJobs({ env, now, directory, broker }) {
   }
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(temporary, JSON.stringify({ jobCursor, markerCursor: markers.cursor }), { mode: 0o600, flag: "wx" });
+    fs.writeFileSync(temporary, JSON.stringify({ workspaceCursor, resumeJobId, retireCursor, jobCursor,
+      markerCursor: markers.cursor, markerScanAt, markersThrough, crewCursor: crew.cursor, crewScanAt, crewThrough }), { mode: 0o600, flag: "wx" });
     fs.renameSync(temporary, file);
   } finally { try { fs.unlinkSync(temporary); } catch { /* renamed */ } }
   return report;
@@ -279,7 +427,8 @@ function expired(job, cutoff, record = job, orphan = false) {
   // keeps that window protected even when their stale status is still active.
   const oldOrphan = orphan && [job.createdAt, job.startedAt, job.updatedAt].filter(value => value != null)
     .every(value => Number.isFinite(Date.parse(value)) && Date.parse(value) < cutoff);
-  return (!active(job) || oldOrphan) && !unresolvedTask({ ...job, ...record }) && Number.isFinite(timestamp) && timestamp < cutoff && !job.ownerAttached && !alive(job.pid);
+  return (isTerminalStatus(job.status) || (oldOrphan && active(job))) && !unresolvedTask({ ...job, ...record }) && Number.isFinite(timestamp) && timestamp < cutoff
+    && (!job.ownerAttached || deadOwnerWait(job)) && !alive(job.pid);
 }
 const safeRunId = value => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(value) && ![".", ".."].includes(value);
 function unrecordedFinish(job, env, runCache = null, cache = null) {
@@ -318,7 +467,7 @@ function eligibleRecord(index, record, cutoff, env, runCache = null, cache = nul
   if ([index, record].some(job => alive(job?.pid) || alive(job?.launcherPid))) return false;
   // A missing private record cannot establish that a queued/running launch
   // ended. Keep its remaining evidence unless the index proves quiescence.
-  if (!record) return ["completed", "failed", "cancelled", "interrupted", "blocked", "needs_input", "error"].includes(index?.status)
+  if (!record) return isTerminalStatus(index?.status)
     && !protectionReason(index) && expired(index, cutoff)
     && [index.createdAt, index.startedAt, index.updatedAt].filter(value => value != null)
       .every(value => Number.isFinite(Date.parse(value)) && Date.parse(value) < cutoff);
@@ -329,7 +478,8 @@ function eligibleRecord(index, record, cutoff, env, runCache = null, cache = nul
 }
 function protectionReason(...jobs) {
   if (jobs.some(job => job && active(job))) return "active";
-  if (jobs.some(job => job?.ownerAttached)) return "owner-attached";
+  if (jobs.some(job => job && !isTerminalStatus(job.status))) return "unknown-status";
+  if (jobs.some(job => job?.ownerAttached && !deadOwnerWait(job))) return "owner-attached";
   if (jobs.some(job => alive(job?.pid) || alive(job?.launcherPid))) return "pid-alive";
   if (jobs.some(journalFinishPending)) return "journal-finish-pending";
   if (unresolvedTask(Object.assign({}, ...jobs))) return "unresolved";
@@ -660,39 +810,13 @@ function recordRoomRetention(retained, roomId, roomDir, reason) {
   if (existing) existing.reason = reason;
   else retained.push({ roomId, path: roomDir, reason });
 }
-function validateRoom(room, roomId) {
-  if (!room || typeof room !== "object" || Array.isArray(room) || room.version !== 1 || room.roomId !== roomId ||
-      typeof room.workspaceRoot !== "string" || !path.isAbsolute(room.workspaceRoot) ||
-      !["open", "paused", "closed"].includes(room.status) ||
-      !Array.isArray(room.members) || !room.members.length || room.members.length > 6 ||
-      new Set(room.members.map(member => member?.name)).size !== room.members.length) {
-    throw new Error("Invalid roundtable room record.");
-  }
-  if (room.status === "closed" ? (typeof room.closedAt !== "string" || !Number.isFinite(Date.parse(room.closedAt)))
-      : (room.closedAt !== null && (typeof room.closedAt !== "string" || !Number.isFinite(Date.parse(room.closedAt))))) {
-    throw new Error("Invalid roundtable closedAt timestamp.");
-  }
-  for (const member of room.members) {
-    if (!member || typeof member !== "object" || !PERSONA_IDS.includes(member.persona) || member.name !== member.persona) {
-      throw new Error("Invalid roundtable member record.");
-    }
-    if (member.workspace !== undefined) {
-      const ws = member.workspace;
-      if (!ws || typeof ws !== "object" || typeof ws.path !== "string" || !path.isAbsolute(ws.path) ||
-          typeof ws.shared !== "boolean" || (ws.shared ? ws.base !== null : typeof ws.base !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(ws.base))) {
-        throw new Error("Invalid roundtable member workspace record.");
-      }
-    }
-  }
-  return room;
-}
 function hasLiveLock(lockDir) {
   const stat = fs.lstatSync(lockDir, { throwIfNoEntry: false });
   if (!stat) return false;
   if (!stat.isDirectory()) throw new Error(`Roundtable lock must not be a symlink: ${lockDir}`);
   for (const name of fs.readdirSync(lockDir)) {
     const match = LOCK_OWNER_PATTERN.exec(name);
-    if (!match || !deadPid(Number(match[1]))) return true;
+    if (!match || !deadPid(Number(match[1])) || regularStat(path.join(lockDir, name))?.size !== 0) return true;
   }
   return false;
 }
@@ -713,19 +837,22 @@ function worktreeRetentionReason(member, status) {
   if (!details.length) details.push(status.hasChanges === true ? "changes beyond base" : `unknown status${status.reason ? ` (${status.reason})` : ""}`);
   return `member ${member.name} worktree ${status.path} has ${details.join(" and ")}`;
 }
+function checkRoomEntries(roomDir) {
+  for (const entry of fs.readdirSync(roomDir, { withFileTypes: true })) {
+    if (entry.isFile() && ["room.json", "events.jsonl"].includes(entry.name)) continue;
+    if (entry.isDirectory() && ["worktrees", ".state-lock"].includes(entry.name)) continue;
+    throw new Error(`Unexpected entry in roundtable room: ${path.join(roomDir, entry.name)}`);
+  }
+}
 function inspectRoom(roomDir, roomId, cutoff, env, { locked = false } = {}) {
   realDirectory(roomDir);
   if (!locked && hasLiveLock(path.join(roomDir, ".state-lock"))) return { status: "locked", reason: "room is locked" };
-  for (const entry of fs.readdirSync(roomDir, { withFileTypes: true })) {
-    const target = path.join(roomDir, entry.name);
-    if (entry.isSymbolicLink()) throw new Error(`Unsafe symlink in roundtable room: ${target}`);
-    if (entry.isDirectory() && !["worktrees", ".state-lock"].includes(entry.name)) throw new Error(`Unexpected directory in roundtable room: ${target}`);
+  checkRoomEntries(roomDir);
+  const { room } = loadStoredRoom(roomDir, roomId);
+  if (room.status === "closed" && (typeof room.closedAt !== "string" || !Number.isFinite(Date.parse(room.closedAt)))) {
+    throw new Error("Invalid roundtable closedAt timestamp.");
   }
-  const room = readJson(path.join(roomDir, "room.json"));
-  if (!room) throw new Error("Missing roundtable room.json.");
-  validateRoom(room, roomId);
   if (room.status !== "closed" || Date.parse(room.closedAt) >= cutoff) return { status: "keep", room, reason: null };
-  regularStat(path.join(roomDir, "events.jsonl"));
   const worktreesDir = path.join(roomDir, "worktrees");
   if (fs.lstatSync(worktreesDir, { throwIfNoEntry: false })) {
     realDirectory(worktreesDir);
@@ -807,9 +934,8 @@ function pruneRooms(candidates, cutoff, { env = process.env } = {}) {
       }
       if (!fs.lstatSync(roomDir, { throwIfNoEntry: false })) continue;
       realDirectory(roomDir);
-      const lockStat = fs.lstatSync(path.join(roomDir, ".state-lock"), { throwIfNoEntry: false });
-      if (lockStat && !lockStat.isDirectory()) throw new Error("Roundtable lock must not be a symlink.");
-      withJournalLock(roomDir, () => {
+      if (hasLiveLock(path.join(roomDir, ".state-lock"))) throw new Error("Roundtable room is locked; skipping.");
+      const removed = withJournalLock(roomDir, () => {
         const inspected = inspectRoom(roomDir, roomId, cutoff, env, { locked: true });
         if (inspected.status === "keep") {
           if (inspected.room.status !== "closed") recordRoomRetention(report.roomsRetained, roomId, roomDir, `room status changed to ${inspected.room.status}`);
@@ -830,12 +956,20 @@ function pruneRooms(candidates, cutoff, { env = process.env } = {}) {
         }
         const worktreesDir = path.join(roomDir, "worktrees");
         if (fs.lstatSync(worktreesDir, { throwIfNoEntry: false })) fs.rmdirSync(worktreesDir);
-        fs.rmSync(roomDir, { recursive: true });
-        report.roomsDeleted += 1;
-        report.bytesFreed += inspected.bytes;
+        // Git may have taken time. Refuse newly appeared files before
+        // unlinking anything, then let a concurrent writer win the final rmdir.
+        checkRoomEntries(roomDir);
+        fs.unlinkSync(path.join(roomDir, "events.jsonl"));
+        fs.unlinkSync(path.join(roomDir, "room.json"));
+        return inspected;
       }, { lockTimeoutMs: ROOM_LOCK_TIMEOUT_MS });
+      if (removed) {
+        fs.rmdirSync(roomDir);
+        report.roomsDeleted += 1;
+        report.bytesFreed += removed.bytes;
+      }
     } catch (error) {
-      if (error.code === "ENOENT") continue;
+      if (error.code === "ENOENT" && !fs.existsSync(roomDir)) continue;
       recordRoomRetention(report.roomsRetained, roomId, roomDir, error.message);
       report.errors.push(errorEntry({ scope: "roundtables", roomId, path: roomDir }, error));
     }
@@ -1127,12 +1261,14 @@ export async function applyRetention(plan, { deleteThread, deletionFailure } = {
               else {
                 // Still unindexed after rechecking under the publication lock:
                 // remove the expired orphan without ever admitting it as a job.
+                retireEndedSlots(path.join(workspace, "jobs", `${id}.json`), item.record, env);
                 for (const file of artifacts) {
                   try {
                     if (file.path.endsWith(".steering.json.lock")) fs.rmSync(file.path, { recursive: true, force: true });
                     else fs.unlinkSync(file.path);
                   } catch (error) { if (error.code !== "ENOENT") throw error; }
                 }
+                removeCrewJob(item.record, env);
                 report.jobsDeleted += 1;
                 deletedJobKeys.add(`${workspace}\0${id}`);
               }
@@ -1143,7 +1279,7 @@ export async function applyRetention(plan, { deleteThread, deletionFailure } = {
           }
           selectedIds = selected;
           return selected;
-        });
+        }, { env });
         report.jobsDeleted += removed.length;
         for (const job of removed) deletedJobKeys.add(`${workspace}\0${job.id}`);
         counted = true;
@@ -1166,6 +1302,7 @@ export async function applyRetention(plan, { deleteThread, deletionFailure } = {
         removedJobFiles.add(file.path);
       }
     }
+    if (!plan[CONTEXT]?.crewMaintained) pruneCrew(env, cutoff);
     const names = pruneAgentNames(plan, cutoff, { env, inspectSessions: () => reservationSessions(env) });
     report.agentNameSessionsDeleted = names.agentNameSessionsDeleted;
     report.agentNameTemporariesDeleted = names.agentNameTemporariesDeleted;
@@ -1323,6 +1460,7 @@ export async function runAutomaticRetention({ cwd = process.cwd(), now = Date.no
     const maintenance = await maintainStaleJobs({ env, now: at, directory, broker });
     if (Number.isFinite(lastRun) && at - lastRun < INTERVAL) return { skipped: true, reason: "interval", lastRunAt: previous.lastRunAt, ...maintenance };
     const plan = planRetention({ now: at, env });
+    plan[CONTEXT].crewMaintained = true;
     function save(lastReport) {
       const temporary = path.join(directory, `.retention-${token}.tmp`);
       try {
@@ -1333,6 +1471,7 @@ export async function runAutomaticRetention({ cwd = process.cwd(), now = Date.no
     save(null); // Reserve this interval even if the detached process is interrupted.
     const report = deleteThread ? await applyRetention(plan, { deleteThread }) : await applyRetentionWithBroker(plan, { cwd, env, broker });
     report.jobsReconciled = maintenance.jobsReconciled;
+    report.workspacesDeleted = maintenance.workspacesDeleted;
     report.reconciliationAttempts = maintenance.reconciliationAttempts;
     report.markersDeleted += maintenance.markersDeleted;
     report.bytesFreed += maintenance.bytesFreed;

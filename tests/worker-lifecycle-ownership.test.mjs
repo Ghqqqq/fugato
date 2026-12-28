@@ -44,6 +44,45 @@ function installBurstCodex(dir) {
   return gate;
 }
 
+for (const mode of ["--direct", "--follow"]) {
+  test(`a ${mode} launch is owned before the detached PID handshake returns`, async () => {
+    const f = fixture(), gate = path.join(f.dir, "handshake"), preload = path.join(f.dir, "hold-handshake.mjs");
+    fs.writeFileSync(preload, `import cp from "node:child_process"; import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const spawnSync = cp.spawnSync;
+      cp.spawnSync = function(command, args, ...rest) {
+        const result = spawnSync.call(this, command, args, ...rest);
+        if (command === process.execPath && args[0] === "--input-type=module" && args.at(-1).includes("task-worker")) {
+          const worker = JSON.parse(args.at(-1)).args;
+          fs.writeFileSync(${JSON.stringify(gate)}, worker[worker.indexOf("--job-id") + 1]);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+        }
+        return result;
+      };
+      syncBuiltinESMExports();`);
+    const launcher = spawnOwned(process.execPath, ["--import", preload, script, "task", mode, "--fresh", "fixture"],
+      { cwd: f.repo, env: f.env, stdio: "ignore" });
+    const exited = new Promise(resolve => launcher.once("exit", resolve));
+    try {
+      const id = await waitUntil(() => fs.existsSync(gate) && fs.readFileSync(gate, "utf8"));
+      const before = storedJob(f, id);
+      launcher.kill("SIGKILL");
+      await exited;
+      assert.equal(before.ownerAttached, true);
+      assert.equal(before.ownerWaitPid, launcher.pid);
+      assert.ok(before.ownerWaitToken);
+      // Expire the silent owner's grace without waiting for the long direct lease.
+      patchJob(f, id, { leaseRenewedAt: Date.now() - 60000 });
+      const stopped = await waitUntil(() => { const current = storedJob(f, id); return current.status === "interrupted" && current; });
+      assert.equal(stopped.result.interruptionReason, "owner_lost");
+      assert.equal(stopped.result.interruptionConfirmed, true);
+    } finally {
+      if (launcher.exitCode === null && !launcher.signalCode) launcher.kill("SIGKILL");
+      await exited;
+    }
+  });
+}
+
 test("owner lease expiry interrupts a running worker", async () => {
   const f = fixture(), launch = json(f.call("task", "--detached", "--json", "--lease-sec", "180", "--owner", "fixture-owner", "fixture"));
   await waitUntil(() => storedJob(f, launch.jobId).turnId);
@@ -276,9 +315,13 @@ test("an owner wait that dies abruptly interrupts the worker after the grace per
   const launch = json(f.call("task", "--detached", "--json", "fixture"));
   const owner = spawnOwned(process.execPath, [script, "wait", launch.jobId, "--owner", launch.ownerId, "--timeout-sec", "60", "--json"], { cwd: f.repo, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
   await waitUntil(() => storedJob(f, launch.jobId).ownerAttached && job(f, launch.jobId).turnId);
+  const exited = new Promise(resolve => owner.once("exit", resolve));
   owner.kill("SIGKILL");
+  await exited;
   const result = json(f.call("wait", launch.jobId, "--timeout-sec", "60", "--json", "--report"), 1);
   assert.equal(result.status, "interrupted"); assert.equal(result.interruptionReason, "owner_lost"); assert.equal(result.interruptionConfirmed, true);
+  const finished = storedJob(f, launch.jobId);
+  assert.deepEqual([finished.ownerAttached, finished.ownerWaitPid, finished.ownerWaitToken], [false, null, null]);
   assert.ok(result.continuationCommand.includes(`task --continue '${launch.jobId}'`));
   assert.equal(f.state().lastInterrupt.turnId, result.turnId);
 });
@@ -467,6 +510,65 @@ function seedLeased(f, patch = {}) {
   upsertJob(f.repo, record); writeJobFile(f.repo, record.id, record);
   return record.id;
 }
+
+test("a definitive launch failure releases its provisional owner", () => {
+  const f = fixture();
+  const reply = ownershipPreload(f, `import cp from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawnSync = cp.spawnSync;
+    cp.spawnSync = function(command, args, ...rest) {
+      if (command === process.execPath && args[0] === "--input-type=module" && args.at(-1).includes("task-worker"))
+        return { status: null, stdout: "", error: new Error("lost handshake") };
+      return spawnSync.call(this, command, args, ...rest);
+    };
+    cp.spawn = () => { throw Object.assign(new Error("fallback failed"), { firstSpawnFailed: true }); };
+    syncBuiltinESMExports();`, ["task", "--direct", "--quiet", "--fresh", "fixture"]);
+  assert.equal(reply.status, 1);
+  const [job] = JSON.parse(fs.readFileSync(path.join(resolveStateDir(f.repo, f.env), "state.json"))).jobs;
+  const current = storedJob(f, job.id);
+  assert.equal(current.status, "failed");
+  assert.equal(current.ownerAttached, false);
+});
+
+test("a direct dispatch probes Codex once per process and reuses only the same runtime", () => {
+  const f = fixture("task-ok", { mutable: true });
+  const binary = path.join(f.dir, "codex"), log = path.join(f.dir, "probes");
+  const source = fs.readFileSync(binary, "utf8");
+  fs.writeFileSync(binary, source.replace('if (args[0] === "--version") {', `
+    if (args.includes("--version") || args.includes("--help"))
+      fs.appendFileSync(${JSON.stringify(log)}, process.ppid + " " + args.join(" ") + "\\n");
+    if (args[0] === "--version") {`));
+  const report = direct(f.call("task", "--direct", "--quiet", "--fresh", "fixture"));
+  assert.equal(report.status, "completed");
+  const probes = fs.readFileSync(log, "utf8").trim().split("\n");
+  assert.deepEqual(probes.map(row => row.slice(row.indexOf(" ") + 1)), ["--version", "app-server --help", "--version", "app-server --help"]);
+  assert.equal(new Set(probes.map(row => row.split(" ")[0])).size, 2);
+
+  const changed = ownershipPreload(f, `import fs from "node:fs";
+    const append = fs.appendFileSync;
+    fs.appendFileSync = function(file, data, ...args) {
+      if (String(data).includes("Captured workspace baseline")) process.env.CODEX_COMPANION_BIN = ${JSON.stringify(path.join(f.dir, "missing"))};
+      return append.call(this, file, data, ...args);
+    };`, ["task", "--fresh", "--json", "changed runtime"]);
+  assert.equal(changed.status, 1);
+  assert.match(changed.stderr, /Codex CLI is not installed/);
+});
+
+test("an owner wait uses the attachment renewal until its first timer", () => {
+  const f = fixture();
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const id = seedLeased(f), log = path.join(f.dir, "renewals");
+  const reply = ownershipPreload(f, `import fs from "node:fs";
+    const rename = fs.renameSync;
+    fs.renameSync = function(from, to) {
+      if (String(to).endsWith("/${id}.json") && new Error().stack.includes("at updateOwnerWait (") &&
+          JSON.parse(fs.readFileSync(from)).ownerAttached) fs.appendFileSync(${JSON.stringify(log)}, "renewed");
+      return rename.call(this, from, to);
+    };`, ["wait", id, "--owner", "owner", "--json"]);
+  assert.equal(json(reply).status, "needs_answer");
+  assert.equal(fs.existsSync(log), false);
+  assert.equal(storedJob(f, id).ownerDetachReason, "returned");
+});
 
 test("enqueue preserves an adoption and publishes the replacement's receipt and marker", () => {
   const f = fixture("review-ok");

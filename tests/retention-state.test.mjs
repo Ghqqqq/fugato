@@ -110,6 +110,32 @@ test("roundtable retention removes expired closed rooms and keeps open, paused, 
   }
 });
 
+test("room cleanup requires the forum record and log and preserves unexpected files through apply", async () => {
+  const f = fixture();
+  const closed = () => makeRoom(f, { status: "closed", closedAt: f.old });
+  const malformed = closed(), missing = closed(), broken = closed(), extra = closed(), changed = closed();
+  const file = (room, name) => path.join(roomDir(f, room.roomId), name);
+  writeJson(file(malformed, "room.json"), { ...malformed, sessionId: undefined });
+  fs.unlinkSync(file(missing, "events.jsonl"));
+  fs.writeFileSync(file(broken, "events.jsonl"), "{}\n");
+  fs.writeFileSync(file(extra, "notes.txt"), "keep");
+  const preview = planRetention({ now: f.now, env: f.env });
+  assert.deepEqual(preview.rooms.map(item => item.roomId), [changed.roomId]);
+  for (const room of [malformed, missing, broken, extra]) {
+    assert.ok(preview.roomsRetained.some(item => item.roomId === room.roomId));
+    assert.ok(preview.errors.some(item => item.roomId === room.roomId));
+  }
+  fs.writeFileSync(file(changed, "notes.txt"), "keep");
+  const result = await applyRetention(preview);
+  assert.equal(result.roomsDeleted, 0);
+  for (const room of [malformed, missing, broken, extra, changed]) {
+    assert.ok(result.roomsRetained.some(item => item.roomId === room.roomId));
+    assert.ok(result.errors.some(item => item.roomId === room.roomId));
+    assert.ok(fs.existsSync(file(room, "room.json")));
+  }
+  for (const room of [extra, changed]) assert.equal(fs.readFileSync(file(room, "notes.txt"), "utf8"), "keep");
+});
+
 test("roundtable retention protects dirty, ignored, committed or unknown worktrees and removes clean leftovers via git", async () => {
   const f = fixture({ git: true });
   const dirtyRoom = makeRoom(f, { status: "closed", closedAt: f.old });

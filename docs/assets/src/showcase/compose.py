@@ -82,15 +82,15 @@ def save(name, text):
     print(name, len(text) // 1024, 'KB')
 
 
-n = len(LEFT)
-pane = fit_pane(ROWS['pane-64']['rows'], n)
 for theme in ('light', 'dark'):
+    n = max(len(LEFT), 34)
+    pane = fit_pane(ROWS[f'pane-64-{theme}']['rows'], n)
     save(f'fugato-showcase-live-{theme}.svg', window(theme, 'net-client — Claude Code with fugato-live',
          [(0, LEFT, {'cols': LEFT_COLS, 'bands': [(0, 3)]}), (LEFT_COLS + GAP, pane, {'cols': PANE_COLS, 'divider': True})],
          LEFT_COLS + GAP + PANE_COLS, n))
     agent = ROWS['agent-80']['rows']
     save(f'fugato-showcase-agent-{theme}.svg', window(theme, 'Sohonie — agent view', [(0, agent, {'cols': 80})], 80, len(agent)))
-    forum = [r for r in ROWS['forum-64']['rows']]
+    forum = [r for r in ROWS[f'forum-64-{theme}']['rows']]
     rule = max(k for k, r in enumerate(forum) if r and r[0]['t'].startswith('─'))
     while not forum[rule - 1]:
         forum.pop(rule - 1); rule -= 1

@@ -290,6 +290,14 @@ calls, counts any additional calls, and includes guidance, the redacted target
 when known, and queued chair notes. Other policy errors, including
 `invalid_execution_cwd` and `policy_error`, do not qualify.
 
+Fugato redacts recognizable credentials in denial targets, guidance, resume
+notes and report evidence before shortening them. This covers npm auth keys,
+token and API key flags, curl user arguments, Authorization headers and URL
+userinfo. Reports and resume notes keep the surrounding text. Captured
+commands mask even short explicit credentials. A denial target may end at
+the first masked value. Live approval questions still show the exact operation for review.
+Raw worker output and result artifacts may contain sensitive material.
+
 When the worker ends normally with a message after the last denial and all
 blockers qualify, the report records `deniedActions` entries with `code`,
 `guidance` and optional `tool` and `target`. Details retain up to 500 entries.
@@ -331,6 +339,10 @@ the job's execution directory (`CODEX_COMPANION_BRIDGE_EXEC_CWD`). They run
 without a shell, reject path/symlink escapes and untrusted git config hooks or
 pagers, cap output size and runtime, and are auto-allowed one call at a time
 with argument-free `permissionAutoAllowed` audit entries in job activity.
+Git diff requires a Git worktree. Supply filesystem names only in `path`.
+The bridge resolves revisions and range endpoints to local Git objects
+before reading. Git reads and searches discard partial output on failure,
+even when the output reached the size cap.
 Codex bridges do not expose these tools. [`workspace-read-tools.mjs`](../plugins/codex/scripts/lib/workspace-read-tools.mjs)
 
 The bridge also exposes two confined write tools, auto-allowed the same way.

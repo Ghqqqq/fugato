@@ -3,6 +3,7 @@ const [, , ROOT, LIVE, OUT] = process.argv;
 const native = await import(`${ROOT}/plugins/codex/hooks/native-agent.mjs`);
 const L = await import(`${LIVE}/layout.js`);
 const M = await import(`${LIVE}/model.js`);
+const A = await import(`${LIVE}/animals.js`);
 import fs from 'node:fs';
 
 // ---- tree → rows -------------------------------------------------------
@@ -20,7 +21,7 @@ function treeRows(node) {
     return [kids.flatMap(k => textSpans(k))];
   return kids.flatMap(treeRows);
 }
-const norm = rows => rows.map(r => r.filter(s => s.text !== '').map(s => ({ t: s.text, c: s.color ?? (s.dimColor ? 'subtle' : 'text'), b: !!s.bold, i: !!s.italic })));
+const norm = rows => rows.map(r => r.filter(s => s.text !== '').map(s => ({ t: s.text, c: s.color ?? (s.dimColor ? 'subtle' : 'text'), b: !!s.bold, i: !!s.italic, ...(s.background ? { g: s.background } : {}) })));
 
 // ---- scenario ----------------------------------------------------------
 const t0 = Date.parse('2026-11-13T09:00:00.000Z'), at = s => new Date(t0 + s * 1000).toISOString();
@@ -97,7 +98,8 @@ for (const columns of [96, 80]) {
 }
 
 // Live pane -----------------------------------------------------------------
-const marker = (id, s) => ({ jobId: id, jobFile: `/jobs/${id}.json`, title: 'Codex Task', summary: id, createdAt: at(s), workspaceRoot: cwd });
+const TASKS = { 'job-z': 'Trace the retry flake', 'job-s': 'Make the retry test deterministic', 'job-n': 'Review the backoff fix' };
+const marker = (id, s) => ({ jobId: id, jobFile: `/jobs/${id}.json`, title: 'Codex Task', summary: TASKS[id], createdAt: at(s), workspaceRoot: cwd });
 const ev = (seq, s, type, extra) => ({ seq, at: at(s), type, ...extra });
 const cmd = (seq, s, command, exitCode, durationMs) => ev(seq, s, 'commandExecution', { command: `/bin/zsh -lc ${JSON.stringify(command)}`,
   lifecycle: exitCode === undefined ? 'started' : 'completed', ...(exitCode === undefined ? {} : { exitCode, durationMs }) });
@@ -133,7 +135,14 @@ function pane(columns, rows, selectedId, extraState = {}, rooms = []) {
   const sessions = M.visibleSessions(norm2);
   const entries = [...rooms, ...sessions];
   const lines = [L.listTitle(norm2, columns)];
-  for (const entry of entries) lines.push(L.tableRow(entry, ('roomId' in entry ? `forum:${entry.roomId}` : entry.id) === selectedId, columns, norm2, entries));
+  for (const entry of entries) {
+    const isSelected = ('roomId' in entry ? `forum:${entry.roomId}` : entry.id) === selectedId;
+    if ('roomId' in entry) { lines.push(L.tableRow(entry, isSelected, columns, norm2, entries), []); continue; }
+    // As in register.tsx: the animal of three lines, its mark, and two lines of words.
+    const { lead, lines: words } = L.animalRow(entry, isSelected, columns, norm2, entries), { pose, mark } = L.stance(entry);
+    A.smallAnimal(L.animalKind(entry), pose, L.pasture.isLight).forEach((spans, y) => lines.push([
+      y ? { text: ' '.repeat(lead.text.length) } : lead, ...spans, !y && mark ? { ...mark, bold: true } : { text: ' ' }, { text: ' ' }, ...(words[y] ?? [])]));
+  }
   const selected = rooms.find(r => `forum:${r.roomId}` === selectedId) ?? sessions.find(s => s.id === selectedId);
   const layout = L.paneLayout(norm2, selected, rows, false, columns);
   if (layout.header.clear) lines.push([{ text: 'Clear finished', color: 'subtle' }]);
@@ -149,8 +158,11 @@ function pane(columns, rows, selectedId, extraState = {}, rooms = []) {
   lines.push(f.toggle !== undefined ? [...f.leftSpans, { text: f.toggleGap }, { text: f.toggle, color: 'suggestion' }] : [...f.leftSpans, { text: f.gap }, { text: f.right, color: 'subtle' }]);
   return lines;
 }
-out['pane-64'] = { rows: norm(pane(64, 30, 'job-n')) };
-out['pane-58'] = { rows: norm(pane(58, 30, 'job-n')) };
+L.pasture.isOpen = true;
+for (const theme of ['light', 'dark']) {
+  L.pasture.isLight = theme === 'light';
+  out[`pane-64-${theme}`] = { rows: norm(pane(64, 36, 'job-n')) };
+}
 
 // Forum ----------------------------------------------------------------------
 const post = (seq, s, kind, author, title, body, extra = {}) => ({ seq, at: at(s), kind, title, body,
@@ -168,7 +180,10 @@ const room = { roomId: 'rt-mw3k9q-4c1e0a2b', sessionId: 's', goal: 'Choose how t
   intensity: 'standard', members: ['conjecturer', 'critic', 'improver', 'steward'], createdAt: at(10), postCount: posts.length, posts,
   timeline: posts.map(p => (p.kind === 'decision' ? -1 : 1) * Date.parse(p.at)) };
 const forumState = { feeds: { [`forum:${room.roomId}`]: { feedOffset: 0, following: true, seenLines: 0, expandedPromptIds: ['post:3'] } } };
-out['forum-64'] = { rows: norm(pane(64, 34, `forum:${room.roomId}`, forumState, [room])) };
+for (const theme of ['light', 'dark']) {
+  L.pasture.isLight = theme === 'light';
+  out[`forum-64-${theme}`] = { rows: norm(pane(64, 44, `forum:${room.roomId}`, forumState, [room])) };
+}
 
 fs.writeFileSync(OUT, JSON.stringify(out, null, 1));
 if (process.env.SHOW_ROWS) for (const [k, v] of Object.entries(out)) {

@@ -90,6 +90,12 @@ function validateGeminiEffort(id, value) {
   return effort;
 }
 
+export function codexSeatModel(role, model, backend = backendForModel(model)) {
+  if (model && backend === "codex") return model;
+  const builtin = BUILTIN_ROLES[role];
+  return (builtin.fallback ?? builtin).model;
+}
+
 // Resolve the seated members. `roles` (explicit persona ids) overrides the
 // intensity roster; `mapping` holds saved per-persona {model, effort}; and
 // `overrides` holds this run's per-persona {model, effort}. Explicit values
@@ -110,9 +116,7 @@ export function resolveRoster({ intensity = "standard", roles = null, mapping = 
     if (seen.has(id)) throw new Error(`Persona ${id} is seated twice; each persona sits at most once.`);
     seen.add(id);
     const explicit = overrides[id] ?? {}, saved = mapping[id] ?? {};
-    const roleModel = roleModels[persona.role];
-    const codexRoleModel = roleModel && backendForModel(roleModel) === "codex"
-      ? roleModel : BUILTIN_ROLES[persona.role].fallback?.model ?? BUILTIN_ROLES[persona.role].model;
+    const codexRoleModel = codexSeatModel(persona.role, roleModels[persona.role]);
     const model = explicit.model ?? (highStakes ? HIGH_STAKES.model : saved.model ?? codexRoleModel);
     const backend = backendForModel(model);
     // Ignore saved effort when the seat switches backend (codex <-> antigravity).

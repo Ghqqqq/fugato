@@ -1,4 +1,4 @@
-"""Render Fugato's README art into docs/assets: the banner, four mode glyphs and four mode scores.
+"""Render Fugato's README art into docs/assets: four mode glyphs and four mode scores.
 
 Run from anywhere: python3 docs/assets/src/fugato/build.py (needs fontTools and the fonts listed in README.md).
 """
@@ -13,10 +13,10 @@ ITALIC_SEMI = load("CormorantGaramond-Italic.ttf", {"wght": 600})
 ROMAN = load("CormorantGaramond.ttf", {"wght": 500})
 
 PALETTE = {
-    "light": {"canvas": "#FFFFFF", "ink": "#202725", "voices": INK["light"], "hair": "#C3CCC6",
-              "stem": "#DCE2DE", "muted": "#5F6E66", "faint": "#EEF1EE"},
-    "dark": {"canvas": "#0D1117", "ink": "#F5F3EC", "voices": INK["dark"], "hair": "#39433E",
-             "stem": "#2A332F", "muted": "#9CAC9F", "faint": "#151C19"},
+    "light": {"canvas": "#FFFFFF", "ink": "#2B2140", "voices": INK["light"], "hair": "#C9C5DF",
+              "stem": "#E1DEEF", "muted": "#6B6590", "faint": "#F3F1FA"},
+    "dark": {"canvas": "#0D1117", "ink": "#F7EFE9", "voices": INK["dark"], "hair": "#3C4070",
+             "stem": "#2A2D52", "muted": "#A9A6D4", "faint": "#15172A"},
 }
 
 
@@ -33,20 +33,6 @@ def tones(theme, n):
     rgb = lambda c: [int(c[i:i + 2], 16) for i in (1, 3, 5)]
     a, b = rgb(base[0]), rgb(base[-1])
     return ["#" + "".join(f"{round(a[k] + (b[k] - a[k]) * i / (n - 1)):02X}" for k in range(3)) for i in range(n)]
-
-
-def banner(theme):
-    """The exposition: four voices enter one after another and close on a final barline."""
-    text, muted = TEXT[theme], MUTED[theme]
-    left, right = 70, 1500
-    ys, entries, steps = [212, 276, 340, 404], [70, 300, 530, 760], [410, 640, 870, 1100]
-    body = strokes_svg([stroke(entries[i], ys[i], steps[i], 24, right, 52) for i in range(4)], INK[theme], 9)
-    body += f'<path d="M{right + 34} 172V412" stroke="{muted}" stroke-width="2" stroke-linecap="round"/>'
-    body += f'<path d="M{right + 50} 172V412" stroke="{text}" stroke-width="6" stroke-linecap="round"/>'
-    gl = Glyphs()
-    title, w = gl.use(ITALIC, "Fugato", 128, left - 6, 112, text)
-    sub, _ = gl.use(ITALIC_LIGHT, "for Claude and any number of voices", 40, left + w + 36, 112, muted)
-    return svg(1600, 470, gl.block() + body + title + sub, "Fugato, for Claude and any number of voices")
 
 
 def glyphs(theme):
@@ -269,7 +255,6 @@ def roundtable(theme):
 
 if __name__ == "__main__":
     for theme in ("light", "dark"):
-        write(f"fugato-banner-{theme}.svg", banner(theme))
         for name, content in glyphs(theme).items():
             write(f"fugato-glyph-{name}-{theme}.svg", content)
         for name, fn in (("ultra", ultra), ("pair", pair), ("duel", duel), ("roundtable", roundtable)):

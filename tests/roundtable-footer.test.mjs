@@ -152,6 +152,53 @@ test("unreadFooter is strictly read-only and never modifies room.json bytes, mti
   );
 });
 
+test("the parent bridge rechecks stopped and replaced turns before edits, posts and questions", async t => {
+  const f = makeFixture({ git: true }), roomId = f.room.roomId;
+  const cwd = f.room.members.find(m => m.persona === "critic").workspace.path;
+  const job = seedJob(cwd, f.isoHome, { id: "job-stopping", sessionId: "chair-session", backend: "antigravity",
+    threadId: "thread", turnId: "original", request: { backend: "antigravity", roundtable: { roomId, persona: "critic" } } });
+  const file = path.join(resolveStateDirForRoot(cwd, f.env), "jobs", job.id + ".json");
+  const preload = path.join(f.dir, "stale-read.cjs"), gate = path.join(f.dir, "snapshot");
+  // Replay just the lookup snapshot. The next locked read sees the winning update.
+  fs.writeFileSync(preload, `const fs = require("node:fs"), read = fs.readFileSync;
+    let last = "";
+    fs.readFileSync = function(target, ...args) {
+      if (target === ${JSON.stringify(file)} && fs.existsSync(${JSON.stringify(gate)})) {
+        const marker = read(${JSON.stringify(gate)}, "utf8");
+        if (marker !== last) { last = marker; return ${JSON.stringify(JSON.stringify(job))}; }
+      }
+      return read.call(this, target, ...args);
+    };`);
+  const bridge = startBridge(t, { cwd, env: { ...f.env, NODE_OPTIONS: [f.env.NODE_OPTIONS, "--require=" + JSON.stringify(preload)].filter(Boolean).join(" "),
+    [PARENT_BRIDGE_ENV.cwd]: cwd, [PARENT_BRIDGE_ENV.jobId]: job.id, CODEX_COMPANION_BRIDGE_BACKEND: "antigravity",
+    CODEX_COMPANION_BRIDGE_EXEC_CWD: cwd } });
+  await bridge.request("tools/list");
+  const call = async (name, args) => (await bridge.request("tools/call", { name, arguments: args })).result;
+  for (const [state, patch] of [["stopping", { cancelRequested: { reason: "cancelled_by_user" } }], ["replaced", { turnId: "other", cancelRequested: null }]]) {
+    seedJob(cwd, f.isoHome, { ...job, ...patch });
+    fs.writeFileSync(gate, state + "-edit");
+    const write = await call("workspace_write", { path: state + ".txt", content: "too late" });
+    fs.writeFileSync(gate, state + "-post");
+    const post = await call("forum_post", { kind: "intent", body: "Too late." });
+    fs.writeFileSync(gate, state + "-ask");
+    const question = await call("ask_parent", { question: "Too late?" });
+    assert.equal(write.isError, true);
+    assert.equal(post.isError, true);
+    assert.match(question.content[0].text, /stopped|cancelled|changed/i);
+    assert.equal(fs.existsSync(path.join(cwd, state + ".txt")), false);
+    assert.equal(readRoom(roomId, f.env).nextSeq, 1);
+    assert.equal(JSON.parse(fs.readFileSync(file)).pendingQuestion, undefined);
+    assert.equal((await call("workspace_list", {})).isError, false);
+  }
+  const invalid = await bridge.request("tools/call", { name: "workspace_write", arguments: { path: "invalid.txt", content: "bad handle" },
+    _meta: { "x-codex-turn-metadata": { turn_id: "invalid/turn" } } });
+  assert.equal(invalid.result.isError, true);
+  assert.equal(fs.existsSync(path.join(cwd, "invalid.txt")), false);
+  const current = await call("workspace_write", { path: "current.txt", content: "ok" });
+  assert.equal(current.isError, false, current.content[0].text);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).bridgeTouchedFiles, ["current.txt"]);
+});
+
 test("parent-bridge appends footer only for antigravity roundtable tools except forum_read and swallows footer failures", async t => {
   const f = makeFixture({ git: true }), id = f.room.roomId;
   const criticWs = f.room.members.find(m => m.persona === "critic").workspace.path;

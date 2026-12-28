@@ -106,9 +106,19 @@ function parseEntries(text, runId) {
   if (bytes < Buffer.byteLength(text)) console.warn(`Ignoring incomplete final journal entry for run ${runId} (${Buffer.byteLength(text) - bytes} bytes).`);
   return { rows, bytes };
 }
-function entries(stateDir, runId, env) {
+const RETIRED_JOURNAL = "journal.retired.jsonl";
+function entries(stateDir, runId, env, { listing = false, retention = false } = {}) {
   const dir = directory(runDir(stateDir, runId), env);
-  return parseEntries(read(path.join(dir, "journal.jsonl")), runId).rows;
+  const file = path.join(dir, "journal.jsonl"), retired = path.join(dir, RETIRED_JOURNAL);
+  if (!listing && !retention) return parseEntries(read(file), runId).rows;
+  const retiring = fs.lstatSync(retired, { throwIfNoEntry: false });
+  if (retiring) {
+    if (!retiring.isFile() || fs.lstatSync(file, { throwIfNoEntry: false })) throw new Error("Ambiguous journal retirement.");
+    if (!retention) return null;
+  }
+  const text = read(retiring ? retired : file), parsed = parseEntries(text, runId);
+  if (retention && parsed.bytes !== Buffer.byteLength(text)) throw new Error("Incomplete journal; retaining run.");
+  return parsed.rows;
 }
 function append(stateDir, runId, type, data) {
   const file = path.join(runDir(stateDir, runId), "journal.jsonl");
@@ -344,12 +354,14 @@ export function closeRun(cwd, sessionId, input, runId, env = process.env) {
     });
   }, true);
 }
-function listAt(stateDir, env) {
+function listAt(stateDir, env, retention = false) {
   try { directory(runsDir(stateDir), env); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
   return fs.readdirSync(runsDir(stateDir), { withFileTypes: true }).filter(item => item.isDirectory() && item.name !== "active").map(item => {
-    const rows = entries(stateDir, item.name, env), closed = rows.find(row => row.type === "run_closed");
+    const rows = entries(stateDir, item.name, env, { listing: true, retention });
+    if (!rows) return null;
+    const closed = rows.find(row => row.type === "run_closed");
     return { runId: item.name, goal: rows[0].goal, startedAt: rows[0].recordedAt, lastActivityAt: rows.at(-1).recordedAt, state: closed ? "closed" : "open", ...(closed ? { judgment: closed.judgment } : {}) };
-  }).sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId));
+  }).filter(Boolean).sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId));
 }
 export function listRuns(cwd, env = process.env) { return listAt(resolveStateDir(cwd, env), env); }
 const USAGE_KEYS = ["inputTokens", "cachedInputTokens", "outputTokens", "totalTokens"];
@@ -614,7 +626,7 @@ export function linkJournalJob(job, brief, env = process.env, beforeStart = unde
   try {
     const link = (run, rows) => {
       const stateDir = run.stateDir, jobId = id(job.id, "jobId");
-      requireOpen(rows, run.runId);
+      requireOpen(rows, run.runId, explicit);
       const linkage = { runId: run.runId, runStateDir: stateDir };
       if (beforeStart?.(linkage) === false) return linkage;
       if (!rows.some(row => row.type === "job_started" && row.jobId === jobId)) {
@@ -632,19 +644,29 @@ export function linkJournalJob(job, brief, env = process.env, beforeStart = unde
       return linkage;
     };
     const cwd = job.cwd ?? job.workspaceRoot;
-    if (explicit) {
-      const run = validateTaskRun(cwd, requested, env);
-      return locked(run.stateDir, env, () => link(run, entries(run.stateDir, run.runId, env)));
-    }
     const stateDir = resolveStateDir(cwd, env);
+    // A local explicit link reuses its only lock for the job update. Any
+    // lookup that could nest two workspace locks must start at sessionsDir.
+    if (explicit && stateDir === resolveStateDirForRoot(job.workspaceRoot ?? cwd, env)) {
+      let local;
+      try { local = directory(runDir(stateDir, requested), env); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (local) {
+        return locked(stateDir, env, () => link({ stateDir, runId: requested }, entries(stateDir, requested, env)));
+      }
+    }
     // Avoid creating journal state for tasks with no pointer or workspace runs.
-    if (!activePointer(job.sessionId, env)) {
+    if (!explicit && !activePointer(job.sessionId, env)) {
       try { directory(runsDir(stateDir), env); }
       catch (error) { if (error.code === "ENOENT") return null; throw error; }
     }
     // Match start/use/close lock ordering, and read streams only under their
     // workspace lock. Selection cannot race another start or session switch.
     return locked(sessionsDir(env), env, () => {
+      if (explicit) {
+        const run = findRun(stateDir, requested, env);
+        return locked(run.stateDir, env, () => link(run, entries(run.stateDir, run.runId, env)));
+      }
       const active = activePointer(job.sessionId, env);
       if (active) {
         let linked, readActive = false;
@@ -753,8 +775,8 @@ export function planRuns(cutoff, { env = process.env } = {}) {
       if (!entry.isDirectory() || entry.name === RUN_SESSIONS_DIR) continue;
       const workspace = path.join(root, entry.name);
       try {
-        for (const run of listAt(workspace, env)) {
-          if (Date.parse(run.lastActivityAt) < cutoff && !hasActiveLinkedJob(entries(workspace, run.runId, env), env)) {
+        for (const run of listAt(workspace, env, true)) {
+          if (Date.parse(run.lastActivityAt) < cutoff && !hasActiveLinkedJob(entries(workspace, run.runId, env, { retention: true }), env)) {
             runs.push({ workspace, ...run, bytes: runBytes(runDir(workspace, run.runId)) });
           }
         }
@@ -778,17 +800,68 @@ export function planRuns(cutoff, { env = process.env } = {}) {
   } catch (error) { if (error.code !== "ENOENT") errors.push({ scope: "run-sessions", message: error.message }); }
   return { runs, runSessions, errors };
 }
+// Retiring a run is independent of recording a finish. Preserve the original
+// linkage, timestamps and outcome, including on jobs in a different workspace.
+function acknowledgeRetirement(rows, workspace, runId, env) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (row.type !== "job_started" || typeof row.jobId !== "string" || !/^[A-Za-z0-9_-]+$/.test(row.jobId)) continue;
+    const root = row.workspaceRoot ?? rows[0].cwd;
+    if (typeof root !== "string" || !path.isAbsolute(root)) continue;
+    const state = resolveStateDirForRoot(root, env);
+    if (!groups.has(state)) groups.set(state, new Map());
+    groups.get(state).set(row.jobId, root);
+  }
+  for (const [state, jobs] of groups) {
+    try { directory(state, env); } catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    const acknowledge = () => {
+      const patch = (job, jobId) => {
+        if (!job || job.id !== jobId || job.workspaceRoot !== jobs.get(jobId) ||
+            job.runId !== runId || (job.runStateDir ?? state) !== workspace) return false;
+        job.journalRetirement = { jobId, workspaceRoot: job.workspaceRoot, runId, runStateDir: job.runStateDir ?? null };
+        return true;
+      };
+      // Do not migrate, prune unrelated jobs or refresh their activity times.
+      // Unreadable or missing jobs still do not pin an expired journal.
+      const load = file => {
+        try { return JSON.parse(read(file)); }
+        catch (error) { if (error.code === "ENOENT" || error instanceof SyntaxError) return null; throw error; }
+      };
+      const dir = path.join(state, "jobs");
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+        for (const jobId of jobs.keys()) {
+          const file = path.join(dir, jobId + ".json"), job = load(file);
+          if (patch(job, jobId)) atomic(file, JSON.stringify(job, null, 2) + "\n");
+        }
+      }
+      const file = path.join(state, "state.json"), index = load(file);
+      let changed = false;
+      if (Array.isArray(index?.jobs)) for (const job of index.jobs) {
+        if (jobs.has(job?.id) && patch(job, job.id)) changed = true;
+      }
+      if (changed) atomic(file, JSON.stringify(index, null, 2) + "\n");
+    };
+    if (state === workspace) acknowledge();
+    else withJournalLock(state, acknowledge, { lockTimeoutMs: 0 });
+  }
+}
 export function pruneRuns(candidates, cutoff, { env = process.env, runSessions = [] } = {}) {
   const report = { runsDeleted: 0, runSessionsDeleted: 0, bytesFreed: 0, errors: [] };
   for (const candidate of candidates) {
     try {
       runStateDirectory(candidate.workspace, env);
       locked(sessionsDir(env), env, () => locked(candidate.workspace, env, () => {
-        const rows = entries(candidate.workspace, candidate.runId, env);
+        const rows = entries(candidate.workspace, candidate.runId, env, { retention: true });
         if (Date.parse(rows.at(-1).recordedAt) >= cutoff || hasActiveLinkedJob(rows, env)) return;
         const dir = runDir(candidate.workspace, candidate.runId), bytes = runBytes(dir);
         const pointers = clearPointers(candidate.workspace, candidate.runId, env);
         report.runSessionsDeleted += pointers.count; report.bytesFreed += pointers.bytes;
+        // Rename commits retirement before releasing any job's protection.
+        // An interrupted acknowledgement leaves the exact log for the next
+        // retention pass to retry. Ordinary readers cannot append to it.
+        const retired = path.join(dir, RETIRED_JOURNAL);
+        if (!fs.lstatSync(retired, { throwIfNoEntry: false })) fs.renameSync(path.join(dir, "journal.jsonl"), retired);
+        acknowledgeRetirement(rows, candidate.workspace, candidate.runId, env);
         fs.rmSync(dir, { recursive: true });
         report.runsDeleted += 1; report.bytesFreed += bytes;
       }), true);

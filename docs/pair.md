@@ -9,6 +9,11 @@ asks for fast speed. Apply the [high-stakes rule](ultra.md#worker-roles)
 and honor explicit user model and effort choices. Change the rows with
 `fugato setup --role-model id=model[:effort]`. The mode reminder prints `roles: default` when `implement` and `verify` use built-ins, or lists only overridden tuples; check `fugato models` or `fugato pair status` for the full effective role table.
 
+If `implement` or a chosen Codex verifier's `verify` row points to Claude or
+Gemini, Claude reports the Codex fallback shown by `fugato pair status` and
+passes its built-in `--model` and `--effort` without `--role`. A read-only
+Claude verifier is still an option.
+
 Back to the [README](../README.md). Compare [ultra](ultra.md) for breadth
 and [duel](duel.md) for persistent adversarial work.
 

@@ -6,16 +6,16 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { installFakeCodex as installStaticFakeCodex } from '../../../tests/fake-codex-fixture.mjs';
 import { installFakeAntigravity } from '../../../tests/fake-antigravity-fixture.mjs';
 import { register } from '../hooks/register.mjs';
-import { AGENT_TYPE, promptHeader, parsePrompt, reportMarkdown, logRows } from '../hooks/native-agent.mjs';
+import { AGENT_TYPE, promptHeader, parsePrompt, reportMarkdown, logRows, command } from '../hooks/native-agent.mjs';
 import { AGENT_NAMES } from '../scripts/lib/agent-names.mjs';
 import { instructionInventory } from '../hooks/claude-memory.mjs';
 import { EXECUTOR_FRAMING, writeClaudeSnapshot } from '../scripts/lib/claude-memory.mjs';
-import { isC2Report } from '../scripts/lib/report-delivery.mjs';
+import { claimUnreported, confirmNoticed, isC2Report } from '../scripts/lib/report-delivery.mjs';
 import { updateJob } from '../scripts/lib/state.mjs';
 import { register as reportHooks } from '../hooks/report-delivery.mjs';
 import { lifecycleStoreSize } from '../hooks/lifecycle-hooks.mjs';
@@ -310,9 +310,10 @@ function fixture(behavior, name = 'native-worker', { mutable = false, memoryStor
   }
   function save() {
     capture.store = readStore();
-    // The engine replay has no host HOME. Availability helper calls are tested
-    // directly below; retain only the companion calls that replay can make.
-    const replayed = process => !process.request.argv[1]?.endsWith('/scripts/lib/setup-config.mjs');
+    // The engine replay has no host HOME and its own capability cache. Both
+    // helper calls are tested directly below, independently of replay order.
+    const replayed = process => !process.request.argv[1]?.endsWith('/scripts/lib/setup-config.mjs')
+      && !(process.request.argv[2] === 'help' && process.request.argv[3] === '--native-capabilities');
     const replay = { ...capture, processes: capture.processes.filter(replayed).map(trimCaptureProcess), events: capture.events.map(event =>
       event.processCount === undefined ? event : { ...event, processCount: capture.processes.slice(0, event.processCount).filter(replayed).length }) };
     // Only fixture paths are replaced; every report/chunk originated in a child.
@@ -1036,6 +1037,494 @@ test('roundtable notifier reads room status once per pass for delivery and once 
   assert.deepEqual([roundtableWakes(f).length, count(wakeCalls, 'forum pending'), count(wakeCalls, 'roundtable status')], [3, 1, 4]);
 });
 
+test('a message during the Codex answer wait steers once without answering the old question again', async () => {
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  const job = { id: 'task-answer', sessionId: 'native-session', ownerId: 'owner', threadId: 'thr-answer',
+    status: 'running', pendingQuestion: { id: 'q1', text: 'Choose?' } };
+  f.setStore({ 'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: 'native-session',
+    agentId: 'native-agent', cwd: `${f.root}/repo`, jobId: job.id, ownerId: job.ownerId, threadId: job.threadId,
+    turnId: 'turn-1', answeredTurn: 'turn-1', questionId: 'q1', status: 'needs_answer',
+    answer: { status: 'needs_answer', jobId: job.id, question: job.pendingQuestion } } });
+  f.$.agent.list = async () => [{ id: 'native-agent', type: AGENT_TYPE, status: 'running' }];
+  const queue = [], send = text => f.invoke('session.send', { to: 'native-agent', text }, async e => {
+    queue.push(e.text); return { isDelivered: true };
+  });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  stubRun(f, async argv => argv[1] === '-p' ? okRun(process.execPath)
+    : argv[2] === 'steer' ? okRun({ jobId: job.id, deliveryId: argv[argv.indexOf('--delivery-id') + 1], status: 'applied' })
+    : okRun({ job }));
+  stubSpawn(f, async () => {
+    delete job.pendingQuestion;
+    await gate;
+    job.status = 'completed';
+    return { chunks: [{ stream: 'stdout', text: JSON.stringify({ jobId: job.id, status: job.status, summary: 'Done.' }) }] };
+  });
+  assert.deepEqual(await send('Blue'), { isDelivered: true });
+  assert.match(queue[0], /^\[Fugato queued answer task-answer q1\]\nBlue$/);
+  const pending = f.turn(queue.shift(), 2);
+  await until(() => !job.pendingQuestion);
+  try { assert.deepEqual(await send('Also check rollback.'), { isDelivered: true }); }
+  finally { release(); }
+  assert.equal((await pending).status, 'completed');
+  assert.deepEqual(f.capture.processes.filter(p => p.kind === 'spawn').map(p => [p.request.argv[2], p.request.input]), [['answer', 'Blue']]);
+  assert.deepEqual(f.capture.processes.filter(p => p.request.argv[2] === 'steer').map(p => p.request.init.stdin), ['Also check rollback.']);
+  assert.deepEqual(queue, []);
+});
+
+// Quiet tasks can finish before the first progress line or early handle timer.
+function quietTaskHost() {
+  const f = fixture('unused', 'native-worker', { hostOnly: true, memoryStore: true });
+  let job = null, launches = 0;
+  stubSpawn(f, async request => {
+    job = { id: 'task-quiet-' + ++launches, sessionId: 'native-session', ownerId: 'owner', threadId: 'thread', workspaceRoot: request.cwd,
+      status: 'completed', turnEnded: true, dispatchNonce: request.argv[request.argv.indexOf('--dispatch-nonce') + 1] };
+    return { chunks: [{ stream: 'stdout', text: JSON.stringify({ jobId: job.id, status: job.status,
+      summary: 'Fixed the issue.', keyFindings: ['Checked rollback.'] }) + '\n' }] };
+  });
+  stubRun(f, async argv => argv[1] === '-p' ? okRun(process.execPath) : argv[2] === 'help'
+    ? okRun({ nativeReportFlags: ['native-defer-ack', 'native-inspect'] }) : argv[2] === 'status'
+    ? okRun(argv[3] === '--all' ? { running: [], latestFinished: job, recent: [] } : { job }) : okRun({ ok: true }));
+  return f;
+}
+
+function admissionHost() {
+  const f = quietTaskHost(), agentId = 'native-agent';
+  const start = (turnId, text = turnId) => f.invoke('turn.start', { agentId, turnId, text }, async e => e);
+  const step = turnId => f.invoke('turn.step', { agentId, turnId, index: 0 },
+    async function* () { assert.fail('Admission probe reached the model'); }).then(result => JSON.parse(result.answer));
+  const complete = (turnId, answer) => f.invoke('turn.complete', { agentId, turnId, answer: JSON.stringify(answer), isAborted: false },
+    async e => ({ text: e.answer }));
+  const launches = () => f.capture.processes.filter(p => p.kind === 'spawn').map(p => [p.request.argv[2], p.request.input]);
+  const hold = (target, key, matches = () => true) => {
+    const original = target[key];
+    let release, signal;
+    const gate = new Promise(resolve => { release = resolve; }), entered = new Promise(resolve => { signal = resolve; });
+    target[key] = async (...args) => {
+      if (matches(...args)) {
+        target[key] = original;
+        signal(); await gate;
+      }
+      return original(...args);
+    };
+    return { entered, release };
+  };
+  return { f, start, step, complete, launches, hold };
+}
+
+test('a fresh step waits for its own admission, coalesces duplicates and refuses a different turn', async () => {
+  const { f, start, step, hold, launches } = admissionHost();
+  await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'spawn' }, async () => ({ agentId: 'native-agent' }));
+  const barrier = hold(f.$.store, 'keys'), admission = start('first');
+  await barrier.entered;
+  const one = step('first'), duplicate = step('first');
+  let settled = false;
+  one.then(() => { settled = true; });
+  try {
+    await start('second');
+    const other = await step('second');
+    assert.equal(other.status, 'blocked');
+    assert.equal(settled, false, 'the early step must still be waiting');
+    assert.match(other.summary, /nothing was started.*safe to send again/i);
+    assert.deepEqual(launches(), []);
+  } finally { barrier.release(); await admission; }
+  assert.deepEqual((await Promise.all([one, duplicate, step('first')])).map(r => r.status), ['completed', 'completed', 'completed']);
+  assert.deepEqual(launches(), [['task', 'first']]);
+  assert.equal(f.timers.size, 0);
+});
+
+test('a competing start cannot replace an admitted brief before its first step', async () => {
+  const { f, start, step, launches } = admissionHost();
+  await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'spawn' }, async () => ({ agentId: 'native-agent' }));
+  await start('first');
+  await start('second');
+  const other = await step('second');
+  assert.equal(other.status, 'blocked');
+  assert.match(other.summary, /nothing was started.*safe to send again/i);
+  assert.equal((await step('first')).status, 'completed');
+  assert.deepEqual(launches(), [['task', 'first']]);
+});
+
+test('a timed out admission cannot start a late job, and a failed admission releases its waiter', async () => {
+  for (const mode of ['timeout', 'write-timeout', 'error', 'capacity']) {
+    const { f, start, step, hold, launches } = admissionHost();
+    await f.turn('Initial.', 1);
+    const prior = f.readStore(), keys = f.$.store.keys;
+    if (mode === 'error') f.$.store.keys = async () => { throw new Error('Injected admission failure'); };
+    if (mode === 'capacity') f.setStore({ ...prior, 'native:v2:other:large': { v: 2, status: 'running', padding: 'x'.repeat(524288) } });
+    const barrier = mode === 'write-timeout' ? hold(f.$.store, 'set', (_, value) => !!value.incoming) : hold(f.$.store, 'keys');
+    const admission = start('late');
+    await barrier.entered;
+    const early = step('late');
+    await delay(0);
+    try {
+      if (mode.endsWith('timeout')) {
+        const timer = [...f.timers].find(t => t.once && t.ms === 20000);
+        assert.ok(timer);
+        await timer.fn();
+      } else barrier.release();
+      const result = await early;
+      assert.equal(result.status, 'blocked');
+      if (mode === 'capacity') assert.equal(result.blockers[0].code, 'native_capacity');
+      else assert.match(result.summary, /nothing was started.*safe to send again/i);
+    } finally { barrier.release(); await admission; }
+    f.$.store.keys = keys;
+    if (mode === 'capacity') f.setStore(prior);
+    assert.equal(f.readStore()['native:v2:native-session:native-agent'].incoming, undefined);
+    assert.deepEqual(launches(), [['task', 'Initial.']]);
+    assert.equal((await f.turn('Retry.', 3)).status, 'completed');
+    assert.deepEqual(launches(), [['task', 'Initial.'], ['task', 'Retry.']]);
+  }
+});
+
+test('admission with space skips speculative status inventories for expired questions across workspaces', async () => {
+  const { f, start, step, launches } = admissionHost();
+  f.setStore(Object.fromEntries(Array.from({ length: 12 }, (_, i) => ['native:v2:old:' + i,
+    { v: 2, type: AGENT_TYPE, session: 'old', agentId: String(i), cwd: f.root + '/repo/' + i, jobId: 'old-' + i,
+      status: 'needs_answer', answer: { status: 'needs_answer', question: { expiresAt: 1 } } }])));
+  await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'spawn' }, async () => ({ agentId: 'native-agent' }));
+  await start('fast');
+  assert.equal(f.capture.processes.length, 0);
+  assert.equal((await step('fast')).status, 'completed');
+  assert.deepEqual(launches(), [['task', 'fast']]);
+});
+
+test('an earlier stream only yields its lock to a follow-up after a verified ending', async () => {
+  for (const status of ['completed', 'running']) {
+    const { f, hold, launches } = admissionHost();
+    // The task has returned but its host stream is stuck in postflight.
+    const run = f.$.process.run;
+    let held = true;
+    f.$.process.run = async (argv, init) => {
+      const value = await run(argv, init);
+      if (held && argv[2] === 'status') {
+        const snapshot = JSON.parse(value.stdout), job = snapshot.job || snapshot.latestFinished;
+        Object.assign(job, { status, turnEnded: status === 'completed' });
+        return okRun(snapshot);
+      }
+      return value;
+    };
+    const barrier = hold(f.$.process, 'run', argv => argv[2] === 'status');
+    const first = f.turn('First.', 1);
+    await barrier.entered;
+    let follow;
+    try {
+      follow = await f.turn('Follow-up.', 2, false, { wake: true });
+      assert.equal(follow.status, status === 'running' ? 'blocked' : 'completed');
+      if (status === 'running') assert.match(follow.summary, /nothing was started.*safe to send again/i);
+    } finally { held = false; barrier.release(); await first; }
+    assert.deepEqual(launches(), status === 'running' ? [['task', 'First.']] : [['task', 'First.'], ['task', 'Follow-up.']]);
+    if (status === 'completed') assert.equal(f.readStore()['native:v2:native-session:native-agent'].jobId, follow.jobId);
+  }
+});
+
+test('two SendMessage follow-ups after an answered question each survive slow admission exactly once', async () => {
+  const { f, start, step, complete, hold, launches } = admissionHost();
+  const spawn = f.$.process.spawn, run = f.$.process.run;
+  const job = { id: 'task-question', sessionId: 'native-session', ownerId: 'owner', threadId: 'thread',
+    status: 'running', pendingQuestion: { id: 'choice', text: 'Choose?' } };
+  stubRun(f, async (argv, init) => argv[2] !== 'status' ? run(argv, init)
+    : okRun(argv[3] === '--all' ? { running: [job], recent: [], latestFinished: null } : { job }));
+  stubSpawn(f, async ({ argv }) => {
+    if (argv[2] === 'task') job.dispatchNonce = argv[argv.indexOf('--dispatch-nonce') + 1];
+    else { job.status = 'completed'; job.turnEnded = true; delete job.pendingQuestion; }
+    return { chunks: [{ stream: 'stdout', text: JSON.stringify({ jobId: job.id, question: job.pendingQuestion,
+      status: job.pendingQuestion ? 'needs_answer' : 'completed', summary: 'Result.' }) }] };
+  });
+  const send = async text => {
+    let message;
+    await f.invoke('session.send', { to: 'native-agent', text }, async e => { message = e.text; return { isDelivered: true }; });
+    return message;
+  };
+  assert.equal((await f.turn('Ask.', 1)).status, 'needs_answer');
+  assert.equal((await f.turn(await send('Blue'), 2, false, { wake: true })).status, 'completed');
+  f.$.process.spawn = spawn; f.$.process.run = run;
+  for (const id of ['third', 'fourth']) {
+    const barrier = hold(f.$.store, 'keys'), admission = start(id, await send(id));
+    await barrier.entered;
+    const pending = step(id);
+    await delay(0);
+    barrier.release(); await admission;
+    const result = await pending;
+    assert.equal(result.status, 'completed', result.summary);
+    await complete(id, result);
+  }
+  assert.deepEqual(launches(), [['task', 'Ask.'], ['answer', 'Blue'], ['task', 'third'], ['task', 'fourth']]);
+});
+
+test('postflight retries unavailable reads with and without early handles and refuses owner rotation', async () => {
+  for (const early of [false, true]) for (const fault of ['nonce', 'exact', 'rotated', 'moved', 'offline']) {
+    const f = quietTaskHost(), run = f.$.process.run, spawn = f.$.process.spawn;
+    let finished = false, failures = 0;
+    f.$.process.spawn = request => {
+      const child = spawn(request);
+      return Object.assign((async function* () {
+        for await (const chunk of child) {
+          if (early) yield { stream: 'stdout', text: '[1] Started.\n' };
+          yield chunk;
+        }
+        finished = true;
+      })(), { result: child.result });
+    };
+    f.$.process.run = async (argv, init) => {
+      if (finished && argv[2] === 'status') {
+        if (fault === 'offline' || (failures === 0 && fault === (argv[3] === '--all' ? 'nonce' : 'exact'))) {
+          failures++; throw new Error('Transient read failure');
+        }
+        if (fault === 'rotated' && argv[3] !== '--all') {
+          const { job } = JSON.parse((await run(argv, init)).stdout);
+          return okRun({ job: { ...job, ownerId: 'replacement', retiredOwnerIds: [job.ownerId] } });
+        }
+        if (fault === 'moved' && argv[3] !== '--all' && failures === 0) {
+          failures++;
+          return { ...okRun({ status: 'ownership_moved', jobId: argv[3] }), exitCode: 2 };
+        }
+      }
+      return run(argv, init);
+    };
+    const report = await f.turn('Check the fix.', 1);
+    const marks = f.capture.processes.filter(p => p.request.argv.includes('--mark-emitted'));
+    assert.equal(f.capture.processes.filter(p => p.kind === 'spawn').length, 1);
+    if (fault === 'rotated' || fault === 'moved' || fault === 'offline') {
+      assert.equal(report.status, 'blocked');
+      assert.equal(marks.length, 0);
+      if (fault !== 'offline') assert.match(report.summary, /ownership/i);
+      else {
+        assert.equal(failures, 2);
+        assert.equal(report.jobId, 'task-quiet-1');
+        assert.match(report.details, /task-quiet-1/);
+      }
+    } else {
+      assert.equal(failures, 1);
+      assert.deepEqual([report.status, report.summary, report.keyFindings], ['completed', 'Fixed the issue.', ['Checked rollback.']]);
+      assert.equal(marks.length, 1);
+    }
+  }
+});
+
+test('native completion marks only a terminal report accepted by Claude', async () => {
+  const f = fixture('review-ok');
+  let before;
+  const result = await f.turn('Complete this job.', 1, false, { beforeComplete: () => { before = f.jobs()[0].reportEmittedAt; } });
+  assert.equal(result.status, 'completed', result.summary);
+  assert.equal(before, undefined);
+  assert.ok(f.jobs()[0].reportEmittedAt);
+  const mark = f.capture.processes.filter(p => p.request.argv.includes('--mark-emitted'));
+  assert.equal(mark.length, 1);
+  assert.deepEqual(JSON.parse(mark[0].request.init.stdin), { sessionId: 'native-session', jobIds: [result.jobId],
+    ownerId: f.jobs()[0].ownerId, workspaceRoot: f.jobs()[0].workspaceRoot });
+  const outage = fixture('review-ok'), run = outage.$.process.run;
+  outage.$.process.run = async (argv, init) => {
+    if (argv[2] === 'status' && outage.capture.processes.some(p => p.kind === 'spawn' && p.exit)) throw new Error('Postflight unavailable.');
+    return run(argv, init);
+  };
+  const blocked = await outage.turn('Finish while status is unavailable.', 1);
+  const job = outage.jobs()[0];
+  assert.deepEqual([blocked.status, blocked.jobId, job.status, job.reportEmittedAt], ['blocked', job.id, 'completed', undefined]);
+  assert.match(blocked.details, new RegExp(job.id));
+  assertClaimableOnce(outage, job.id);
+  outage.$.process.run = run;
+  outage.reload();
+  const turn = { agentId: 'native-agent', turnId: 'turn-1' };
+  const { answer } = await outage.invoke('turn.step', { ...turn, index: 0 }, async function* () { assert.fail('Unexpected model'); });
+  assert.equal(JSON.parse(answer).status, 'completed');
+  assert.deepEqual(outage.capture.processes.filter(p => p.kind === 'spawn').map(p => p.request.argv[2]), ['task', 'wait']);
+  assert.equal(outage.jobs()[0].reportEmittedAt, undefined);
+  await outage.invoke('turn.complete', { ...turn, answer, isAborted: false }, async e => ({ text: e.answer }));
+  assert.ok(outage.jobs()[0].reportEmittedAt);
+});
+
+test('a replaced native answer never acknowledges the original report', async () => {
+  const f = quietTaskHost(), agentId = 'native-agent', turnId = 'turn-1';
+  await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'replaced' }, async () => ({ agentId }));
+  await f.invoke('turn.start', { agentId, turnId, text: 'Complete.' }, async e => e);
+  const { answer } = await f.invoke('turn.step', { agentId, turnId, index: 0 }, async function* () { assert.fail('Unexpected model'); });
+  assert.equal(JSON.parse(answer).status, 'completed');
+  await f.invoke('turn.complete', { agentId, turnId, answer, isAborted: false }, async () => ({ text: 'Replacement.' }));
+  assert.equal(f.capture.processes.some(p => p.request.argv.includes('--mark-emitted')), false);
+});
+
+test('a lost acknowledgement retries only the idempotent delivery marker', async () => {
+  const f = quietTaskHost(), run = f.$.process.run, attempts = [];
+  f.$.process.run = async (argv, init) => {
+    if (argv.includes('--mark-emitted')) {
+      attempts.push(init);
+      if (attempts.length === 1) throw new Error('Marker process timed out');
+    }
+    return run(argv, init);
+  };
+  assert.equal((await f.turn('Deliver.', 1)).status, 'completed');
+  assert.equal(f.capture.processes.filter(p => p.kind === 'spawn').length, 1);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].stdin, attempts[1].stdin);
+  assert.ok(attempts[1].timeoutMs > attempts[0].timeoutMs && attempts[0].timeoutMs + attempts[1].timeoutMs <= 2000);
+});
+
+test('an aborted stream cannot acknowledge a stop that was cached but never returned', async () => {
+  const f = quietTaskHost(), agentId = 'native-agent', turnId = 'turn-1';
+  const job = { id: 'task-stop', sessionId: 'native-session', dispatchNonce: 'nonce', ownerId: 'owner',
+    status: 'interrupted', interruptionConfirmed: true };
+  f.setStore({ 'native:v2:native-session:native-agent': { v: 2, type: AGENT_TYPE, session: job.sessionId,
+    agentId, turnId, cwd: `${f.root}/repo`, jobId: job.id, ownerId: job.ownerId,
+    intent: { turnId, kind: 'task', nonce: job.dispatchNonce }, answer: { status: 'interrupted', jobId: job.id } } });
+  stubRun(f, async argv => argv[1] === '-p' ? okRun(process.execPath) : okRun({ job }));
+  await f.invoke('turn.complete', { agentId, turnId, answer: '', isAborted: true }, async e => e);
+  assert.ok(f.capture.processes.some(p => p.request.argv.includes('--wait')));
+  assert.equal(f.capture.processes.some(p => p.request.argv.includes('--mark-emitted')), false);
+});
+
+function assertClaimableOnce(f, id) {
+  const request = { sessionId: 'native-session' }, now = Date.now() + 60000;
+  const claims = claimUnreported(request, f.env, now);
+  assert.deepEqual(claims.map(entry => entry.jobId), [id]);
+  assert.deepEqual(claimUnreported(request, f.env, now), []);
+  assert.deepEqual(confirmNoticed({ ...request, claims }, f.env, now), { ok: true });
+  assert.deepEqual(claimUnreported(request, f.env, now + 1000000), []);
+}
+
+for (const inspect of ['pruning', 'stop']) test(`internal ${inspect} inspection leaves a completed unseen report claimable once`, async () => {
+  const f = fixture('review-ok');
+  const result = await f.turn('Finish without an observer.', 1);
+  assert.equal(result.status, 'completed', result.summary);
+  const job = f.jobs()[0], key = 'native:v2:native-session:native-agent', state = f.readStore()[key];
+  // Simulate completion after a parked question expired, with no waiter.
+  const previous = process.env.CODEX_COMPANION_HOME;
+  try {
+    process.env.CODEX_COMPANION_HOME = f.env.CODEX_COMPANION_HOME;
+    updateJob(job.workspaceRoot, job.id, () => ({ reportEmittedAt: undefined, completedAt: new Date(0).toISOString() }));
+  } finally { process.env.CODEX_COMPANION_HOME = previous; }
+  delete state.finishedAt;
+  state.status = 'needs_answer';
+  state.answer = { status: 'needs_answer', jobId: job.id, question: { id: 'q1', expiresAt: 1 } };
+  f.setStore({ [key]: state });
+  f.reload();
+  if (inspect === 'pruning') {
+    // Unresolved history is inspected only when a launch actually needs room.
+    f.setStore({ [key]: state, ...Object.fromEntries(Array.from({ length: 127 }, (_, i) =>
+      ['native:v2:other:' + i, { v: 2, status: 'running' }])) });
+    await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: 'other' }, async () => ({ agentId: 'other' }));
+    await f.invoke('turn.start', { agentId: 'other', turnId: 'other', text: 'Next' }, async e => e);
+    assert.equal(f.readStore()[key], undefined);
+  } else {
+    // No confirmation from cancel. stopJob must inspect the terminal record.
+    const run = f.$.process.run;
+    f.$.process.run = (argv, init) => argv[2] === 'cancel'
+      ? okRun({ jobId: job.id, status: 'interrupt_unconfirmed', confirmation: 'unconfirmed' }) : run(argv, init);
+    await f.invoke('turn.complete', { agentId: state.agentId, turnId: state.turnId, isAborted: true, answer: '' }, async e => e);
+  }
+  assert.equal(f.capture.processes.filter(p => p.request.argv[2] === 'result' && p.request.argv.includes('--report')).length, 1);
+  assert.equal(f.jobs()[0].reportEmittedAt, undefined);
+  assertClaimableOnce(f, job.id);
+});
+
+test('ordinary tool calls skip repeated scans of sixteen non-room bindings and notice a new admission', async () => {
+  const f = quietTaskHost();
+  f.setStore(Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`native:v2:native-session:idle-${i}`, {
+    type: AGENT_TYPE, session: 'native-session', agentId: 'idle-' + i, v: 2, status: 'running',
+  }])));
+  const get = f.$.store.get;
+  let reads = 0;
+  f.$.store.get = async key => { if (key.startsWith('native:v2:')) reads++; return get(key); };
+  await wakePass(f);
+  reads = 0;
+  await wakePass(f);
+  assert.equal(reads, 0);
+  assert.equal(f.capture.processes.length, 0);
+  assert.equal((await f.turn('DUET: --roundtable rt-a-b --persona critic\nJoin.', 1)).status, 'completed');
+  const polls = () => f.capture.processes.filter(p => p.request.argv[2] === 'forum').length;
+  await wakePass(f);
+  assert.equal(polls(), 1);
+  f.reload();
+  const now = await f.$.clock.now();
+  f.$.clock.now = async () => now + 6000;
+  await wakePass(f);
+  assert.equal(polls(), 2);
+});
+
+test('a quiet task uses the verified exact job once for progress', async () => {
+  const f = quietTaskHost();
+  assert.equal((await f.turn('Silent assignment.', 1)).status, 'completed');
+  assert.deepEqual(f.capture.processes.filter(p => p.request.argv[2] === 'status').map(p => p.request.argv[3]), ['--all', 'task-quiet-1']);
+  assert.match(f.capture.notices[0].message.content[0].text, /started · job task-quiet-1/);
+});
+
+test('a rejected fork leaves relative cwd rooted at the host across reload', async () => {
+  for (const nested of [false, true]) {
+    const f = quietTaskHost(), src = `${f.root}/repo/src`;
+    fs.mkdirSync(nested ? src + '/src' : src, { recursive: true });
+    const spawn = f.$.process.spawn;
+    stubSpawn(f, async () => ({ exit: { code: 1 }, chunks: [{ stream: 'stdout',
+      text: JSON.stringify({ status: 'error', summary: 'Missing transcript. Retry with --source <path-to-claude-jsonl>.' }) }] }));
+    const rejected = await f.turn('DUET: --cwd src --fork\nTry the fork.', 1);
+    assert.match(rejected.summary, /without --fork/);
+    f.reload();
+    f.$.session.cwd = async () => src;
+    f.$.process.spawn = spawn;
+    const retry = await f.turn('DUET: --cwd src\nRetry.', 2);
+    assert.equal(retry.status, 'completed', retry.summary);
+    assert.deepEqual(f.capture.processes.filter(p => p.kind === 'spawn').map(p => p.request.cwd), [src, src]);
+  }
+});
+
+test('aborting admitted briefs releases capacity immediately and retains prior threads and newer turns', async () => {
+  const f = quietTaskHost(), ids = Array.from({ length: 8 }, (_, i) => 'idle-' + i);
+  const start = (agentId, turnId, text) => f.invoke('turn.start', { agentId, turnId, text }, async e => e);
+  const abort = (agentId, turnId) => f.invoke('turn.complete', { agentId, turnId, isAborted: true, answer: '' }, async e => e);
+  for (const id of ids) {
+    await f.invoke('agent.spawn', { subagentType: AGENT_TYPE, tool_use_id: id }, async () => ({ agentId: id }));
+    await start(id, id, 'x'.repeat(65000));
+  }
+  assert.equal(Object.values(f.readStore()).filter(s => s.incoming).length, 8);
+  for (const id of ids) await abort(id, id);
+  assert.equal(f.capture.processes.length, 0);
+  assert.equal(Object.keys(f.readStore()).filter(k => k.startsWith('native:v2:')).length, 0);
+  assert.equal((await f.turn('y'.repeat(12000), 1)).status, 'completed');
+  const key = 'native:v2:native-session:native-agent', prior = f.readStore()[key];
+  await start('native-agent', 'unstarted', 'Stop here.');
+  await abort('native-agent', 'unstarted');
+  const retained = f.readStore()[key];
+  assert.equal(retained.incoming, undefined);
+  assert.deepEqual([retained.threadId, retained.turnId, retained.answer], [prior.threadId, prior.turnId, prior.answer]);
+  await start('native-agent', 'newer', 'Keep me.');
+  await abort('native-agent', 'unstarted');
+  assert.equal(f.readStore()[key].incoming.text, 'Keep me.');
+  const now = await f.$.clock.now();
+  f.$.clock.now = async () => now + 8 * 86400000;
+  f.reload();
+  assert.equal((await f.turn('z'.repeat(12000), 1, false, { agentId: 'next' })).status, 'completed');
+  assert.equal(f.readStore()[key].incoming.text, 'Keep me.');
+});
+
+test('fresh recycled ids keep repeated SubagentStart instructions and discard late predecessor context in either order', async () => {
+  for (const early of [false, true]) for (const reload of [false, true]) {
+    const f = quietTaskHost(), reviewer = 'fugato:codex-reviewer';
+    const context = (type, text) => f.invoke('classic.SubagentStart', {
+      session_id: 'native-session', agent_id: 'native-agent', agent_type: type,
+    }, async () => ({ additionalContext: [text] }));
+    const required = 'Verify rollback.';
+    await f.turn('Implement.', 1, false, { afterSpawn: () => context(AGENT_TYPE, required) });
+    await context(AGENT_TYPE, 'Old private guidance.');
+    let release;
+    const held = f.invoke('classic.SubagentStart', { session_id: 'native-session', agent_id: 'native-agent', agent_type: AGENT_TYPE },
+      () => new Promise(resolve => { release = resolve; }));
+    if (reload) f.reload();
+    if (early) await context(reviewer, required);
+    const report = await f.turn('Review.', 1, false, { agentType: reviewer, afterSpawn: async () => {
+      if (!early) await context(reviewer, required);
+      release({ additionalContext: ['Previous result arrived late.'] });
+      await held;
+    } });
+    assert.equal(report.status, 'completed');
+    const tasks = f.capture.processes.filter(p => p.kind === 'spawn');
+    assert.equal(tasks.length, 2);
+    assert.ok(tasks[1].request.argv.includes('--fresh'));
+    assert.match(tasks[1].request.input, /Codex reviewer role:/);
+    assert.equal(tasks[1].request.input.split(required).length, 2);
+    assert.ok(!tasks[1].request.input.includes('Old private guidance.'));
+    assert.ok(!tasks[1].request.input.includes('Previous result arrived late.'));
+  }
+});
+
 test('running Codex workers refuse role headers before steering or queuing a delivery', async () => {
   const f = fixture('unused', 'steering-roles', { hostOnly: true, memoryStore: true });
   const agent = { id: 'native-agent', name: 'steering-roles', type: AGENT_TYPE, status: 'running' };
@@ -1748,6 +2237,123 @@ const permissionRequest = (toolCallId, content = 'replacement') => ({ method: 's
   toolCall: { toolCallId, name: 'edit_file', kind: 'edit', rawInput: { Path: 'report  file.txt', Replacement: content } },
   options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }]
 } });
+const literalGrant = 'Allow "npm run test:sk-demo" for this job';
+function grantRequest() {
+  const request = permissionRequest('grant'), rawInput = { CommandLine: 'npm run test:sk-demo' };
+  request.params.toolCall = { toolCallId: 'grant', name: 'run_command', kind: 'execute', rawInput, args: rawInput };
+  return request;
+}
+
+// A running host keeps the loaded JS modules while the installation behind
+// $.plugin.root can change. Exercise both actual trees, including their parsers.
+test('native 1.12.1 and current adapter/CLI pairings deliver each report once', async t => {
+  const archive = spawnSync('git', ['archive', '--format=tar', 'a6ac07a', 'plugins/codex'],
+    { cwd: path.resolve(plugin, '../..'), maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(archive.status, 0, archive.stderr?.toString());
+  const extracted = spawnSync('tar', ['-xf', '-', '-C', cacheRoot], { input: archive.stdout });
+  assert.equal(extracted.status, 0, extracted.stderr?.toString());
+  const previous = path.join(cacheRoot, 'plugins/codex');
+  const oldAdapter = await import(pathToFileURL(path.join(previous, 'hooks/register.mjs')));
+  const sessionId = 'native-session';
+  for (const [adapter, installed] of [[oldAdapter.register, plugin], [register, previous]]) {
+    const { claimUnreported: claim } = await import(pathToFileURL(path.join(installed, 'scripts/lib/report-delivery.mjs')));
+    let probes = 0;
+    for (const verb of ['task', 'answer', 'wait', 'result', 'stop']) await t.test(
+      `1.12.1 ${installed === plugin ? 'adapter' : 'CLI'} · ${verb}`, async () => {
+        const f = fixture(verb === 'stop' ? 'interruptible-slow-task' : ['wait', 'result'].includes(verb) ? 'w5-parent' : 'review-ok');
+        f.$.plugin.root = installed;
+        f.reload(false, adapter);
+        const spawnVerbs = () => f.capture.processes.filter(p => p.kind === 'spawn').map(p => p.request.argv[2]);
+        let report;
+        if (verb === 'answer') {
+          const acp = installFakeAntigravity(`${f.root}/acp`, { serverRequests: [grantRequest()] });
+          f.env.FUGATO_ANTIGRAVITY_BIN = acp.binary;
+          const asked = await f.turn('Run the test.', 1, false, { agentType: geminiType });
+          assert.equal(asked.status, 'needs_answer', asked.summary);
+          assert.deepEqual(asked.question.options, ['Allow once', literalGrant, 'Deny']);
+          assert.ok(asked.next.includes(literalGrant));
+          assert.equal(f.jobs()[0].reportEmittedAt, undefined);
+          const inbox = geminiInbox(f);
+          assert.deepEqual(await inbox.send(answerTo(asked.question.id, asked.question.options[1])), { isDelivered: true });
+          report = await inbox.receive(2);
+          assert.equal(report.status, 'completed', JSON.stringify(report));
+          assert.deepEqual(acp.state().serverResponses.map(r => r.result.outcome.optionId), ['allow']);
+          assert.equal(f.capture.processes.filter(p => p.request.argv[2] === 'result').length, 1);
+        } else if (verb === 'wait' || verb === 'result') {
+          const asked = await f.turn('Ask about scope.', 1);
+          assert.equal(asked.status, 'needs_answer', asked.summary);
+          const job = f.jobs()[0];
+          // Resolve the slot externally, without attaching another waiter.
+          const answer = spawnSync(process.execPath, [installed + '/scripts/codex-companion.mjs', 'answer', job.id,
+            '--question', asked.question.id, '--owner', job.ownerId, '--json', '--session', sessionId, '--cwd', job.workspaceRoot],
+          { input: 'Small', env: f.env, encoding: 'utf8' });
+          assert.equal(answer.status, 0, answer.stderr || answer.stdout);
+          await until(() => f.jobs()[0].status === 'completed');
+          assert.equal(f.jobs()[0].reportEmittedAt, undefined);
+          if (verb === 'wait') {
+            // Recover an intent whose response was lost, without a second task.
+            const store = f.readStore(), binding = store['native:v2:native-session:native-agent'];
+            delete binding.answeredTurn; delete binding.answer;
+            f.setStore(store);
+            const turn = { agentId: 'native-agent', turnId: 'turn-1' };
+            const { answer } = await f.invoke('turn.step', { ...turn, index: 0 }, async function* () { assert.fail('Unexpected model'); });
+            await f.invoke('turn.complete', { ...turn, answer, isAborted: false }, async e => ({ text: e.answer }));
+            report = JSON.parse(answer);
+          } else report = await f.turn('Late answer', 2);
+        } else {
+          if (verb === 'stop') f.stopOnWait();
+          report = await f.turn('Run this assignment.', 1, verb === 'stop');
+        }
+        assert.equal(report.status, verb === 'stop' ? 'interrupted' : 'completed', JSON.stringify(report));
+        assert.deepEqual(spawnVerbs(), ['task', ...(['answer', 'wait', 'result'].includes(verb) ? [verb] : [])]);
+        const jobs = f.jobs();
+        assert.equal(jobs.length, 1);
+        assert.equal(jobs[0].id, report.jobId);
+        assert.ok(Number.isFinite(Date.parse(jobs[0].reportEmittedAt)), 'A terminal report must be acknowledged');
+        const calls = f.capture.processes.map(p => p.request.argv);
+        probes += calls.filter(argv => argv.includes('--native-capabilities')).length;
+        assert.equal(calls.some(argv => argv.includes('--native-inspect') || argv.includes('--native-defer-ack')), false);
+        assert.equal(calls.filter(argv => argv.includes('--mark-emitted')).length, Number(verb === 'stop'));
+        assert.deepEqual(claim({ sessionId }, f.env, Date.now() + 60000), []);
+      });
+    assert.equal(probes, installed === previous ? 1 : 0);
+  }
+  // One already-loaded adapter, with a warm cache, observes both replacements
+  // at the same path. Concurrent callers share the non-dispatching probe.
+  const f = fixture('unused', 'probe', { hostOnly: true });
+  const link = path.join(cacheRoot, 'installed');
+  f.$.plugin.root = link;
+  const state = { session: sessionId, cwd: f.root + '/repo' };
+  for (const installed of [plugin, previous, plugin]) {
+    fs.symlinkSync(installed, link + '-next', 'dir');
+    fs.renameSync(link + '-next', link);
+    const flags = { task: '--native-defer-ack', answer: '--native-defer-ack', wait: '--native-defer-ack', result: '--native-inspect' };
+    await Promise.all(Object.entries(flags).map(async ([verb, flag]) => {
+      const request = await command(f.$, state, [verb]);
+      assert.equal(request.argv.includes(flag), installed === plugin);
+    }));
+  }
+  assert.deepEqual(f.capture.processes.filter(p => p.request.argv.includes('--native-capabilities')).map(p => p.value.exitCode), [0, 0, 0]);
+  assert.equal(f.jobs().length, 0);
+});
+
+test('the Gemini job grant displayed on a native card is accepted verbatim, then redacted in history', async () => {
+  const f = fixture('review-ok', 'gemini-literal');
+  const acp = installFakeAntigravity(`${f.root}/acp`, { serverRequests: [grantRequest()] });
+  f.env.FUGATO_ANTIGRAVITY_BIN = acp.binary;
+  const asked = await f.turn('Run the test.', 1, false, { agentType: geminiType });
+  assert.equal(asked.status, 'needs_answer', asked.summary);
+  assert.deepEqual(asked.question.options, ['Allow once', literalGrant, 'Deny']);
+  assert.ok(asked.next.includes(literalGrant));
+  assert.ok((await renderCard(f, asked)).includes(literalGrant));
+  const inbox = geminiInbox(f);
+  await inbox.send(answerTo(asked.question.id, asked.question.options[1]));
+  const result = await inbox.receive(2);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.deepEqual(acp.state().serverResponses.map(r => r.result.outcome.optionId), ['allow']);
+  assert.match(f.jobs()[0].questionHistory.at(-1).options[1], /REDACTED/);
+  assert.doesNotMatch(JSON.stringify([f.jobs()[0].questionHistory, result]), /sk-demo/);
+});
 
 test('queued Gemini answers keep their question ID across a reload and a second permission request', async () => {
   const f = fixture('review-ok', 'gemini-two-questions');
@@ -2289,8 +2895,11 @@ test('real companion: question/answer stays on the job; abort interrupts fake Co
   assert.deepEqual([stale.status, stale.question.id, stale.question.text], ['needs_answer', current.id, current.text]);
   assert.equal(question.capture.processes.filter(p => p.request.argv[2] === 'answer').length, 0);
   assert.equal(question.codexState().serverRequestReplies.length, 1);
-  const answered = await question.turn('Small', 4);
+  const answered = await question.turn('Small', 4, false, {
+    beforeComplete: () => assert.equal(question.jobs()[0].reportEmittedAt, undefined),
+  });
   assert.deepEqual([answered.status, answered.jobId, question.codexState().nextTurnId], ['completed', asked.jobId, 2]);
+  assert.ok(question.jobs()[0].reportEmittedAt);
   question.save();
 
   // Deterministic hostOnly check for question store.set fault injection (pre-commit retry vs post-commit return).
@@ -3543,14 +4152,14 @@ const VOLATILE_MS_KEYS = new Set(['leaseRenewedAt', 'leaseExpiresAt', 'ownerAtta
 const VOLATILE_SEC_KEYS = new Set(['expiresInSec', 'leaseRemainingSec']);
 const VOLATILE_HASH_KEYS = new Set(['snapshotHash', 'renderedHash']);
 const CAPTURE_JOB_KEYS = [
-  'id', 'sessionId', 'dispatchSessionId', 'ownerId', 'retiredOwnerIds', 'threadId',
+  'id', 'workspaceRoot', 'sessionId', 'dispatchSessionId', 'ownerId', 'retiredOwnerIds', 'threadId',
   'agentName', 'status', 'dispatchNonce', 'sandbox', 'turnEnded', 'recovered',
   'errorMessage', 'interruptionConfirmed', 'interruptionReason', 'completedAt',
   'updatedAt', 'selectedModel', 'selectedEffort', 'pendingQuestion', 'recovery', 'result',
 ];
 const CAPTURE_REQUEST_KEYS = ['cwd', 'model', 'effort', 'backend', 'turnSandbox', 'sandbox', 'serviceTier', 'permissionPolicy'];
 const CAPTURE_QUESTION_KEYS = ['id', 'kind', 'text', 'options', 'answer'];
-const STATUS_JOB_CONTRACT_KEYS = ['id', 'sessionId', 'dispatchSessionId', 'ownerId', 'dispatchNonce', 'sandbox', 'agentName', 'request'];
+const STATUS_JOB_CONTRACT_KEYS = ['id', 'workspaceRoot', 'sessionId', 'dispatchSessionId', 'ownerId', 'dispatchNonce', 'sandbox', 'agentName', 'request'];
 
 function trimStatusJob(job) {
   if (!job || typeof job !== 'object') return job;

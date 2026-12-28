@@ -72,6 +72,10 @@ isolated allowed = (current − previously mirrored − revoked)
   and records `computer_use_mirrored_pending_apps` before writing the allowlist,
   then the final record, so an interrupted mirror never leaves a mirrored app
   looking explicit.
+- Task startup retries an interrupted mirror once. If a required removal
+  still fails, Fugato refuses the start and names the grant and file. Fix
+  the file permissions and start again. If only additions fail, Fugato warns
+  and starts with the existing grants.
 
 ### Ask
 

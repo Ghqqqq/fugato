@@ -9,7 +9,7 @@ import { resolveIsolatedCodexHome } from "./codex-home.mjs";
 import { cachedReasoningEfforts, readModelCache, readModelSnapshot } from "./models.mjs";
 import { BUILTIN_WORKER_DEFAULTS, MODE_NAMES } from "./ultra-codex-mode.mjs";
 import { BUDGET_NOTE, budgetLimit } from "./job-budget.mjs";
-import { PERSONAS, PERSONA_IDS } from "./roundtable-personas.mjs";
+import { codexSeatModel, PERSONAS, PERSONA_IDS } from "./roundtable-personas.mjs";
 import { backendForModel, BUILTIN_ROLES, HIGH_STAKES, ROLE_IDS, ROUTINE_ROLES, STRONG_ROLES } from "./roles.mjs";
 import { resolveAntigravityExecutable } from "./antigravity.mjs";
 
@@ -24,10 +24,18 @@ function scan(text) {
     if (header && !line.startsWith("[[")) { section = keyPath(header[1]); return { start, end: Math.min(offset, text.length), section, header: true }; }
     if (line.startsWith("[[")) {
       const array = /^\[\[([^\n]+)\]\]$/.exec(line);
+      if (!array) throw new Error("Malformed TOML array of tables.");
       section = ["unsupported-array-table"];
       return { start, end: Math.min(offset, text.length), section, arrayTable: array && keyPath(array[1]) };
     }
     const m = /^((?:"(?:\\.|[^"\\])*"|'[^']*'|[^="'])+)=([\s\S]*)$/.exec(line);
+    if (!m && line) {
+      // A missing '=' must not turn a named preference into an absent one.
+      // Keep malformed unrelated fields separate from the selected setting.
+      const token = /^(?:"(?:\\.|[^"\\])*"|'[^']*'|[\w-]+)/.exec(line);
+      if (!token) throw new Error("Malformed TOML statement.");
+      return { section, malformed: [...section, ...keyPath(token[0])] };
+    }
     return { start, end: Math.min(offset, text.length), section, keys: m ? [...section, ...keyPath(m[1].trim())] : null, value: m?.[2], comments: comments.map(c => raw.slice(c.start, c.end)) };
   });
 }
@@ -35,11 +43,18 @@ export function readTomlField(text, keys) {
   return fieldIn(scan(text), keys);
 }
 function fieldIn(entries, keys) {
+  if (entries.some(e => e.malformed && (startsWithPath(keys, e.malformed) || startsWithPath(e.malformed, keys)))) {
+    throw new Error("Malformed selected TOML assignment.");
+  }
   if (entries.some(e => e.arrayTable && (startsWithPath(keys, e.arrayTable) || startsWithPath(e.arrayTable, keys)))) {
     throw new Error("Selected setting conflicts with a TOML array of tables; no configuration changed.");
   }
   const found = entries.filter(e => same(e.keys, keys));
   if (found.length > 1) throw new Error("Duplicate selected TOML setting; no configuration changed.");
+  if (entries.some(e => (e.header && startsWithPath(e.section, keys)) ||
+    (e.keys && e.keys.length > keys.length && startsWithPath(e.keys, keys)))) {
+    throw new Error("Selected setting conflicts with an existing TOML table; no configuration changed.");
+  }
   if (entries.some(e => e.keys && e.keys.length < keys.length && e.keys.every((k, i) => keys[i] === k))) throw new Error("Selected setting uses a closed inline table; convert it to ordinary TOML tables first.");
   return found.length ? valueOf(found[0].value) : undefined;
 }
@@ -51,9 +66,6 @@ export function setTomlField(text, keys, value) {
   if (found) {
     const relative = keys.slice(found.section.length).map(k => JSON.stringify(k)).join(".");
     return text.slice(0, found.start) + `${relative} = ${JSON.stringify(value)}${comment || "\n"}` + text.slice(found.end);
-  }
-  if (entries.some(e => (e.header && startsWithPath(e.section, keys)) || (e.keys && startsWithPath(e.keys, keys)))) {
-    throw new Error("Selected setting conflicts with an existing TOML table; no configuration changed.");
   }
   const section = keys.slice(0, -1), line = `${JSON.stringify(keys.at(-1))} = ${JSON.stringify(value)}\n`;
   if (!section.length) return line + text;
@@ -126,15 +138,12 @@ const duetConfig = env => { const root = path.join(resolveIsolatedCodexHome(env)
 // Context memory and admission limits are opt-in, shared by every workspace.
 export function contextSetup({ agentMemory = undefined, maxConcurrent = undefined, env = process.env, dryRun = false } = {}) {
   if (agentMemory !== undefined && !["on", "off"].includes(agentMemory)) throw new Error("--agent-memory must be on or off.");
-  const limit = value => value === "off" ? "off" : typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value
-    : typeof value === "string" && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
-  if (maxConcurrent !== undefined && limit(maxConcurrent) === null) throw new Error("--max-concurrent must be a positive integer or off.");
+  if (maxConcurrent !== undefined && concurrencyLimit(maxConcurrent) === null) throw new Error("--max-concurrent must be a positive integer or off.");
   const { root, file } = duetConfig(env), before = read(root, file);
-  let after = agentMemory === undefined ? before : setTomlField(before, ["agent_memory"], agentMemory);
-  if (maxConcurrent !== undefined) after = setTomlField(after, ["max_concurrent"], limit(maxConcurrent));
-  const memory = readTomlField(after, ["agent_memory"]) ?? "off", concurrent = readTomlField(after, ["max_concurrent"]) ?? "off";
-  if (!["on", "off"].includes(memory) || limit(concurrent) === null) throw new Error("Invalid saved context settings; repair with setup --agent-memory / --max-concurrent.");
-  return { file, agentMemory: memory, maxConcurrent: limit(concurrent), ...apply(root, [{ file, before, after }], dryRun) };
+  let after = agentMemory === undefined ? before : setSafetySetting(before, "agent_memory", agentMemory, file);
+  if (maxConcurrent !== undefined) after = setSafetySetting(after, "max_concurrent", concurrencyLimit(maxConcurrent), file);
+  const memory = safetySetting(after, "agent_memory", file) ?? "off", concurrent = safetySetting(after, "max_concurrent", file) ?? "off";
+  return { file, agentMemory: memory, maxConcurrent: concurrent, ...apply(root, [{ file, before, after }], dryRun) };
 }
 
 export const BROWSER_APPROVAL_MODES = ["never-ask", "ask"];
@@ -143,12 +152,7 @@ export const BROWSER_APPROVAL_MODES = ["never-ask", "ask"];
 export const BUILTIN_BROWSER_APPROVAL = "never-ask";
 export function browserApprovalPreference(env = process.env) {
   const { root, file } = duetConfig(env);
-  return savedBrowserApproval(read(root, file));
-}
-function savedBrowserApproval(text) {
-  const value = readTomlField(text, ["browser_approval"]) ?? BUILTIN_BROWSER_APPROVAL;
-  if (!BROWSER_APPROVAL_MODES.includes(value)) throw new Error("Invalid saved browser_approval; repair it with setup --browser-approval.");
-  return value;
+  return safetySetting(read(root, file), "browser_approval", file) ?? BUILTIN_BROWSER_APPROVAL;
 }
 // The browser runtime reads only browser/config.toml, so the preference is
 // mirrored there before each task. A missing key means "ask"; the built-in
@@ -188,7 +192,7 @@ function updateBrowserFiles({ home, file, preference, approval, remember, allow,
   const before = read(home, file), preferenceBefore = read(home, preference.file);
   let after = before;
   if (reconcile) {
-    const saved = savedBrowserApproval(preferenceBefore);
+    const saved = safetySetting(preferenceBefore, "browser_approval", preference.file) ?? BUILTIN_BROWSER_APPROVAL;
     const current = readTomlField(before, ["approval_mode"]);
     if (current === undefined || current === "never_ask") approval = saved;
     remember = false;
@@ -198,7 +202,7 @@ function updateBrowserFiles({ home, file, preference, approval, remember, allow,
     after = setTomlField(after, ["approval_mode"], approval === "never-ask" ? "never_ask" : undefined);
     // Remember an explicit choice so the next task does not reapply the built-in
     // default; applying that default itself leaves the preference file alone.
-    if (remember) preferenceAfter = setTomlField(preferenceBefore, ["browser_approval"], approval);
+    if (remember) preferenceAfter = setSafetySetting(preferenceBefore, "browser_approval", approval, preference.file);
   }
   let allowed = origins(before, "allowed"), denied = origins(before, "denied");
   for (const origin of allow) { if (!allowed.some(v => matches(v, origin))) allowed.push(origin); denied = denied.filter(v => !matches(v, origin)); }
@@ -219,8 +223,8 @@ function updateBrowserFiles({ home, file, preference, approval, remember, allow,
   }
   const safeList = values => values.flatMap(v => { try { return [normalizeBrowserOrigin(v)]; } catch { return []; } });
   const approvalMode = readTomlField(after, ["approval_mode"]);
-  const saved = readTomlField(preferenceAfter, ["browser_approval"]);
-  return { file, approval: approvalMode === "never_ask" ? "never-ask" : approvalMode === undefined ? "ask" : "custom", preference: BROWSER_APPROVAL_MODES.includes(saved) ? saved : BUILTIN_BROWSER_APPROVAL, allowed: safeList(allowed), denied: safeList(denied), unsupportedEntries: allowed.length + denied.length - safeList(allowed).length - safeList(denied).length, ...apply(home, edits, dryRun, { heldLocks }) };
+  const saved = safetySetting(preferenceAfter, "browser_approval", preference.file);
+  return { file, approval: approvalMode === "never_ask" ? "never-ask" : approvalMode === undefined ? "ask" : "custom", preference: saved ?? BUILTIN_BROWSER_APPROVAL, allowed: safeList(allowed), denied: safeList(denied), unsupportedEntries: allowed.length + denied.length - safeList(allowed).length - safeList(denied).length, ...apply(home, edits, dryRun, { heldLocks }) };
 }
 
 // Computer Use app approvals. node_repl (the MCP server hosting Codex's
@@ -263,9 +267,7 @@ export function readCodexAppComputerUseApprovals(env = process.env) {
 }
 export function computerUseApprovalPreference(env = process.env) {
   const { root, file } = duetConfig(env);
-  const value = readTomlField(read(root, file), [CU_PREFERENCE]) ?? BUILTIN_COMPUTER_USE_APPROVAL;
-  if (!COMPUTER_USE_APPROVAL_MODES.includes(value)) throw new Error("Invalid saved computer_use_approval; repair it with setup --computer-use-approval.");
-  return value;
+  return safetySetting(read(root, file), CU_PREFERENCE, file) ?? BUILTIN_COMPUTER_USE_APPROVAL;
 }
 // Hold both writers' locks before changing either file. The write-ahead record
 // keeps old provenance until removals commit, and adds new provenance before
@@ -276,8 +278,10 @@ function applyComputerUseMirror(home, allowlist, preference, pending, dryRun, pl
   const result = { changedFiles: changed.map(e => e.file), backups, dryRun };
   if (dryRun || !changed.length) return result;
   const releases = [], contents = new Map(edits.map(e => [e.file, e.before]));
+  let target;
   const write = (file, after) => {
     if (contents.get(file) === after) return;
+    target = file;
     if (read(home, file) !== contents.get(file)) throw new Error("Configuration changed concurrently; retry setup.");
     const temp = `${file}.${randomUUID()}.tmp`;
     try {
@@ -296,16 +300,19 @@ function applyComputerUseMirror(home, allowlist, preference, pending, dryRun, pl
   };
   try {
     for (const edit of [preference, allowlist]) {
+      target = edit.file;
       safeFile(home, edit.file);
       fs.mkdirSync(path.dirname(edit.file), { recursive: true, mode: 0o700 });
       safeFile(home, `${edit.file}.duet-lock`);
       releases.push(acquireConfigLock(edit.file));
     }
     for (const edit of edits) {
+      target = edit.file;
       if (read(home, edit.file) !== edit.before) throw new Error("Configuration changed concurrently; retry setup.");
     }
     // Back up originals once, never the intermediate provenance record.
     for (const edit of edits.filter(e => e.before !== e.after || (e === preference && pending !== e.before))) {
+      target = edit.file;
       if (!fs.existsSync(edit.file)) continue;
       const backup = `${edit.file}.backup-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}`;
       fs.writeFileSync(backup, edit.before, { flag: "wx", mode: 0o600 }); backups.push(backup);
@@ -314,6 +321,13 @@ function applyComputerUseMirror(home, allowlist, preference, pending, dryRun, pl
     write(allowlist.file, allowlist.after);
     write(preference.file, preference.after);
     return result;
+  } catch (error) {
+    if (allowlist.removals.length && contents.get(allowlist.file) !== allowlist.after) {
+      throw Object.assign(new Error(`Computer Use could not remove the grant for ${allowlist.removals.join(", ")}. Could not update ${target}. Fix the file's permissions and start again.`, { cause: error }), { code: error.code });
+    }
+    // The old grants are still authorized, or the removal already committed.
+    // A missing addition can only make the current worker less privileged.
+    throw Object.assign(error, { computerUseWarning: true });
   } finally { for (const release of releases.reverse()) release(); }
 }
 // One idempotent pass: the isolated `[apps] allowed` list becomes
@@ -327,14 +341,13 @@ export function computerUseSetup({ allow = [], revoke = [], approval, env = proc
   if (allow.some(a => revoke.includes(a))) throw new Error("Do not allow and revoke the same Computer Use app together.");
   const home = resolveIsolatedCodexHome(env), file = computerUseFile(home), before = read(home, file);
   const preference = duetConfig(env), preferenceBefore = read(home, preference.file);
-  let preferenceAfter = approval === undefined ? preferenceBefore : setTomlField(preferenceBefore, [CU_PREFERENCE], approval);
-  const mode = readTomlField(preferenceAfter, [CU_PREFERENCE]) ?? BUILTIN_COMPUTER_USE_APPROVAL;
-  if (!COMPUTER_USE_APPROVAL_MODES.includes(mode)) throw new Error("Invalid saved computer_use_approval; repair it with setup --computer-use-approval.");
-  const completedMirrors = validApps(appList(preferenceBefore, [CU_MIRRORED], CU_MIRRORED));
-  const pendingMirrors = validApps(appList(preferenceBefore, [CU_PENDING], CU_PENDING));
+  let preferenceAfter = approval === undefined ? preferenceBefore : setSafetySetting(preferenceBefore, CU_PREFERENCE, approval, preference.file);
+  const mode = safetySetting(preferenceAfter, CU_PREFERENCE, preference.file) ?? BUILTIN_COMPUTER_USE_APPROVAL;
+  const completedMirrors = safetySetting(preferenceBefore, CU_MIRRORED, preference.file) ?? [];
+  const pendingMirrors = safetySetting(preferenceBefore, CU_PENDING, preference.file) ?? [];
   const previouslyMirrored = [...new Set([...completedMirrors, ...pendingMirrors])];
-  let revoked = validApps(appList(preferenceBefore, [CU_REVOKED], "computer_use_revoked_apps"));
-  revoked = [...new Set([...revoked.filter(a => !allow.includes(a)), ...revoke])];
+  const previousRevoked = safetySetting(preferenceBefore, CU_REVOKED, preference.file) ?? [];
+  const revoked = [...new Set([...previousRevoked.filter(a => !allow.includes(a)), ...revoke])];
   const source = readCodexAppComputerUseApprovals(env);
   const mirrored = mode === "mirror" ? source.allowed.filter(a => !revoked.includes(a)) : [];
   const current = appList(before, ["apps", "allowed"], "Isolated Computer Use approvals");
@@ -346,7 +359,7 @@ export function computerUseSetup({ allow = [], revoke = [], approval, env = proc
   const mirroredRecord = mirrored.filter(a => !kept.includes(a) && !allow.includes(a));
   if (!same(mirroredRecord, completedMirrors)) preferenceAfter = setTomlField(preferenceAfter, [CU_MIRRORED], mirroredRecord.length ? mirroredRecord : undefined);
   preferenceAfter = setTomlField(preferenceAfter, [CU_PENDING], undefined);
-  if (!same(revoked, validApps(appList(preferenceBefore, [CU_REVOKED], "computer_use_revoked_apps")))) preferenceAfter = setTomlField(preferenceAfter, [CU_REVOKED], revoked.length ? revoked : undefined);
+  if (!same(revoked, previousRevoked)) preferenceAfter = setTomlField(preferenceAfter, [CU_REVOKED], revoked.length ? revoked : undefined);
   let pendingPreference = preferenceAfter;
   if (before !== after) {
     // Explicit allow is durable consent even if completing the write fails;
@@ -356,7 +369,8 @@ export function computerUseSetup({ allow = [], revoke = [], approval, env = proc
     pendingPreference = setTomlField(pendingPreference, [CU_MIRRORED], retained.length ? retained : undefined);
     pendingPreference = setTomlField(pendingPreference, [CU_PENDING], pending.length ? pending : undefined);
   }
-  const result = applyComputerUseMirror(home, { file, before, after }, { file: preference.file, before: preferenceBefore, after: preferenceAfter }, pendingPreference, dryRun, platform);
+  const removals = current.filter(app => !allowed.includes(app));
+  const result = applyComputerUseMirror(home, { file, before, after, removals }, { file: preference.file, before: preferenceBefore, after: preferenceAfter }, pendingPreference, dryRun, platform);
   return {
     file, preference: mode,
     allowed: validApps(allowed).map(app => ({ app, source: mirroredRecord.includes(app) ? "mirrored" : "explicit" })),
@@ -401,9 +415,8 @@ export function projectDocsSetup({ mode, env = process.env, dryRun = false } = {
   if (mode !== undefined && !PROJECT_DOC_MODES.includes(mode)) throw new Error("--project-docs must be claude-md or agents-only.");
   const home = resolveIsolatedCodexHome(env), file = path.join(home, "config.toml"), before = read(home, file);
   const preference = duetConfig(env), preferenceBefore = read(preference.root, preference.file);
-  const preferenceAfter = mode === undefined ? preferenceBefore : setTomlField(preferenceBefore, ["project_docs"], mode);
-  const projectDocs = readTomlField(preferenceAfter, ["project_docs"]) ?? BUILTIN_PROJECT_DOCS;
-  if (!PROJECT_DOC_MODES.includes(projectDocs)) throw new Error("Invalid saved project_docs; repair it with setup --project-docs.");
+  const preferenceAfter = mode === undefined ? preferenceBefore : setSafetySetting(preferenceBefore, "project_docs", mode, preference.file);
+  const projectDocs = safetySetting(preferenceAfter, "project_docs", preference.file) ?? BUILTIN_PROJECT_DOCS;
   const current = readTomlField(before, ["project_doc_fallback_filenames"]);
   if (current !== undefined && (!Array.isArray(current) || current.some(v => typeof v !== "string"))) throw new Error("project_doc_fallback_filenames must be a string array; no configuration changed.");
   // A hand-written list that already covers CLAUDE.md (or lists other names) is
@@ -424,13 +437,109 @@ export const SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-acces
 // Workers run like the user's own Codex app in full-access mode unless the user
 // lowers the default here or the parent narrows one call with --sandbox.
 export const BUILTIN_DEFAULT_SANDBOX = "danger-full-access";
+
+// These settings control access or remove limits when absent. Validate the
+// same fields for setup, task admission and doctor, separately from advisory
+// model preferences. Keep absence distinguishable from an explicit default.
+function concurrencyLimit(value) {
+  return value === "off" ? "off" : typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value
+    : typeof value === "string" && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+}
+const savedBudget = name => value => typeof value === "number" || typeof value === "string"
+  ? budgetLimit(value, name, { allowOff: true }) ?? "off" : null;
+const SAFETY_SETTINGS = {
+  default_sandbox: SANDBOX_MODES,
+  permission_mapping: ["off", "claude"],
+  browser_approval: BROWSER_APPROVAL_MODES,
+  [CU_PREFERENCE]: COMPUTER_USE_APPROVAL_MODES,
+  [CU_MIRRORED]: normalizeBundleIds,
+  [CU_PENDING]: normalizeBundleIds,
+  [CU_REVOKED]: normalizeBundleIds,
+  project_docs: PROJECT_DOC_MODES,
+  agent_memory: ["on", "off"],
+  max_concurrent: concurrencyLimit,
+  default_max_minutes: savedBudget("default-max-minutes"),
+  default_max_tokens: savedBudget("default-max-tokens")
+};
+function settingError(file, key, cause) {
+  // Include only fixed key names and the path, never values from the file.
+  return new Error(`Invalid saved ${key} in ${file}. Repair the setting and retry.`, { cause });
+}
+function setSafetySetting(text, key, value, file) {
+  try { return setTomlField(text, [key], value); }
+  catch (error) { throw settingError(file, key, error); }
+}
+function safetySetting(textOrEntries, key, file) {
+  try {
+    const value = fieldIn(typeof textOrEntries === "string" ? scan(textOrEntries) : textOrEntries, [key]);
+    if (value === undefined) return undefined;
+    const rule = SAFETY_SETTINGS[key];
+    const checked = Array.isArray(rule) ? (rule.includes(value) ? value : null) : rule(value);
+    if (checked !== null) return checked;
+  } catch (error) { throw settingError(file, key, error); }
+  throw settingError(file, key, undefined);
+}
+
+export function inspectSafetyPreferences(env = process.env) {
+  const { root, file } = duetConfig(env), values = {}, errors = {};
+  let text = "", entries;
+  try {
+    text = read(root, file);
+    entries = scan(text);
+  } catch (error) {
+    // With an incomplete string/table even statement boundaries are unknown.
+    // Report only known key names, without guessing a value from broken TOML.
+    const names = Object.keys(SAFETY_SETTINGS).filter(key => text.includes(key));
+    for (const key of names.length ? names : ["safety_settings"]) errors[key] = settingError(file, key, error);
+    return { values, errors };
+  }
+  for (const key of Object.keys(SAFETY_SETTINGS)) {
+    try { values[key] = safetySetting(entries, key, file); }
+    catch (error) { errors[key] = error; }
+  }
+  return { values, errors };
+}
+export function requireSafetyPreferences(env = process.env) {
+  const { values, errors } = inspectSafetyPreferences(env);
+  if (Object.keys(errors).length) throw new Error(Object.values(errors).map(error => error.message).join("\n"));
+  return values;
+}
+
+// Validate the isolated runtime files without running either mirror or
+// consulting the user's normal Computer Use home. Preserve custom browser
+// modes and unknown list entries, as long as their TOML shapes are valid.
+export function runtimeApprovalErrors(env = process.env) {
+  const home = resolveIsolatedCodexHome(env), errors = {};
+  for (const [directory, keys] of Object.entries({
+    browser: ["approval_mode", "origins.allowed", "origins.denied"],
+    "computer-use": ["apps.allowed", "apps.denied"]
+  })) {
+    const file = path.join(home, directory, "config.toml");
+    let entries;
+    try { entries = scan(read(home, file)); }
+    catch (error) {
+      errors[directory] = settingError(file, keys.join(", "), error);
+      continue;
+    }
+    for (const key of keys) {
+      try {
+        const value = fieldIn(entries, key.split("."));
+        if (value === undefined) continue;
+        const valid = key === "approval_mode" ? typeof value === "string" && value.trim()
+          : Array.isArray(value) && value.every(entry => typeof entry === "string");
+        if (!valid) errors[key] = settingError(file, key, undefined);
+      } catch (error) { errors[key] = settingError(file, key, error); }
+    }
+  }
+  return errors;
+}
+
 /** @param {{ mode?: string, env?: NodeJS.ProcessEnv, dryRun?: boolean }} [options] */
 export function defaultSandboxSetup({ mode, env = process.env, dryRun = false } = {}) {
   if (mode !== undefined && !SANDBOX_MODES.includes(mode)) throw new Error("--default-sandbox must be read-only, workspace-write, or danger-full-access.");
   const { root, file } = duetConfig(env), before = read(root, file);
-  const after = mode === undefined ? before : setTomlField(before, ["default_sandbox"], mode);
-  const defaultSandbox = readTomlField(after, ["default_sandbox"]) ?? BUILTIN_DEFAULT_SANDBOX;
-  if (!SANDBOX_MODES.includes(defaultSandbox)) throw new Error("Invalid saved default_sandbox; repair it with setup --default-sandbox.");
+  const after = mode === undefined ? before : setSafetySetting(before, "default_sandbox", mode, file);
+  const defaultSandbox = safetySetting(after, "default_sandbox", file) ?? BUILTIN_DEFAULT_SANDBOX;
   return { file, defaultSandbox, ...apply(root, [{ file, before, after }], dryRun) };
 }
 
@@ -439,10 +548,10 @@ export function budgetDefaultsSetup({ maxMinutes, maxTokens, env = process.env, 
   const { root, file } = duetConfig(env), before = read(root, file);
   let after = before;
   for (const [key, value, name] of [["default_max_minutes", maxMinutes, "default-max-minutes"], ["default_max_tokens", maxTokens, "default-max-tokens"]]) {
-    if (value !== undefined) after = setTomlField(after, [key], budgetLimit(value, name, { allowOff: true }) ?? "off");
+    if (value !== undefined) after = setSafetySetting(after, key, budgetLimit(value, name, { allowOff: true }) ?? "off", file);
   }
-  const defaultMaxMinutes = budgetLimit(readTomlField(after, ["default_max_minutes"]) ?? "off", "default-max-minutes", { allowOff: true }) ?? "off";
-  const defaultMaxTokens = budgetLimit(readTomlField(after, ["default_max_tokens"]) ?? "off", "default-max-tokens", { allowOff: true }) ?? "off";
+  const defaultMaxMinutes = safetySetting(after, "default_max_minutes", file) ?? "off";
+  const defaultMaxTokens = safetySetting(after, "default_max_tokens", file) ?? "off";
   return { defaultMaxMinutes, defaultMaxTokens, budgetNote: BUDGET_NOTE, ...apply(root, [{ file, before, after }], dryRun) };
 }
 
@@ -493,13 +602,13 @@ export function readPersonaModels(env = process.env, options = {}) {
 }
 
 function personaModelsSummary(text, env, warnings) {
-  const personas = savedPersonaModels(text, env, { warnings }), overrides = savedRoleOverrides(text, env), legacy = savedWorkerDefaults(text, env);
+  const personas = savedPersonaModels(text, env, { warnings }), { overrides, legacy } = savedRoleSettings(text, env);
   return Object.fromEntries(PERSONA_IDS.map(id => [id, Object.fromEntries(["model", "effort"].map(key => {
     const saved = personas[id]?.[key];
     if (saved !== undefined) return [key, { value: key === "model" ? normalizeRequestedModel(saved) : saved.trim().toLowerCase(), source: "saved" }];
     if (key === "effort") return [key, { value: PERSONAS[id].effort, source: "built-in" }];
     const role = PERSONAS[id].role, row = configuredRoleModel(role, overrides[role]?.model, legacy);
-    return [key, row.fallback ? { value: row.fallback.model, source: "fallback" } : { value: row.model, source: row.source }];
+    return [key, { value: codexSeatModel(role, row.model, row.backend), source: row.backend === "codex" ? row.source : "fallback" }];
   }))]));
 }
 
@@ -507,6 +616,21 @@ const GEMINI_EFFORTS = ["low", "medium", "high", "xhigh"];
 function geminiEffort(value) {
   const effort = typeof value === "string" ? value.trim().toLowerCase() : null;
   return GEMINI_EFFORTS.includes(effort) ? effort : null;
+}
+
+// @ cannot occur in a model slug or effort. A trailing @ marks a model alone.
+export function parseModelSetting(setting, catalog, snapshot) {
+  const boundary = setting.indexOf("@");
+  if (boundary >= 0) return { model: setting.slice(0, boundary), effort: setting.slice(boundary + 1) || undefined };
+  const colon = setting.lastIndexOf(":"), slug = setting.trim();
+  const exact = row => row.slug === slug;
+  if (colon < 0 || catalog?.models.some(exact) || (freshCatalog(cacheAge(snapshot)) && snapshot.models.some(exact))) {
+    return { model: setting, effort: undefined };
+  }
+  return {
+    model: setting.slice(0, colon), effort: setting.slice(colon + 1),
+    hint: " If the colon belongs to the model, use id=vendor:v1@ for the model alone or id=vendor:v1@high with an effort."
+  };
 }
 
 function modelMappingChanges(models, kind, env, warnings) {
@@ -521,17 +645,17 @@ function modelMappingChanges(models, kind, env, warnings) {
     if (seen.has(id)) throw new Error(`${flag} repeats ${id}; specify each ${kind} once.`);
     seen.add(id);
     if (setting === "default") return { id, model: undefined, effort: undefined };
-    const colon = setting.lastIndexOf(":"), model = colon < 0 ? setting : setting.slice(0, colon), effort = colon < 0 ? undefined : setting.slice(colon + 1);
-    if (!model || model.trim() === "default" || effort === "" || effort === "default") throw new Error(`${flag} needs id=model[:effort], or id=default to reset both values.`);
+    const { model, effort, hint = "" } = parseModelSetting(setting, catalog, snapshot);
+    if (!model || model.trim() === "default" || effort === "" || effort === "default") throw new Error(`${flag} needs id=model[:effort], or id=default to reset both values.${hint}`);
     if (kind === "role" && model.trim() === "claude") {
-      if (effort !== undefined) throw new Error(`${flag} claude rows inherit the Claude model and do not accept an effort.`);
+      if (effort !== undefined) throw new Error(`${flag} claude rows inherit the Claude model and do not accept an effort.${hint}`);
       return { id, model: "claude", effort: undefined };
     }
     if (backendForModel(model) === "antigravity") {
       const checkedModel = workerPreference("defaultModel", model, env);
       if (!checkedModel) throw new Error(`${flag} requires a valid Gemini model name.`);
       const checkedEffort = effort === undefined ? undefined : geminiEffort(effort);
-      if (checkedEffort === null) throw new Error(`${flag} Gemini effort must be ${GEMINI_EFFORTS.join(", ")}.`);
+      if (checkedEffort === null) throw new Error(`${flag} Gemini effort must be ${GEMINI_EFFORTS.join(", ")}.${hint}`);
       warnings.push(`Warning: model ${checkedModel} could not be checked against a cached Antigravity catalog.`);
       return { id, model: checkedModel, effort: checkedEffort };
     }
@@ -546,7 +670,7 @@ function modelMappingChanges(models, kind, env, warnings) {
       }
       return { id, model: checkedModel, effort };
     }
-    catch (error) { throw new Error(error.message.replaceAll("--default-model", flag).replaceAll("--default-effort", `${flag} effort`)); }
+    catch (error) { throw new Error(error.message.replaceAll("--default-model", flag).replaceAll("--default-effort", `${flag} effort`) + hint); }
   });
 }
 
@@ -570,9 +694,8 @@ export function personaModelsSetup({ models = [], env = process.env, dryRun = fa
 export function permissionMappingSetup({ mode, env = process.env, dryRun = false } = {}) {
   if (mode !== undefined && !["off", "claude"].includes(mode)) throw new Error("--permission-mapping must be claude or off.");
   const { root, file } = duetConfig(env), before = read(root, file);
-  const after = mode === undefined ? before : setTomlField(before, ["permission_mapping"], mode);
-  const permissionMapping = readTomlField(after, ["permission_mapping"]) ?? "off";
-  if (!["off", "claude"].includes(permissionMapping)) throw new Error("Invalid saved permission_mapping; repair it with setup --permission-mapping.");
+  const after = mode === undefined ? before : setSafetySetting(before, "permission_mapping", mode, file);
+  const permissionMapping = safetySetting(after, "permission_mapping", file) ?? "off";
   return { file, permissionMapping, ...apply(root, [{ file, before, after }], dryRun) };
 }
 
@@ -630,7 +753,7 @@ function nativeAvailability(available, env = process.env, observedAt = Date.now(
 
 export const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export function isSupportedReasoningEffort(effort, env = process.env) {
-  return VALID_REASONING_EFFORTS.has(effort) || cachedReasoningEfforts(env).has(effort);
+  return workerPreference("defaultEffort", effort, env) !== null;
 }
 const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
 export function normalizeRequestedModel(model) {
@@ -639,17 +762,19 @@ export function normalizeRequestedModel(model) {
   return normalized ? MODEL_ALIASES.get(normalized.toLowerCase()) ?? normalized : null;
 }
 const WORKER_DEFAULTS = { defaultModel: BUILTIN_WORKER_DEFAULTS.model, defaultEffort: BUILTIN_WORKER_DEFAULTS.effort, ultraRoutineModel: BUILTIN_WORKER_DEFAULTS.routineModel };
-function workerPreference(key, value, env) {
+function workerPreference(key, value, env, cache = {}) {
   if (typeof value !== "string") return null;
-  if (key === "defaultEffort") return isSupportedReasoningEffort(value, env) ? value : null;
+  if (key === "defaultEffort") {
+    return VALID_REASONING_EFFORTS.has(value) || (cache.efforts ??= cachedReasoningEfforts(env)).has(value) ? value : null;
+  }
   const model = normalizeRequestedModel(value);
   return model && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(model) ? model : null;
 }
-function savedWorkerDefaults(text, env) {
+function savedWorkerDefaults(text, env, cache = {}) {
   return Object.fromEntries(Object.entries(WORKER_DEFAULTS).map(([key, builtin]) => {
     let value;
-    try { value = workerPreference(key, readTomlField(text, [key]), env); } catch { /* use the built-in */ }
-    if (key === "defaultModel" && backendForModel(value) !== "codex") value = null;
+    try { value = workerPreference(key, readTomlField(text, [key]), env, cache); } catch { /* use the built-in */ }
+    if (key !== "defaultEffort" && backendForModel(value) !== "codex") value = null;
     return [key, { value: value ?? builtin, source: value == null ? "built-in" : "saved" }];
   }));
 }
@@ -673,14 +798,14 @@ function advisoryConfigText(env) {
   } catch { return ""; }
 }
 
-function savedRoleOverrides(text, env) {
+function savedRoleOverrides(text, env, cache = {}) {
   const entries = advisoryEntries(text), overrides = {};
   if (!entries) return overrides;
   for (const id of ROLE_IDS) {
     const savedModel = workerPreference("defaultModel", advisoryField(entries, ["roles", id, "model"]), env);
     const model = savedModel === "default" ? null : savedModel;
     const value = advisoryField(entries, ["roles", id, "effort"]);
-    const effort = model === "claude" ? null : backendForModel(model ?? BUILTIN_ROLES[id].model) === "antigravity" ? geminiEffort(value) : workerPreference("defaultEffort", value, env);
+    const effort = model === "claude" ? null : backendForModel(model ?? BUILTIN_ROLES[id].model) === "antigravity" ? geminiEffort(value) : workerPreference("defaultEffort", value, env, cache);
     if (model) overrides[id] = { model };
     if (effort && effort !== "default") (overrides[id] ??= {}).effort = effort;
   }
@@ -701,8 +826,13 @@ function configuredRoleModel(id, savedModel, legacy) {
   return { model, backend, source, ...(backend === "antigravity" ? { fallback: builtin.fallback ?? builtin } : {}) };
 }
 
-function roleTableFromConfig(text, env, cwd) {
-  const overrides = savedRoleOverrides(text, env), legacy = savedWorkerDefaults(text, env);
+// Share a lazy catalog lookup across role overrides and defaults for this calculation only.
+function savedRoleSettings(text, env) {
+  const cache = {};
+  return { overrides: savedRoleOverrides(text, env, cache), legacy: savedWorkerDefaults(text, env, cache) };
+}
+
+function roleTableFromConfig(text, env, cwd, { overrides, legacy } = savedRoleSettings(text, env)) {
   const executable = resolveAntigravityExecutable(cwd, env);
   const roles = ROLE_IDS.map(id => {
     const saved = overrides[id], row = configuredRoleModel(id, saved?.model, legacy);
@@ -743,8 +873,8 @@ function checkedWorkerPreference(key, value, env, warnings, catalog = readModelC
   const snapshotFresh = freshCatalog(cacheAge(snapshot));
   const normalized = value === "default" ? undefined : workerPreference(key, value, env);
   const flag = key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
-  if (key === "defaultModel" && backendForModel(normalized) !== "codex") {
-    throw new Error("--default-model selects a Codex model. Assign Gemini models with --role-model or --persona-model.");
+  if (key !== "defaultEffort" && backendForModel(normalized) !== "codex") {
+    throw new Error(`--${flag} selects a Codex model. Assign Gemini models with --role-model or --persona-model. Use --role-model id=claude for Claude.`);
   }
   if (normalized === null) {
     throw new Error(key === "defaultEffort"
@@ -764,15 +894,16 @@ function checkedWorkerPreference(key, value, env, warnings, catalog = readModelC
   }
   return normalized;
 }
-/** @param {{ defaultModel?: string, defaultEffort?: string, ultraRoutineModel?: string, env?: NodeJS.ProcessEnv, dryRun?: boolean }} [options] */
-export function workerDefaultsSetup({ defaultModel, defaultEffort, ultraRoutineModel, env = process.env, dryRun = false } = {}) {
+/** @param {{ defaultModel?: string, defaultEffort?: string, ultraRoutineModel?: string, env?: NodeJS.ProcessEnv, cwd?: string, dryRun?: boolean }} [options] */
+export function workerDefaultsSetup({ defaultModel, defaultEffort, ultraRoutineModel, env = process.env, cwd = process.cwd(), dryRun = false } = {}) {
   const warnings = [], catalog = readModelCache(env), snapshot = readModelSnapshot(env);
   const changes = Object.entries({ defaultModel, defaultEffort, ultraRoutineModel }).filter(([, value]) => value !== undefined)
     .map(([key, value]) => [key, checkedWorkerPreference(key, value, env, warnings, catalog, snapshot)]);
   if (!changes.length) return workerDefaultsSummary(env);
   const { root, file } = duetConfig(env), before = read(root, file);
   const after = changes.reduce((text, [key, value]) => setTomlField(text, [key], value), before);
-  return { file, ...savedWorkerDefaults(after, env), warnings, ...apply(root, [{ file, before, after }], dryRun) };
+  const settings = savedRoleSettings(after, env);
+  return { file, ...settings.legacy, table: roleTableFromConfig(after, env, cwd, settings), warnings, ...apply(root, [{ file, before, after }], dryRun) };
 }
 
 export function transportSetup({ mode = "status", env = process.env, dryRun = false } = {}) {

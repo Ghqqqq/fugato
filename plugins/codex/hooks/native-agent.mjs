@@ -1,9 +1,9 @@
 // Native adapter for the early-access Claude Code 2.1.302 function-hook API.
 // No Node globals/imports in this sandbox; all host work goes through $.
 import { cleanDisplayText } from '../scripts/lib/display-text.mjs';
-import { lifecycleStoreSize, forgetLifecycle, pendingLifecycle, captureStartContext, lifecycleBrief, releaseLifecycleBrief, mailboxBound, observeStop, prepareLifecycleStep, abandonLifecycleStop } from './lifecycle-hooks.mjs';
+import { lifecycleStoreSize, forgetLifecycle, pendingLifecycle, captureStartContext, bindLifecycle, lifecycleBrief, releaseLifecycleBrief, mailboxBound, observeStop, prepareLifecycleStep, abandonLifecycleStop } from './lifecycle-hooks.mjs';
 import { GEMINI_BUSY, registerSteering, queuedMessage } from './steering.mjs';
-import { registerRoundtableNotifier, startRoundtableNotifier, stopRoundtableMember, roundtableNotice, settleRoundtableNotice, isRoundtableNoticeTurn } from './roundtable-notifier.mjs';
+import { registerRoundtableNotifier, startRoundtableNotifier, stopRoundtableMember, roundtableNotice, settleRoundtableNotice, isRoundtableNoticeTurn, roomBindingChanged } from './roundtable-notifier.mjs';
 import { COMMAND_OPTIONS, FRESH_ROLE_ERROR } from '../scripts/lib/command-options.mjs';
 import { PERSONA_IDS } from '../scripts/lib/roundtable-personas.mjs';
 import { AGENT_TYPE, GEMINI_AGENT_TYPE, PRESETS, isNativeType, applyPreset } from './presets.mjs';
@@ -821,14 +821,29 @@ function reportMarkdown(props, e = {}, lineLimit = 60) {
   }
   const morePaths = Math.max(0, paths.length - 5) + count(report.changedFilesOmitted);
   if (morePaths) changed.push(span((changed.length ? ' · ' : '') + `+${morePaths} more`, 'subtle'));
+  if (report.changedFilesShared && changed.length) {
+    const note = plain(report.changedFilesNote).replace(/^changedFiles\b/, 'Changes') || "Changes may include other workers' edits.";
+    add('shared', [[span(note, 'warning')]], 'warning');
+  }
   if (changed.length) add('changed', [changed]);
   const captured = Array.isArray(report.checks?.ran) ? report.checks.ran.length : 0;
-  const failed = count(report.checks?.failed);
-  if (captured || failed) add('checks', [[span(`${captured} captured`), ...(failed ? [span(' · ', 'subtle'), span(`${failed} failed`, 'error')] : [])]]);
+  const failed = count(report.checks?.failed), later = count(report.checks?.passedLater);
+  const total = count(report.checks?.total), omitted = count(report.checks?.omitted);
+  // Older reports mix omitted commands and claims. Never infer a command
+  // total from that combined count or label the retained sample as the run.
+  const known = Number.isSafeInteger(report.checks?.total) && report.checks.total >= 0 && total >= captured && total >= failed;
+  const hidden = known ? total - captured : omitted;
+  if (total || captured || failed || omitted || (known && strings(report.checks.claimed).length)) {
+    const facts = [span(known ? `${total} command${total === 1 ? '' : 's'}` : `${captured} shown`)];
+    if (failed) facts.push(span(' · ', 'subtle'), span(`${failed} failed`, 'error'));
+    if (later && later <= failed) facts.push(span(' · ', 'subtle'), span(`${later} passed later`, 'success'));
+    if (hidden) facts.push(span(' · ', 'subtle'), span(`${hidden} not shown`, 'subtle'));
+    add('checks', [facts]);
+  }
   if (report.backend === 'antigravity' && Number.isSafeInteger(report.usage?.totalTokens) && report.usage.totalTokens >= 0) {
     add('usage', [[span(`Google Antigravity · ${plain(report.model || view?.model) || 'unknown model'} · ${compactNumber(report.usage.totalTokens)} tokens`)]]);
   }
-  listed('claimed', report.checks?.claimed, 3, report.claimedVerificationOmitted);
+  listed('claimed', report.checks?.claimed, 3, known ? Math.max(0, omitted - hidden) : report.claimedVerificationOmitted);
   listed('findings', report.keyFindings, 3, report.keyFindingsOmitted);
   const blockers = Array.isArray(report.blockers) ? report.blockers.map(blocker =>
     [plain(blocker?.code), plain(blocker?.message)].filter(Boolean).join(': ')).filter(Boolean) : [];
@@ -858,8 +873,9 @@ function reportMarkdown(props, e = {}, lineLimit = 60) {
   let budget = Math.max(0, lineLimit - (summary ? 1 : 0) - (summary && groups.length ? 1 : 0)
     - (summary || groups.length ? 1 : 0) - 1);
   const allocations = groups.map(() => budget-- > 0 ? 1 : 0);
-  for (const group of [...groups.filter(group => ['blocker', 'question'].includes(group.label)),
-    ...groups.filter(group => !['blocker', 'question'].includes(group.label))]) {
+  const priority = ['shared', 'blocker', 'question', 'checks'];
+  for (const group of [...groups.filter(group => priority.includes(group.label)),
+    ...groups.filter(group => !priority.includes(group.label))]) {
     const index = groups.indexOf(group), extra = Math.min(Math.max(0, budget), group.rows.length - allocations[index]);
     allocations[index] += extra; budget -= extra;
   }
@@ -951,6 +967,8 @@ function admissionBlocked(code, state) {
       : ['The native agent binding is no longer retained; nothing was launched.', 'Start a new native agent.'];
   return { ...blocked(message, state, code), next: code === 'native_capacity' && backendFor(state) === 'antigravity' ? GEMINI_FALLBACK : next };
 }
+const retryAdmission = (reason, agentId) => blocked(
+  `${reason} Nothing was started for this message. It is safe to send again after the active turn finishes.`, { agentId });
 
 const SPAWN_GRACE_MS = 10 * 60 * 1000;
 // A reloaded module cannot tell a delayed first turn.start from an orphan, so
@@ -963,6 +981,7 @@ const missingSince = new Map();
 let admission = Promise.resolve();
 let pruneCursor;
 const bindingWrites = new Map();
+const generations = new Map();
 const serializeAdmission = action => {
   const pending = admission.then(action);
   admission = pending.catch(() => {});
@@ -1101,6 +1120,14 @@ async function prune($, { reserveCount = 0, reserveSize = 0, keepKey, pending = 
     count++; size += stateSize(state);
     if (!finished(state)) active++;
   }
+  const pressure = () => count + reserveCount > MAX_RECORDS || size + reserveSize > MAX_STORE_SIZE;
+  // Size accounting is mandatory. With space to spare, only known, expired
+  // history needs local cleanup. Defer speculative job inventories until we
+  // actually need a slot, especially for old questions in other workspaces.
+  if (!pressure() && !records.some(({ state }) => finished(state) && now - state.finishedAt > RETENTION_MS)
+    && !keys.some(key => key.startsWith(CLOSED) && !seen.has(PREFIX + key.slice(CLOSED.length)))) {
+    return { count, active, size, keepSize };
+  }
   // History uses spare record slots, never admission slots. Reclaim oldest
   // finished bindings first, including enough room for the incoming record.
   records.sort((a, b) => (a.state.finishedAt || Infinity) - (b.state.finishedAt || Infinity));
@@ -1109,8 +1136,6 @@ async function prune($, { reserveCount = 0, reserveSize = 0, keepKey, pending = 
   const candidates = records.filter(({ state }) => !finished(state));
   const start = Math.max(0, candidates.findIndex(({ key }) => key === pruneCursor));
   const ordered = [...records.filter(({ state }) => finished(state)), ...candidates.slice(start), ...candidates.slice(0, start)];
-  const pressure = () => count + reserveCount > MAX_RECORDS || size + reserveSize > MAX_STORE_SIZE;
-  const pressured = pressure();
   for (const record of ordered) {
     const { key } = record;
     let { state } = record;
@@ -1141,8 +1166,7 @@ async function prune($, { reserveCount = 0, reserveSize = 0, keepKey, pending = 
     const needed = value => {
       if (pressure()) return true;
       // Stop companion lookups once admission has enough room.
-      if (unstarted(value) || (pressured && !finished(value))) return false;
-      return now - value.finishedAt > RETENTION_MS || now - questionExpiry(value) >= SPAWN_GRACE_MS;
+      return expired(value);
     };
     if (needed(state) && await evictable(state)) {
       // A turn may have admitted a message or parked a question since the
@@ -1158,6 +1182,7 @@ async function prune($, { reserveCount = 0, reserveSize = 0, keepKey, pending = 
         missingSince.delete(key);
         if (state.agentId) {
           await $.store.delete(closedKey(state.session, state.agentId));
+          generations.delete(key);
           size -= await forgetLifecycle($, state.session, state.agentId);
           const guard = bindingFailedKey(state.session, state.agentId);
           await $.store.delete(guard);
@@ -1198,16 +1223,50 @@ async function processBudget($, { deadline, timeoutMs = 15000, reserveMs = 0 } =
   if (remaining < 1) throw new Error('Native stop confirmation deadline expired; inspect fugato status.');
   return Math.floor(remaining);
 }
-async function command($, state, args, input = '', timing = {}) {
+// Imported command definitions can outlive the files behind $.plugin.root.
+// Share one read-only help probe per installed CLI, even on concurrent starts.
+// A replacement in place invalidates the answer without replaying any command.
+let reportCapabilities;
+async function nativeReportFlags($, executable, timing) {
+  const cli = `${$.plugin.root}/scripts/codex-companion.mjs`;
+  try {
+    const { size, mtimeMs } = await $.fs.stat(cli);
+    const key = JSON.stringify([cli, size, mtimeMs]);
+    if (reportCapabilities?.key !== key) {
+      const pending = (async () => {
+        const result = await $.process.run([executable, cli, 'help', '--native-capabilities'], {
+          timeoutMs: await processBudget($, { ...timing, timeoutMs: 1500 })
+        });
+        if (result.exitCode !== 0 || result.isStdoutTruncated) throw new Error('Native capability lookup failed.');
+        if (result.stdout.startsWith('Usage: fugato ')) return []; // 1.12.1
+        const flags = JSON.parse(result.stdout).nativeReportFlags;
+        if (!Array.isArray(flags)) throw new Error('Missing native capabilities.');
+        return flags;
+      })();
+      reportCapabilities = { key, pending };
+    }
+    const entry = reportCapabilities;
+    try { return await entry.pending; }
+    catch { if (reportCapabilities === entry) reportCapabilities = null; }
+  } catch { /* An unreadable installation gets the legacy arguments. */ }
+  return [];
+}
+async function command($, state, args, input = '', { delivery, ...timing } = {}) {
+  const executable = await node($, timing.deadline === undefined ? 10000 : await processBudget($, { ...timing, timeoutMs: 500 }));
+  const ownerWait = ['task', 'answer', 'wait'].includes(args[0]);
+  const flag = ownerWait ? 'native-defer-ack' : args[0] === 'result' ? 'native-inspect' : null;
+  const deferred = flag && (await nativeReportFlags($, executable, timing)).includes(flag);
+  if (delivery) delivery.deferred = deferred;
   // ProcessSpawnRequest.input writes the whole string and closes stdin (also
   // for an empty string). Do not use process.run's differently named stdin.
-  return { argv: [await node($, timing.deadline === undefined ? 10000 : await processBudget($, { ...timing, timeoutMs: 500 })), `${$.plugin.root}/bin/fugato`, ...args, '--cwd', state.cwd, '--session', state.session,
-    ...(['task', 'answer', 'wait'].includes(args[0]) ? ['--claude-permission-mode', state.claudePermissionMode ?? state.permissionMode ?? 'unknown', '--native-cwd', state.nativeHostCwd ?? state.cwd, ...(state.isolation ? ['--native-isolation', state.isolation] : [])] : []),
+  return { argv: [executable, `${$.plugin.root}/bin/fugato`, ...args, '--cwd', state.cwd, '--session', state.session,
+    ...(deferred ? ['--' + flag] : []),
+    ...(ownerWait ? ['--claude-permission-mode', state.claudePermissionMode ?? state.permissionMode ?? 'unknown', '--native-cwd', state.nativeHostCwd ?? state.cwd, ...(state.isolation ? ['--native-isolation', state.isolation] : [])] : []),
     ...(args[0] === 'task' ? ['--session-cwd', await $.session.root(), ...(isNativeType(state.type) ? ['--agent-type', state.type] : [])] : [])], cwd: state.cwd, input };
 }
-async function companion($, state, args, input = '', progress) {
+async function companion($, state, args, input = '', progress, delivery) {
   let child;
-  try { child = $.process.spawn(await command($, state, args, input)); }
+  try { child = $.process.spawn(await command($, state, args, input, { delivery })); }
   catch (error) {
     // No stream was obtained: Node resolution or the synchronous spawn failed
     // before the companion could run. Stream/pull failures remain ambiguous.
@@ -1277,6 +1336,9 @@ async function snapshot($, state, args, { requireSuccess = false, ...timing } = 
   const result = await $.process.run(request.argv, { cwd: request.cwd, timeoutMs: await processBudget($, timing) });
   if (result.isStdoutTruncated) throw new Error('Fugato recovery response was truncated; inspect fugato status.');
   const report = parseReport(result.stdout, result.exitCode, result.stderr, args[0] === 'status');
+  if (args[0] === 'status' && report?.status === 'ownership_moved') {
+    throw Object.assign(new Error('Fugato dispatch ownership moved.'), { ownershipMoved: true });
+  }
   // Only an absence claim needs a successful lookup; terminal reports such as
   // an interrupted job's `result --report` legitimately exit nonzero.
   if (requireSuccess && result.exitCode !== 0) throw new Error('Fugato recovery lookup did not exit successfully; inspect fugato status before retrying.');
@@ -1297,11 +1359,10 @@ const save = ($, state, { fields, valid = () => true, close = false, nonce,
   return writeBinding(key, async () => {
     const current = await $.store.get(key);
     if (!valid() || (nonce !== undefined && current?.intent?.nonce !== nonce)) return false;
-    if (current && bindingTurn(current) !== turnId) {
+    if (!current || bindingTurn(current) !== turnId) {
       if (!fields && !close) throw new Error('Native binding changed before persistence; refusing stale ownership.');
       return false;
     }
-    if (fields && !current) return false;
     const value = fields ? { ...current } : { ...state };
     if (fields) for (const field of fields) {
       if (state[field] !== undefined) value[field] = state[field];
@@ -1311,21 +1372,65 @@ const save = ($, state, { fields, valid = () => true, close = false, nonce,
       && current.notices.attemptId === value.notices.attemptId
       && current.notices.count > value.notices.count) value.notices = current.notices;
     if (close) await $.store.set(closedKey(state.session, state.agentId), { turnId: state.intent.turnId, at: await $.clock.now() });
-    else await $.store.set(key, value);
+    else {
+      await $.store.set(key, value);
+      if (value.roundtable && !current.roundtable) roomBindingChanged(state.session);
+    }
     return true;
   });
 };
+function releaseIncoming($, session, e) {
+  const key = keyFor(session, e.agentId);
+  return writeBinding(key, async () => {
+    const current = await $.store.get(key);
+    if (current?.incoming?.turnId !== e.turnId || bindingTurn(current) !== e.turnId
+        || current.intent?.turnId === e.turnId) return current;
+    // The admission won the slot but step never reserved a launch. Only
+    // release this incoming message, retaining any predecessor's handles.
+    if (!current.jobId && !current.threadId && !current.intent) {
+      await $.store.delete(key);
+      await $.store.delete(closedKey(session, e.agentId));
+      generations.delete(key);
+      await forgetLifecycle($, session, e.agentId);
+      return;
+    }
+    if (current.incoming.previousFinishedAt) current.finishedAt = current.incoming.previousFinishedAt;
+    delete current.incoming;
+    current.turnId = current.intent?.turnId ?? current.answeredTurn;
+    await $.store.set(key, current);
+    return current;
+  });
+}
 async function saveReport($, state, report) {
   try { await save($, state); }
   catch (error) {
-    // Terminal reports may already be marked delivered. Gemini can recover
+    // A failed cache write must not suppress a final report. Gemini can recover
     // its pending question from the job. Codex needs its routing state saved.
     if (!report || UNSETTLED.includes(report.status) || (state.type !== GEMINI_AGENT_TYPE && report.status === 'needs_answer')) throw error;
   }
 }
+// A completed owner wait is never repeated. Retry only its unavailable
+// status reads, once each within the original budget. Identity, nonce and
+// ownership checks below are authoritative and stay outside the retry.
+async function statusLookup($, state, args, timing, report) {
+  if (!report) return snapshot($, state, args, timing);
+  const deadline = timing.deadline ?? await $.clock.now() + 15000;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await snapshot($, state, args, { ...timing, deadline, requireSuccess: true });
+    } catch (error) {
+      if (error.ownershipMoved || error.nonceFlagRejected || error.name === 'AbortError') throw error;
+      if (!attempt && await $.clock.now() < deadline) continue;
+      error.lookupUnavailable = true;
+      // A diagnostic handle only. Never adopt it into an unverified binding.
+      if (/^[A-Za-z0-9_-]{1,128}$/.test(report.jobId ?? '')) error.reportJobId = report.jobId;
+      throw error;
+    }
+  }
+}
 async function handles($, state, jobId, recovery = false, persist = true, { waitMs = 0, report, expectedOwner, ...timing } = {}) {
   const args = ['status', jobId, '--json', ...(waitMs ? ['--wait', '--timeout-ms', String(waitMs), '--poll-interval-ms', '250'] : [])];
-  const { job, recovery: notice } = await snapshot($, state, args, timing);
+  const { job, recovery: notice } = await statusLookup($, state, args, timing, report);
   if (!job || job.id !== jobId) throw new Error('Fugato job is missing or has a different id.');
   if (job.sessionId !== state.session || (expectedOwner && job.ownerId !== expectedOwner) || !originalOwner(state, job)) {
     throw Object.assign(new Error('Fugato job ownership changed; refusing to adopt another owner implicitly.'), { ownershipMoved: true });
@@ -1350,7 +1455,7 @@ async function handles($, state, jobId, recovery = false, persist = true, { wait
 async function reconcile($, state, recovery = false, allowAbsent = false, { persist = true, report, ...timing } = {}) {
   const args = ['status', '--all', '--json'];
   timing.deadline ??= await $.clock.now() + await processBudget($, timing);
-  const lookup = flags => snapshot($, state, flags, { ...timing, requireSuccess: allowAbsent });
+  const lookup = flags => statusLookup($, state, flags, { ...timing, requireSuccess: allowAbsent }, report);
   let status;
   try { status = await lookup([...args, '--dispatch-nonce', state.intent.nonce]); }
   catch (error) {
@@ -1397,7 +1502,7 @@ async function geminiMessageRefusal($, state, job, reply, oversized) {
   const reason = oversized === 'answer' || body.length > 8000 ? 'The answer exceeds the 8000-character limit.' : 'This message did not answer the pending question.';
   return { ...current, notice: reason + ' ' + geminiAnswerNext(state, question) };
 }
-async function drive($, e, state, progress, onLaunch) {
+async function drive($, e, state, progress, onLaunch, reportDelivery) {
   if (state.isTeammate && state.v === undefined && !state.incoming && !state.intent && !state.jobId) {
     return blocked(`The host delivered no local loop start for this ${runtimeLabel(state)} teammate; use in-process teammate mode or a local subagent.`, state, 'native_teammate_unsupported');
   }
@@ -1421,7 +1526,7 @@ async function drive($, e, state, progress, onLaunch) {
     return blocked('Native dispatch context changed before launch; retry after the active turn finishes.', state);
   }
   if (state.incoming?.turnId !== e.turnId && state.intent?.turnId !== e.turnId) return blocked('Native agent has no durable context for this turn, or another turn is still active.', state);
-  let report;
+  let report, verified;
   if (state.intent?.turnId === e.turnId) {
     if (state.intent.kind === 'task') {
       await reconcile($, state);
@@ -1429,13 +1534,13 @@ async function drive($, e, state, progress, onLaunch) {
     }
     // Re-entry after an answer never resubmits it. If the old question is still
     // pending, leave it parked; a new SendMessage can explicitly answer again.
-    report = await companion($, state, ['wait', state.jobId, '--owner', state.ownerId, '--timeout-sec', WAIT_TIMEOUT_SEC], '', progress);
-    await handles($, state, state.jobId, false, true, { report });
+    report = await companion($, state, ['wait', state.jobId, '--owner', state.ownerId, '--timeout-sec', WAIT_TIMEOUT_SEC], '', progress, reportDelivery);
+    verified = await handles($, state, state.jobId, false, true, { report });
   } else {
     // Only later SendMessage turns carry host framing. An initial Agent brief
     // may contain that exact text as a literal example.
     let input = incomingBody(state, state.incoming.text), args, questionChanged = false, resumedWait = false;
-    const { notice, oversized } = state.incoming, previousAnswer = state.answer;
+    const { notice, oversized } = state.incoming, previousAnswer = state.answer, previousCwd = state.cwd;
     if (notice?.duplicate) return previousAnswer || blocked('Roundtable notice already received; no work was repeated.', state);
     const gemini = state.type === GEMINI_AGENT_TYPE && !notice;
     const delivery = !gemini && !notice && (state.jobId || state.answeredTurn) && await mailboxBound($, state)
@@ -1488,12 +1593,13 @@ async function drive($, e, state, progress, onLaunch) {
         // Fall through to the shared wait below.
       } else if (expiredAnswer) {
         await save($, state);
-        const current = await companion($, state, ['result', state.jobId, '--report']);
+        const current = await companion($, state, ['result', state.jobId, '--report'], '', undefined, reportDelivery);
         if (current.jobId !== state.jobId) throw new Error('Fugato report does not match the recorded job handle.');
         state.status = current.status;
         // An unresolved recovery is not evidence that the old question ended.
         // Preserve its recovery actions and let finalization keep it unanswered.
         if (RECOVERY_STATUSES.includes(current.status)) return current;
+        reportDelivery.verified = job;
         return { ...current, next: nativeNext(state, current.status),
           notice: 'The earlier question was already resolved or ended. Send a new brief to start new work.' };
       }
@@ -1570,7 +1676,8 @@ async function drive($, e, state, progress, onLaunch) {
       if (!input.trim()) return blocked('Empty native-agent brief after DUET header; nothing was dispatched.', state);
       if (state.jobId && !state.threadId) return blocked(`Previous job has no ${runtimeLabel(state)} thread handle; refusing a replacement thread.`, state);
       if (parsed.cwd) {
-        const absolute = /^(\/|\\\\|[A-Za-z]:[\\/])/.test(parsed.cwd) ? parsed.cwd : `${state.cwd}/${parsed.cwd}`;
+        const base = state.threadId ? state.cwd : state.nativeHostCwd ?? state.cwd;
+        const absolute = /^(\/|\\\\|[A-Za-z]:[\\/])/.test(parsed.cwd) ? parsed.cwd : `${base}/${parsed.cwd}`;
         const directory = await $.fs.stat(absolute, { resolve: true });
         if (directory.kind !== 'dir' || !directory.realPath) throw new Error('--cwd must resolve to an existing directory.');
         if (state.threadId && directory.realPath !== state.cwd) throw new Error('A native worker continuation must keep its original cwd. Use a new native agent for another workspace.');
@@ -1591,7 +1698,7 @@ async function drive($, e, state, progress, onLaunch) {
       try { await save($, state); }
       catch (error) { error.launchNotStarted = true; throw error; }
       if (state.intent.kind === 'task') input = await lifecycleBrief($, state, input);
-      report = await companion($, state, args, input, progress);
+      report = await companion($, state, args, input, progress, reportDelivery);
       if (resumedWait && report && typeof report === 'object') report = { ...report,
         notice: `The earlier question had already expired or been answered; this message was not delivered to ${runtimeLabel(state)}. Waited for the running job instead.` };
     }
@@ -1607,7 +1714,10 @@ async function drive($, e, state, progress, onLaunch) {
         && await reconcile($, state, true, true) === null)) {
         // An exited companion's error AND an authoritative empty nonce lookup close
         // only this rejected turn. Failed/ambiguous lookups still fail closed.
-        if (state.intent.kind === 'task') await releaseLifecycleBrief($, state);
+        if (state.intent.kind === 'task') {
+          state.cwd = previousCwd;
+          await releaseLifecycleBrief($, state);
+        }
         await closeTurn($, state);
         const message = args[0] === 'task' && args.includes('--fork')
           ? error.message.replace('Retry with --source <path-to-claude-jsonl>.',
@@ -1621,11 +1731,11 @@ async function drive($, e, state, progress, onLaunch) {
     // from its durable nonce reservation, never a short dispatch response.
     // If aborted before returning, cancel() resolves that same intent.
     if (state.intent.kind === 'task') {
-      await reconcile($, state, false, false, { report });
+      verified = await reconcile($, state, false, false, { report });
       await onLaunch?.();
-    } else await handles($, state, state.jobId, false, true, { report });
+    } else verified = await handles($, state, state.jobId, false, true, { report });
   }
-  await progress.start();
+  await progress.start(verified);
   for (;;) {
     if (!report.jobId || report.jobId !== state.jobId) throw new Error('Fugato report does not match the recorded job handle.');
     state.status = report.status;
@@ -1633,10 +1743,11 @@ async function drive($, e, state, progress, onLaunch) {
     if (!ACTIVE.includes(report.status)) break;
     // Only a full wait timeout returns active; questions and terminal reports
     // exit above. Await process I/O so waiting does not spend hook budget.
-    report = await companion($, state, ['wait', state.jobId, '--owner', state.ownerId, '--timeout-sec', WAIT_TIMEOUT_SEC], '', progress);
-    await handles($, state, state.jobId, false, true, { report });
+    report = await companion($, state, ['wait', state.jobId, '--owner', state.ownerId, '--timeout-sec', WAIT_TIMEOUT_SEC], '', progress, reportDelivery);
+    verified = await handles($, state, state.jobId, false, true, { report });
   }
   if (report.status === 'needs_answer') await progress.line(`? Waiting for Claude: ${report.question?.text || report.summary}`);
+  reportDelivery.verified = verified;
   return { ...report, next: RECOVERY_STATUSES.includes(report.status) || report.blockers?.some(blocker => blocker.code === 'thread_busy')
     ? report.next : nativeNext(state, report.status, report.blockers) };
 }
@@ -1747,6 +1858,17 @@ async function recheck($, state) {
   await closeTurn($, state);
   return true;
 }
+// A host can abandon the old stream with its final lookup still pending.
+// Never infer an ending from elapsed time or an earlier job on this agent.
+async function finishedFlight($, state, turnId) {
+  if (bindingTurn(state) !== turnId || state?.intent?.turnId !== turnId || state.incoming) return false;
+  const deadline = await $.clock.now() + 3000;
+  const job = state.jobId ? await handles($, state, state.jobId, true, false, { deadline, requireSuccess: true })
+    : state.intent.kind === 'task' ? await reconcile($, state, true, true, { deadline, persist: false }) : null;
+  if (!job || !ended(job, state)) return false;
+  if (!await save($, state, { nonce: state.intent.nonce, fields: ['jobId', 'ownerId', 'threadId', 'worker', 'status'] })) return false;
+  return closeTurn($, state);
+}
 const cancelledReport = (state, status) => ({ status, worker: state.worker || null, jobId: state.jobId,
   summary: `Stopped from /tasks; the ${runtimeLabel(state)} turn was cancelled.`, next: nativeNext(state, status),
   details: nativeDetails(state) });
@@ -1830,7 +1952,7 @@ function progressFor($, e, state, publish, currentFlight, onLaunch) {
     noticing = pending.catch(error => { progressError($, error); });
     return noticing;
   };
-  const start = async () => {
+  const start = async verified => {
     if (!active() || notices.started || enrichmentFailed || state.intent?.turnId !== e.turnId) return;
     if (!starting) starting = (async () => {
       // The CLI does not print a launch receipt. Resolve the durable nonce at
@@ -1845,10 +1967,12 @@ function progressFor($, e, state, publish, currentFlight, onLaunch) {
       // One flight budget covers nonce discovery and the subsequent job read;
       // buffered owner lines must never each receive a fresh lookup budget.
       const deadline = enrichmentDeadline;
-      lookup = observed.jobId ? handles($, observed, observed.jobId, false, false, { deadline })
-        : reconcile($, observed, false, false, { persist: false, deadline });
-      let job;
-      try { job = await lookup; } finally { lookup = null; }
+      let job = verified;
+      if (!job) {
+        lookup = observed.jobId ? handles($, observed, observed.jobId, false, false, { deadline })
+          : reconcile($, observed, false, false, { persist: false, deadline });
+        try { job = await lookup; } finally { lookup = null; }
+      }
       if (!sameAttempt()) return;
       if (observed.intent?.turnId === e.turnId && observed.intent?.kind === 'task') await onLaunch?.();
       if (!sameAttempt()) return;
@@ -1959,9 +2083,13 @@ export function register(on) {
   teammateReceive(on);
   let registered = false;
   const announcing = new Map(), announced = new Set();
+  // Only a verified companion report can be acknowledged. Keep it until
+  // turn.complete accepts exactly that text, independently of cache writes.
+  const pendingReports = new Map();
+  const admitting = new Map();
   const spawnOptions = new Map(), spawning = new Map(), observedBindings = new Map(), refusals = new Map(), resumedSpawns = new Set();
   const pendingBinding = (key, now) => {
-    if (dispatching.has(key) || [...spawning].some(([session, bindings]) =>
+    if (admitting.has(key) || dispatching.has(key) || [...spawning].some(([session, bindings]) =>
       [...bindings].some(binding => binding.agentId && keyFor(session, binding.agentId) === key))) return true;
     const observed = observedBindings.get(key);
     if (observed && now - observed.at < ORPHAN_GUARD_MS) return true;
@@ -1985,6 +2113,7 @@ export function register(on) {
     if (binding?.name && !resumedSpawns.has(key)) state.name = binding.name;
   };
   nodes.clear(); flights.clear(); startedTypes.clear(); knownTypes.clear(); dispatching.clear(); liveProgress.clear(); unstartedSince.clear();
+  generations.clear();
   toolAgents.clear(); agentDisplays.clear(); promptTurns.clear(); promptPrefixes.clear(); ambiguousEchoes.clear(); turnPrompts.clear(); turnLogs.clear();
   on('session.append', async ($, e, next) => {
     const result = await next(e);
@@ -2128,7 +2257,7 @@ export function register(on) {
     spawnOptions.delete(callKey);
     let release;
     const pending = new Promise(resolve => { release = resolve; });
-    const spawnBinding = { pending, agentId: e.resume?.agentId };
+    const spawnBinding = { pending, agentId: e.resume?.agentId, type };
     const bindings = spawning.get(session) || new Set();
     spawning.set(session, bindings); bindings.add(spawnBinding);
     try {
@@ -2147,6 +2276,11 @@ export function register(on) {
         // Every non-resume spawn gets a durable generation fence. Whether it
         // replaces a predecessor controls only state inheritance below.
         const fresh = !e.resume;
+        const prior = generations.get(key);
+        const generation = fresh && prior?.spawned ? { early: [], replacesSpawn: true } : prior ?? { early: [] };
+        generation.spawned = true;
+        generation.type = type;
+        generations.set(key, generation);
         // Retain the observation before any store access can fail. start and
         // step run in separate dispatches, but share this module's bindings.
         observedBindings.set(key, { ...(e.resume ? observedBindings.get(key) : {}), at: await $.clock.now(), type,
@@ -2178,7 +2312,17 @@ export function register(on) {
   // Keep this independent of discovery AND store availability. turn.start
   // persists the normal binding; the in-memory one also lets .catch fail closed.
   on('classic.SubagentStart', async ($, e, next) => {
-    startedTypes.set(keyFor(e.session_id, e.agent_id), e.agent_type);
+    const key = keyFor(e.session_id, e.agent_id);
+    startedTypes.set(key, e.agent_type);
+    // Capture the generation before downstream hooks can suspend. A fresh
+    // spawn may already be inside next() without a returned agent id.
+    let generation = generations.get(key);
+    if (!generation || (generation.spawned && !observedBindings.has(key) && isNativeType(e.agent_type)
+      && (generation.type !== e.agent_type || [...(spawning.get(e.session_id) || [])]
+        .some(binding => !binding.agentId && binding.type === e.agent_type)))) {
+      generation = { early: [] };
+      generations.set(key, generation);
+    }
     // A teammate reports its name here. Never overwrite its declared spawn
     // type with that name; roster discovery and durable bindings retain it.
     if (isNativeType(e.agent_type)) knownTypes.set(e.agent_id, e.agent_type);
@@ -2186,25 +2330,42 @@ export function register(on) {
     // Avoid discovery on empty starts and verified native types; still check
     // ours() when additionalContext arrives for a named native teammate.
     if (Array.isArray(result?.additionalContext) && result.additionalContext.length
-      && (isNativeType(e.agent_type) || await ours($, e.agent_id))) await captureStartContext($, e, result);
+      && (isNativeType(e.agent_type) || await ours($, e.agent_id))) {
+      await captureStartContext($, e, result, generation, () => generations.get(key) === generation);
+    }
     return result;
   }).catch(passthrough);
   on('classic.SubagentStop', async ($, e, next) => {
     const result = await next(e);
     if (!await ours($, e.agent_id)) return result;
     const key = keyFor(e.session_id, e.agent_id);
-    return observeStop($, e, result, { read: () => $.store.get(key), busy: () => dispatching.has(key),
+    return observeStop($, e, result, { read: () => $.store.get(key), busy: () => admitting.has(key) || dispatching.has(key),
       inspect: state => handles($, state, state.jobId, false, false), ended: feedbackEnded });
   }).catch(passthrough);
   on('turn.start', async ($, e, next) => {
-    const notice = await roundtableNotice($, e);
-    const agent = notice?.agent || await ours($, e.agentId);
-    if (!agent) return next(e);
+    if (!e.agentId) return next(e);
     const session = await $.session.id(), key = keyFor(session, e.agentId);
-    if (dispatching.has(key)) return next(e);
-    const lock = {};
-    dispatching.set(key, lock);
+    const prior = dispatching.get(key);
+    if (admitting.has(key) || prior?.turnId === e.turnId) return next(e);
+    // The host may enter step before start returns. Publish the turn identity
+    // before discovery and release every waiter even on a failed store read.
+    let release;
+    const lock = { turnId: e.turnId, ready: new Promise(resolve => { release = resolve; }) };
+    admitting.set(key, lock);
     try {
+      const notice = await roundtableNotice($, e);
+      const agent = notice?.agent || await ours($, e.agentId);
+      if (!agent) return next(e);
+      if (prior && dispatching.get(key) === prior) {
+        const ended = await finishedFlight($, await $.store.get(key), prior.turnId).catch(() => false);
+        if (dispatching.get(key) === prior) {
+          if (!ended) return next(e);
+          dispatching.delete(key);
+          flights.delete(`${key}:${prior.turnId}`);
+          prior.tick?.cancel();
+          for (const listener of prior.listeners) listener.close();
+        }
+      }
       // Per-agent waits and recovery lookups stay outside the shared queue:
       // another agent's turn.start budget runs while it waits there.
       let state, candidate, bindingFailed, fresh, recycled, samePendingTurn;
@@ -2227,6 +2388,7 @@ export function register(on) {
           } catch { predecessorCleared = false; }
         } else if (state && !state.v && !state.intent && !state.incoming) await $.store.delete(key);
         if (predecessorCleared) await $.store.delete(bindingFailedKey(session, e.agentId));
+        generations.delete(key);
         await forgetLifecycle($, session, e.agentId);
       };
       const prepared = await (async () => {
@@ -2250,6 +2412,8 @@ export function register(on) {
           && ((state.intent?.turnId === e.turnId && state.intent.kind === 'task' && !state.intent.attemptId)
             || (state.incoming?.turnId === e.turnId && state.incoming.text === e.text)));
         recycled = Boolean(fresh && state && !samePendingTurn);
+        const generation = generations.get(key);
+        await bindLifecycle($, session, e.agentId, generation, recycled || (fresh && !samePendingTurn && generation?.replacesSpawn));
         if (fresh && !samePendingTurn) {
           // The host may recycle an agent id. A fresh spawn never inherits a job.
           state = undefined;
@@ -2280,6 +2444,9 @@ export function register(on) {
           }
           return;
         }
+        // The previous start has released its latch but its step may not yet
+        // have reserved an intent. Do not overwrite that admitted brief.
+        if (state?.incoming) return;
         if (state?.intent && state.intent.turnId !== state.answeredTurn && !await isClosed($, state)
           && !await recheck($, state).catch(() => false)) {
           if (agent.type === GEMINI_AGENT_TYPE && ACTIVE.includes(state.status)) {
@@ -2302,7 +2469,8 @@ export function register(on) {
         delete candidate.finishedAt;
         return true;
       })();
-      if (prepared) await serializeAdmission(async () => {
+      if (prepared && !lock.cancelled) await serializeAdmission(async () => {
+        if (lock.cancelled) return;
         const reserveSize = stateSize(candidate) - (state ? stateSize(state) : 0);
         const now = await $.clock.now();
         const budget = await prune($, { reserveCount: state ? 0 : 1, reserveSize, keepKey: key,
@@ -2316,6 +2484,7 @@ export function register(on) {
           const value = { ...(previous || candidate), turnId: e.turnId, incoming: candidate.incoming,
             v: previous?.v ?? candidate.v, cwd: previous?.cwd ?? candidate.cwd,
             ...(candidate.bindingPending ? { bindingPending: true } : {}) };
+          if (previous?.finishedAt) value.incoming.previousFinishedAt = previous.finishedAt;
           delete value.finishedAt;
           restoreBinding(key, value);
           if (value.type === GEMINI_AGENT_TYPE) delete value.returnedTurn; // Discard the obsolete sender routing marker.
@@ -2323,11 +2492,13 @@ export function register(on) {
             || budget.size - budget.keepSize + stateSize(value) > MAX_STORE_SIZE) return 'native_capacity';
           const currentGuard = await $.store.get(bindingFailedKey(session, e.agentId));
           if (!previous && (resumedSpawns.has(key) || (!observedBindings.has(key) && !currentGuard))) return 'native_binding_gone';
+          if (lock.cancelled) return;
           // One retry while holding the slot; never recursively acquire save.
           try { await $.store.set(key, value); } catch { await $.store.set(key, value); }
           state = value;
           return null;
         });
+        if (lock.cancelled) return;
         if (code) return await refuse(code);
         if (recycled) await $.store.delete(closedKey(session, e.agentId));
         resumedSpawns.delete(key);
@@ -2335,16 +2506,35 @@ export function register(on) {
         observedBindings.delete(key);
       });
       return next(e);
-    } finally { if (dispatching.get(key) === lock) dispatching.delete(key); }
+    } catch (error) {
+      lock.failed = true;
+      throw error;
+    } finally {
+      // A timeout can race the final store write. Roll back only that
+      // unlaunched message, exactly as for a stop before step.
+      if (lock.cancelled || lock.failed) await releaseIncoming($, session, e).catch(() => {});
+      if (admitting.get(key) === lock) admitting.delete(key);
+      release();
+    }
   }).catch(passthrough);
   on('turn.step', async function* ($, e, next) {
     const session = await $.session.id(), key = keyFor(session, e.agentId);
+    const lock = admitting.get(key);
+    if (lock && lock.turnId === e.turnId) {
+      let timer;
+      await Promise.race([lock.ready, new Promise(resolve => {
+        timer = $.clock.after(20000, () => { lock.cancelled = true; resolve(); });
+      })]).finally(() => timer?.cancel());
+      if (lock.failed || lock.cancelled) return yield* finish(e, retryAdmission(
+        lock.failed ? 'Native admission failed.' : 'Native admission timed out.', e.agentId));
+    }
     const refusal = refusals.get(key);
     if (refusal && (!refusal.turnId || refusal.turnId === e.turnId)) return yield* finish(e, refusal.report);
     const notice = await roundtableNotice($, e);
     const agent = notice?.agent || await ours($, e.agentId);
     if (!agent) return yield* next(e);
-    if (!await $.store.get(key) && !await $.store.get(bindingFailedKey(session, e.agentId))) {
+    const binding = await $.store.get(key);
+    if (!binding && !await $.store.get(bindingFailedKey(session, e.agentId))) {
       return yield* finish(e, admissionBlocked('native_binding_gone', { agentId: e.agentId, name: agent.name }));
     }
     const flight = `${key}:${e.turnId}`;
@@ -2353,10 +2543,12 @@ export function register(on) {
     if (!running) {
       // Do not wait on another turn's stream (which spends this hook's budget).
       // One agent owns the dispatch lock; a concurrent turn is refused.
-      if (dispatching.has(key)) return yield* finish(e, agent.type === GEMINI_AGENT_TYPE
-        ? blocked(GEMINI_BUSY, { agentId: e.agentId, type: agent.type })
-        : blocked('Another turn is active for this native agent; retry after it finishes.', { agentId: e.agentId }));
-      running = { listeners: new Set(), done: false,
+      if (admitting.has(key) || dispatching.has(key) || (binding?.incoming && binding.incoming.turnId !== e.turnId)) {
+        return yield* finish(e, agent.type === GEMINI_AGENT_TYPE
+          ? blocked(GEMINI_BUSY, { agentId: e.agentId, type: agent.type })
+          : retryAdmission('Another turn is active for this native agent.', e.agentId));
+      }
+      running = { turnId: e.turnId, listeners: new Set(), done: false,
         feed: { agentId: e.agentId, turnId: e.turnId, entries: [], omitted: 0 },
         display: { turnId: e.turnId, name: agent.name || e.agentId, elapsedMs: 0, status: 'running' } };
       running.feed.view = running.display;
@@ -2419,8 +2611,9 @@ export function register(on) {
         // a stop from /tasks can no longer run the lookup itself.
         const early = $.clock.after(EARLY_HANDLES_MS, () => progress.start().catch(() => {}));
         let report, uncertain = false, stopping = false;
+        const delivery = {};
         try {
-          report = await drive($, e, state, progress, acceptNotice);
+          report = await drive($, e, state, progress, acceptNotice, delivery);
           if (state.type === GEMINI_AGENT_TYPE && report.status === 'needs_answer') {
             report = { ...report, next: geminiAnswerNext(state, report.question) };
           }
@@ -2443,8 +2636,9 @@ export function register(on) {
             report = state.jobId ? stoppingReport(state)
               : blocked('Stopped from /tasks before Fugato recorded the job; run fugato status --all before retrying.', state, 'native_stop_unconfirmed');
           }
-          report ||= blocked(error?.message || 'Native adapter failed.', state);
-          uncertain ||= state.intent?.turnId === e.turnId && (error.protocolError || !state.jobId || UNSETTLED.includes(state.status));
+          report ||= blocked(error?.message || 'Native adapter failed.', !state.jobId && error.reportJobId
+            ? { ...state, jobId: error.reportJobId } : state);
+          uncertain ||= state.intent?.turnId === e.turnId && (error.protocolError || error.lookupUnavailable || !state.jobId || UNSETTLED.includes(state.status));
         } finally { timer.cancel(); early.cancel(); await progress.stop(); }
         // A stopped turn closes only through closeTurn's evidence, and no turn
         // closes while its job still reads active or unresolved.
@@ -2466,8 +2660,7 @@ export function register(on) {
           if (state.type !== GEMINI_AGENT_TYPE && report.status === 'needs_answer') state.questionId = report.question?.id ?? null;
           try { await save($, state); }
           catch (error) {
-            // The companion may already have marked a terminal report as
-            // delivered. A failed adapter cache write must not replace it.
+            // A failed adapter cache write must not replace the report.
             if (UNSETTLED.includes(report.status)) throw error;
             if (report.status === 'needs_answer') {
               // A store may commit and then throw. Still return the question;
@@ -2484,6 +2677,11 @@ export function register(on) {
         running.display.name = report.worker || state.worker || state.name || running.display.name;
         running.display.question = ['needs_answer', 'needs_input'].includes(report.status)
           ? (typeof report.question === 'string' ? report.question : report.question?.text)?.slice(0, 200) : undefined;
+        running.stopReturned = stopping && ['interrupted', 'cancelled', 'owner_stopped'].includes(report.status);
+        if (state.jobId && state.jobId === report.jobId && (running.stopReturned
+            || (delivery.deferred && delivery.verified && !uncertain && [...ENDED, 'failed', 'interrupted', 'cancelled', 'owner_stopped'].includes(report.status)))) {
+          running.delivery = { sessionId: session, jobIds: [state.jobId], ownerId: state.ownerId, workspaceRoot: delivery.verified?.workspaceRoot };
+        }
         return report;
       })().finally(async () => {
         running.done = true;
@@ -2507,7 +2705,12 @@ export function register(on) {
     } else running.listeners.add(listener);
     try {
       yield* listener.read(running);
-      return yield* finish(e, await running.result);
+      const result = yield* finish(e, await running.result);
+      if (running.delivery) {
+        pendingReports.set(flight, { request: running.delivery, answer: result.answer, stop: running.stopReturned });
+        if (pendingReports.size > MAX_RECORDS) pendingReports.delete(pendingReports.keys().next().value);
+      }
+      return result;
     } finally { running.listeners.delete(listener); listener.close(); }
   }).catch(async function* ($, e, next) {
     if (!e.agentId || (!await isRoundtableNoticeTurn($, e) && knownTypes.has(e.agentId) && !isNativeType(knownTypes.get(e.agentId)))) return yield* next(e);
@@ -2515,26 +2718,38 @@ export function register(on) {
   });
   on('turn.complete', async ($, e, next) => {
     const deadline = e.isAborted ? await $.clock.now() + 4500 : undefined;
+    let pending;
+    if (pendingReports.size && e.agentId) {
+      const flight = `${keyFor(await $.session.id(), e.agentId)}:${e.turnId}`;
+      pending = pendingReports.get(flight);
+      pendingReports.delete(flight);
+      if (pending && !e.isAborted) {
+        const result = await next(e);
+        if (result?.text === pending.answer && e.answer === pending.answer) {
+          await markNativeReport($, pending.request);
+        }
+        return result;
+      }
+    }
     if (e.isAborted && await ours($, e.agentId)) {
       const sessionId = await $.session.id();
-      const state = await $.store.get(keyFor(sessionId, e.agentId));
+      const key = keyFor(sessionId, e.agentId);
+      const lock = admitting.get(key);
+      if (lock && lock.turnId === e.turnId) lock.cancelled = true;
+      const state = await releaseIncoming($, sessionId, e);
       // A cancelled wait may report owner_stopped before this callback. Still
       // cancel its recorded job; do not rely on the report's status label.
       // stopJob closes the turn (for a later SendMessage) only with evidence it
       // ended; a job that may still run keeps it open until fugato cancel.
       if (state?.intent?.turnId === e.turnId) {
-        try { await stopJob($, state, deadline); }
+        let stopped;
+        try { stopped = await stopJob($, state, deadline); }
         catch (error) { if (error.ownershipMoved) return next(e); throw error; }
-        // An aborted step may have synthesized its stop report because process
-        // calls were already forbidden. Claude received that report even if
-        // the worker has not finished interrupting yet.
-        if (state.jobId && state.answer?.jobId === state.jobId
-            && ['interrupted', 'cancelled', 'owner_stopped'].includes(state.answer.status)) {
-          try {
-            await $.process.run(['node', `${$.plugin.root}/scripts/lib/report-delivery.mjs`, '--mark-emitted'], {
-              stdin: JSON.stringify({ sessionId, jobIds: [state.jobId] }), timeoutMs: await processBudget($, { deadline, timeoutMs: 500 })
-            });
-          } catch { /* Leave an undelivered-ending notice as the fallback. */ }
+        // A stopped dispatch has an empty e.answer. Only acknowledge a stop
+        // the host drained from step, never a cache write or a natural finish.
+        if (pending?.stop && pending.request.jobIds[0] === state.jobId && ![...ENDED, 'failed'].includes(state.status)) {
+          if (stopped?.job.workspaceRoot) pending.request.workspaceRoot = stopped.job.workspaceRoot;
+          await markNativeReport($, pending.request, deadline);
         }
       }
       await abandonLifecycleStop($, e).catch(() => {});
@@ -2579,6 +2794,19 @@ export function register(on) {
     return { ...result, sections: [...result.sections, { id: GUIDE_ID, text: NATIVE_GUIDE, scope: 'session' }] };
   }).catch(passthrough);
   registered = true;
+}
+
+async function markNativeReport($, request, deadline) {
+  // First-write-wins, so a lost response can be retried safely. Keep the
+  // original stop deadline even when concurrent completions slow Node startup.
+  for (const timeoutMs of [500, 1500]) {
+    try {
+      const result = await $.process.run(['node', `${$.plugin.root}/scripts/lib/report-delivery.mjs`, '--mark-emitted'], {
+        stdin: JSON.stringify(request), timeoutMs: await processBudget($, { deadline, timeoutMs })
+      });
+      if (result.exitCode === 0 && !result.isStdoutTruncated && JSON.parse(result.stdout)?.ok) return;
+    } catch { /* An undelivered-ending notice remains the fallback. */ }
+  }
 }
 
 async function* finish(e, report) {

@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { spawnOwned } from "./lib/process.mjs";
 import { resolveIsolatedCodexHome, resolveCodexBinary } from "./lib/codex-home.mjs";
 import { ensureBrokerSession } from "./lib/broker-lifecycle.mjs";
-import { listSessionJobs } from "./lib/state.mjs";
+import { backfillCrewSession, listSessionJobs } from "./lib/state.mjs";
+import { startCrewSession } from "./lib/crew-index.mjs";
 import { ACTIVE, requestCancel } from "./lib/job-runtime.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -61,6 +62,9 @@ async function main() {
   const event = process.argv[2];
   if (event === "prewarm") {
     const cwd = process.argv[3] || process.cwd();
+    // Older foreground reviews have no task marker, so even an apparently
+    // current index merits a fresh inventory on resume or compact.
+    if (["resume", "compact"].includes(process.argv[4])) startCrewSession(process.env[SESSION_ID_ENV], backfillCrewSession, { refresh: true });
     let broker = null;
     try { broker = await ensureBrokerSession(cwd); } catch { /* Retain threads if prewarm is unavailable. */ }
     await runAutomaticRetention({ cwd, broker });
@@ -73,34 +77,36 @@ async function main() {
   const deadline = Date.now() + Math.max(0, 4000 - (Date.now() - inputStarted));
   const cwd = resolveWorkspaceRoot(input.cwd || process.cwd());
   if ((event || input.hook_event_name) === "SessionStart") {
+    if (["startup", "clear"].includes(input.source)) startCrewSession(input.session_id);
     appendEnvVar("CODEX_COMPANION", fileURLToPath(new URL("./codex-companion.mjs", import.meta.url)));
     appendEnvVar(SESSION_ID_ENV, input.session_id);
     appendEnvVar("CODEX_COMPANION_SESSION_CWD", input.cwd || process.cwd());
     appendEnvVar(TRANSCRIPT_PATH_ENV, input.transcript_path);
     // Native companions inherit the host environment, not CLAUDE_ENV_FILE.
-    try { recordClaudeTranscript({ sessionId: input.session_id, transcriptPath: input.transcript_path }); }
+    try { recordClaudeTranscript({ sessionId: input.session_id, transcriptPath: input.transcript_path }, process.env, { lockTimeoutMs: 0 }); }
     catch { /* best effort; fork can look up the session in Claude's projects tree */ }
     // Clear stale state on a fresh start, then apply only the saved opt-in
     // default. Resumed or compacted sessions keep their own mode, including off.
     let modeReminder = "";
     try {
-      pruneModes(cwd);
+      pruneModes(cwd, undefined, process.env, { sessionId: input.session_id, lockTimeoutMs: 0 });
+      const modeOptions = { sweepLegacy: false, lockTimeoutMs: 0 };
       if (input.session_id) {
         if (["resume", "compact"].includes(input.source)) {
-          const mode = readMode(cwd, input.session_id); // discard legacy workspace records
+          const mode = readMode(cwd, input.session_id, process.env, modeOptions);
           if (mode) {
             const { effectiveRoleTable } = await import("./lib/setup-config.mjs");
             modeReminder = reminderText(mode, undefined, effectiveRoleTable({ cwd: input.cwd || process.cwd() }));
           }
         }
         else {
-          clearMode(cwd, input.session_id);
+          clearMode(cwd, input.session_id, process.env, modeOptions);
           if (["startup", "clear"].includes(input.source)) {
             const { defaultModeSetup } = await import("./lib/setup-config.mjs");
             const { defaultMode } = defaultModeSetup();
             if (defaultMode !== "off") {
               const { setMode } = await import("./lib/ultra-codex-mode.mjs");
-              setMode(cwd, input.session_id, { name: defaultMode });
+              setMode(cwd, input.session_id, { name: defaultMode }, process.env, undefined, modeOptions);
             }
           }
         }
@@ -109,7 +115,7 @@ async function main() {
     for (const key of ["CLAUDE_PLUGIN_DATA", "CODEX_COMPANION_HOME", "CODEX_COMPANION_BIN"]) appendEnvVar(key, process.env[key]);
     try {
       resolveIsolatedCodexHome(); resolveCodexBinary();
-      const child = spawnOwned(process.execPath, [fileURLToPath(import.meta.url), "prewarm", cwd], {
+      const child = spawnOwned(process.execPath, [fileURLToPath(import.meta.url), "prewarm", cwd, input.source || ""], {
         cwd, env: { ...process.env, CODEX_COMPANION_SESSION_ID: input.session_id || "" }, detached: true, stdio: "ignore"
       });
       child.on("error", () => {}); child.unref();
@@ -126,13 +132,26 @@ async function main() {
   if (Date.now() >= deadline) return;
   // Keep the mode for a later resume; SessionStart prunes old records and
   // resets the mode on startup/clear before applying the saved default.
-  const inventory = () => listSessionJobs(cwd, session, { deadline, lockTimeoutMs: 0 });
-  const jobs = inventory().filter(job => ACTIVE.has(job.status));
+  // Leave time to write cancellation controls even if inventory is slow.
+  const scanDeadline = deadline - Math.min(250, (deadline - Date.now()) / 4);
+  const pending = new Map();
+  let scans = 0;
   // Wake the owning workers through their control records. Never signal a PID
   // from historical state or shut down a broker serving another Claude session.
-  const pending = new Set(jobs);
-  while (jobs.length && Date.now() < deadline) {
-    for (const job of pending) {
+  while (Date.now() < deadline) {
+    // Check known work promptly. Use the mandatory refresh to find unmarked
+    // older reviews even if the preceding crew inventory was complete.
+    scans++;
+    const jobs = listSessionJobs(cwd, session, { deadline: scanDeadline, lockTimeoutMs: 0, useCrew: scans !== 2 }).filter(job => ACTIVE.has(job.status));
+    for (const job of jobs) {
+      const key = job.workspaceRoot + "\0" + job.id;
+      if (job.cancelRequested) pending.delete(key);
+      else pending.set(key, job);
+    }
+    // Refresh even an initially empty inventory once. A launch or ownership
+    // transfer can publish while we are scanning another workspace.
+    if (scans > 1 && !jobs.length && !pending.size) break;
+    for (const [key, job] of pending) {
       if (Date.now() >= deadline) break;
       try {
         requestCancel(job.workspaceRoot, job.id, "session_end", {
@@ -143,13 +162,12 @@ async function main() {
         if (error.code === "ERR_CODEX_STATE_BUSY") continue;
         process.stderr.write(`SessionEnd interruption unconfirmed for ${job.id}; owner lease remains the fallback.\n`);
       }
-      pending.delete(job);
+      pending.delete(key);
     }
-    if (!pending.size && !inventory().some(job => jobs.some(owned => owned.id === job.id) && ACTIVE.has(job.status))) break;
-    const remaining = deadline - Date.now();
+    const remaining = (pending.size ? deadline : scanDeadline) - Date.now();
     if (remaining <= 0) break;
     await new Promise(resolve => setTimeout(resolve, Math.min(100, remaining)));
   }
-  for (const job of pending) process.stderr.write(`SessionEnd interruption unconfirmed for ${job.id}; owner lease remains the fallback.\n`);
+  for (const job of pending.values()) process.stderr.write(`SessionEnd interruption unconfirmed for ${job.id}; owner lease remains the fallback.\n`);
 }
 main().catch(error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });

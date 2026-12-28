@@ -4,25 +4,25 @@ import { spawnDetached } from "./lib/process.mjs";
 import { createRoom, readRoom, listRooms, assertChair, roundtableStatus, postEvent, readIndex, readThread, readResource, pending, ack, setStatus, updateMember, validateMember, renderForum, renderRoundtableStatus, renderAttention, releaseMemberClaim } from "./lib/forum.mjs";
 import { resolveRoster, personaInstructions, CHAIR_CARD, INTENSITIES, PERSONA_IDS, GEMINI_EFFORTS } from "./lib/roundtable-personas.mjs";
 import { closeMemberWorkspaces } from "./lib/roundtable-workspaces.mjs";
-import { effectiveRoleTable, readPersonaModels, roleModelsSetup } from "./lib/setup-config.mjs";
-import { backendForModel, expandRole } from "./lib/roles.mjs";
+import { effectiveRoleTable, parseModelSetting, readPersonaModels, roleModelsSetup, runtimeApprovalErrors } from "./lib/setup-config.mjs";
+import { backendForModel, expandRole, modeCodexFallbacks } from "./lib/roles.mjs";
 import { readActiveRun } from "./lib/run-journal.mjs";
 import { handoffSteering } from "./lib/steering.mjs";
-import { codexRuntimeDiagnostic, executableOnPath, isolatedCodexCommand } from "./lib/codex-home.mjs";
+import { codexRuntimeDiagnostic, executableOnPath, isolatedCodexCommand, resolveCodexRuntimeIdentity } from "./lib/codex-home.mjs";
 import { getWorkspaceRuntimeStatus, restartBrokerRuntime } from "./lib/broker-lifecycle.mjs";
 import { UNREACHABLE_GUIDANCE } from "./lib/runtime-errors.mjs";
 import { getToolAvailability, syncToolConfig } from "./lib/tool-config.mjs";
 import { buildWorkerReport, parseStructuredReport, persistTaskArtifacts, taskArtifactPaths } from "./lib/worker-report.mjs";
 import { boundCommandOutput } from "./lib/command-output.mjs";
 import { normalizeBrowserOrigins, normalizeBundleIds } from "./lib/server-requests.mjs";
-import { browserOriginSetup, computerUseSetup, transportSetup, defaultSandboxSetup, defaultModeSetup, permissionMappingSetup, readTomlField, dispatchSetup, dispatchPreference, contextSetup, budgetDefaultsSetup, personaModelsSetup, workerDefaultsSetup, readWorkerDefaults, normalizeRequestedModel, isSupportedReasoningEffort, ensureBrowserApproval, ensureComputerUseApproval, ensureProjectDocs, projectDocsSetup, SANDBOX_MODES } from "./lib/setup-config.mjs";
+import { browserOriginSetup, computerUseSetup, transportSetup, defaultSandboxSetup, defaultModeSetup, permissionMappingSetup, requireSafetyPreferences, BUILTIN_DEFAULT_SANDBOX, dispatchSetup, dispatchPreference, contextSetup, budgetDefaultsSetup, personaModelsSetup, workerDefaultsSetup, readWorkerDefaults, normalizeRequestedModel, isSupportedReasoningEffort, ensureBrowserApproval, ensureComputerUseApproval, ensureProjectDocs, projectDocsSetup, SANDBOX_MODES } from "./lib/setup-config.mjs";
 import { budgetLimit, newJobBudget } from "./lib/job-budget.mjs";
-import { listModels, readModelCache, renderModels } from "./lib/models.mjs";
+import { listModels, readModelCache, readModelSnapshot, renderModels } from "./lib/models.mjs";
 import { ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_DEFAULT_EFFORT, ensureAntigravityAvailable, listAntigravityModels, resolveAntigravityExecutable, runAntigravityTurn } from "./lib/antigravity.mjs";
 import { acpExecutable, acpProcessGone, isAntigravityJob, stopOrphanedAcpGroup } from "./lib/acp-process.mjs";
 import { acpSetting, jobBackend, normalizeBackend, validateAntigravityTask } from "./lib/backends.mjs";
 import { activityReader, formatActivity, redactActivity, snippet } from "./lib/activity.mjs";
-import { JobRuntime, ACTIVE, OWNER_GRACE_MS, seconds, ownerId, renewLease, requestCancel, answerQuestion, progressSnapshot, leaseExpiryReport, continuationReport, fullReport, directReport, envelopeBytes, adoptJob, ownershipNotice } from "./lib/job-runtime.mjs";
+import { JobRuntime, ACTIVE, OWNER_GRACE_MS, seconds, ownerId, renewLease, requestCancel, answerQuestion, progressSnapshot, storedWorkerReport, leaseExpiryReport, continuationReport, fullReport, directReport, envelopeBytes, adoptJob, ownershipNotice } from "./lib/job-runtime.mjs";
 import { reserveAgentName, releaseAgentName, releaseSpawnReservation } from "./lib/agent-names.mjs";
 import { latestThreadJob, startedThreadSettings, recordedThreadSettings, requestGrantsInSession, resolveThreadInheritance, resolveWorkerTarget, escapeDiagnosticControls } from "./lib/worker-resolve.mjs";
 import { writeSessionMarker } from "./lib/session-markers.mjs";
@@ -36,6 +36,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { parseSessionArgs, splitRawArgumentString, splitReviewArgumentString } from "./lib/args.mjs";
@@ -80,6 +81,7 @@ import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
   readStoredJob,
+  reconcileDeadReviewWrapper,
   resolveCancelableJob,
   resolveResultJob,
   sortJobsNewestFirst,
@@ -270,6 +272,8 @@ Check isolated runtime readiness or change setup; --help, -h exits without chang
   --default-model <model|default>  Worker model (built-in gpt-6-astra).
   --default-effort <effort|default>  Worker effort (built-in xhigh).
   --role-model <id=model[:effort]|id=default>  Save or reset a role override (repeatable).
+  --persona-model <id=model[:effort]|id=default>  Save or reset a roundtable persona (repeatable).
+    Exact catalog names win. Use id=vendor:v1@ or id=vendor:v1@high for a literal colon even offline.
   --ultra-routine-model <model|default>  Legacy shortcut that sets the model of the routine roles. Prefer --role-model.
     Model/effort defaults may combine with each other and --dry-run, but no other setup changes.
   --transport <http|websocket|status>  Runtime transport; --project-docs <claude-md|agents-only>  CLAUDE.md fallback.
@@ -414,6 +418,7 @@ Set or inspect roundtable orchestration for this Claude session (default action:
   on replaces another active mode; off disables roundtable only.
   --intensity light|standard|deep|full  Default intensity for on (fresh default standard).
   start --high-stakes  Use the high-stakes model for each seat without a per-room model.
+  start --persona-model id=model[:effort]  Override one seat. Use id=vendor:v1@ or id=vendor:v1@high for a literal colon.
   --roles id,id  Unique persona ids for on; otherwise the chair recommends a roster.
   --for-command  With status, print a versioned task-only protocol Read instruction.
   --cwd, -C <dir>  Workspace; --session <id>  Override the Claude session id.
@@ -544,6 +549,7 @@ function firstMeaningfulLine(text, fallback) {
 }
 
 async function buildSetupReport(cwd, actionsTaken = []) {
+  requireSafetyPreferences();
   const SETUP_READINESS_TIMEOUT_MS = 45000, TOOL_VERSION_TIMEOUT_MS = 10000;
   const deadline = Date.now() + SETUP_READINESS_TIMEOUT_MS;
   const workspaceRoot = resolveWorkspaceRoot(cwd);
@@ -726,8 +732,8 @@ async function handleSetup(argv) {
   }
   if (["default-model", "default-effort", "ultra-routine-model"].some(key => options[key] !== undefined)) {
     if (options["default-mode"] !== undefined || options["default-sandbox"] !== undefined || options["sync-tools"] || options.transport !== undefined || options["browser-approval"] !== undefined || options["allow-browser-origin"] || options["revoke-browser-origin"] || options["list-browser-origins"] || computerUseFlags || options["project-docs"] !== undefined || options["enable-review-gate"] || options["disable-review-gate"]) throw new Error("Run --default-model, --default-effort and --ultra-routine-model separately from other setup changes.");
-    const report = workerDefaultsSetup({ defaultModel: options["default-model"], defaultEffort: options["default-effort"], ultraRoutineModel: options["ultra-routine-model"], dryRun: Boolean(options["dry-run"]) });
-    outputChange(report);
+    const { table, ...report } = workerDefaultsSetup({ defaultModel: options["default-model"], defaultEffort: options["default-effort"], ultraRoutineModel: options["ultra-routine-model"], cwd, dryRun: Boolean(options["dry-run"]) });
+    outputChange(report, table);
     return;
   }
   if (options["default-mode"] !== undefined) {
@@ -816,6 +822,14 @@ function ensureCodexAvailable(cwd) {
   if (!availability.available) {
     throw new Error(codexRuntimeDiagnostic(cwd, availability).guidance);
   }
+  return availability;
+}
+
+// Keep the probe local to this dispatch. A changed pin, executable, working
+// directory or environment requires the runner's own availability check.
+function taskProbeIdentity(cwd) {
+  try { return { cwd, binary: resolveCodexRuntimeIdentity(), env: { ...process.env } }; }
+  catch { return null; }
 }
 
 function buildNativeReviewTarget(target) {
@@ -1148,7 +1162,8 @@ async function executeTaskRun(request) {
   requireTaskRequest(request.prompt ?? "", request.resumeLast, request.threadId);
   const workspaceRoot = request.workspaceRoot ?? resolveWorkspaceRoot(request.cwd);
   const backend = normalizeBackend(request.backend);
-  if (backend === "codex") ensureCodexAvailable(request.cwd);
+  const probe = backend === "codex" ? taskProbeIdentity(request.cwd) : null;
+  const availability = backend === "codex" ? ensureCodexAvailable(request.cwd) : null;
 
   const taskMetadata = buildTaskRunMetadata({
     backend,
@@ -1216,6 +1231,7 @@ async function executeTaskRun(request) {
   try {
     if (!request.detached) runtime.abort.signal.throwIfAborted();
     result = await (backend === "antigravity" ? runAntigravityTurn : runAppServerTurn)(workspaceRoot, {
+    ...(probe && isDeepStrictEqual(probe, taskProbeIdentity(workspaceRoot)) ? { availability } : {}),
     // Without a resolved path the runner checks the request directory again and
     // fails before launch; it never falls back to the workspace root.
     ...(backend === "antigravity" ? { requestCwd: request.cwd, modelDefault: request.modelDefault, effortDefault: request.effortDefault, ...(executable ? { executable } : {}) } : {}),
@@ -1260,15 +1276,16 @@ async function executeTaskRun(request) {
     catch { /* Freezing the budget cannot prevent publishing a completed turn. */ }
   }
   } catch (error) {
-    if (!runtime.reason) throw error;
     const saved = readStoredJob(workspaceRoot, request.jobId);
+    if (!runtime.reason && saved?.cancelRequested) runtime.stop(saved.cancelRequested.reason);
+    if (!runtime.reason) throw error;
     // The submission record is written before turn/start is sent. A stop that
     // ends the job without one (before or during thread start) sent no turn:
     // nothing is left running, so the interruption is confirmed rather than
     // awaiting a turn outcome.
-    const notStarted = backend !== "antigravity" && !saved.turnId && !saved.turnSubmission;
+    const notStarted = !saved.turnId && saved.turnSubmission === null;
     result = { status: 1, threadId: saved.threadId, turnId: saved.turnId, finalMessage: "Task interrupted.", touchedFiles: [],
-      turnEnded: notStarted, ...(notStarted ? { turnResolution: "notStarted" } : {}) };
+      turnEnded: notStarted, ...(notStarted ? { turnResolution: "notStarted", interruptionConfirmed: true } : {}) };
   } finally {
     try {
       const saved = readStoredJob(workspaceRoot, request.jobId);
@@ -1277,7 +1294,7 @@ async function executeTaskRun(request) {
       // observed after capture completed must not claim an interrupt was sent.
       updateJob(workspaceRoot, request.jobId, current => ({
         turnInterruptAttempted: backend === "antigravity" ? Boolean(result?.turnInterruptAttempted ?? current.turnInterruptAttempted) : Boolean(current.backgroundTerminals),
-        turnInterrupted: backend === "antigravity" ? Boolean(result?.turnEnded && result?.turn?.status === "interrupted") : Boolean(current.backgroundTerminals && result?.turnEnded && result?.turn?.status === "interrupted")
+        turnInterrupted: backend === "antigravity" ? Boolean(result?.turnInterruptAttempted && result.turnEnded && result.turn?.status === "interrupted") : Boolean(current.backgroundTerminals && result?.turnEnded && result?.turn?.status === "interrupted")
       }));
     } finally { runtime.close(); }
   }
@@ -1331,7 +1348,7 @@ function buildTaskExecution(result, request, taskMetadata = { title: "Codex Task
     approvedBrowserOrigins: result.approvedBrowserOrigins ?? request.approvedBrowserOrigins ?? [],
     approvedComputerApps: result.approvedComputerApps ?? request.approvedComputerApps ?? [],
     blockers: result.blockers ?? [],
-    commandExecutions: boundCommandOutput(result.commandExecutions ?? []),
+    ...(Array.isArray(result.commandExecutions) ? { commandExecutions: boundCommandOutput(result.commandExecutions) } : {}),
     ...(result.usage ? { usage: result.usage } : {}),
     ...(result.unconsumedSteers?.length ? { unconsumedSteers: result.unconsumedSteers } : {}),
     ...(typeof result.notice === "string" && result.notice.trim() ? { notice: result.notice } : {}),
@@ -1442,6 +1459,7 @@ function getJobKindLabel(kind, jobClass) {
 function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false }) {
   return createJobRecord({
     id: generateJobId(prefix),
+    round: 1,
     kind,
     kindLabel: getJobKindLabel(kind, jobClass),
     title,
@@ -1481,6 +1499,21 @@ function persistedForkImport(job) {
       forkLabel: job.forkLabel ?? "imported Claude conversation (fidelity not verified)"
     }
   };
+}
+
+// Older records lack a round. Walk the known chain once at reservation time,
+// stopping at a recorded round, a pruned ancestor or a cycle.
+function followUpRound(previous, candidates) {
+  const seen = new Set();
+  let byId;
+  while (previous && !seen.has(previous.id)) {
+    if (Number.isSafeInteger(previous.round) && previous.round > 0) return seen.size + previous.round + 1;
+    seen.add(previous.id);
+    if (!previous.followUpOf) break;
+    byId ??= new Map(candidates.map(job => [job.id, job]));
+    previous = byId.get(previous.followUpOf);
+  }
+  return seen.size + 1;
 }
 
 function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, approvedBrowserOrigins = [], lifecycle = {}, approvedComputerApps = [], detached = false, identity = {}) {
@@ -1540,7 +1573,10 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, approvedBrows
         claimOwner: identity.nativeAgentName ? identity.dispatchNonce || record.id : null,
         onReserved: (name, release) => { releaseReservation = release ?? (() => releaseAgentName(record.sessionId, name)); } });
     if (identity.threadId) record.threadId = identity.threadId;
-    if (previous) record.followUpOf = previous.id;
+    if (previous) {
+      record.followUpOf = previous.id;
+      record.round = followUpRound(previous, candidates);
+    }
     if (identity.continued) record.continuationOf = identity.continued.id;
     state.jobs.unshift({ ...record, status: "queued", ...(identity.threadId ? { threadId: identity.threadId } : {}) });
   });
@@ -1713,14 +1749,22 @@ function spawnDetachedTaskWorker(cwd, jobId, workspaceRoot) {
   });
 }
 
-function enqueueBackgroundTask(cwd, job, request) {
+function enqueueBackgroundTask(cwd, job, request, waitOwner = null) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
   const root = job.workspaceRoot;
+  const launchToken = waitOwner ? randomUUID() : null;
   const queuedRecord = updateJob(root, job.id, current => {
     if (current.status !== "queued" || current.executionClaim || current.launchAttemptAt) throw new Error("Task reservation is no longer available for launch.");
+    const now = Date.now();
+    // The detached child can outlive the PID handshake. Publish its owner
+    // first, without taking back a reservation already adopted by another wait.
+    const attach = launchToken && current.ownerId === waitOwner && !current.ownerAttached && !current.cancelRequested &&
+      (!current.leaseExpiresAt || now < current.leaseExpiresAt);
     return { logFile, request, phase: current.phase ?? "queued", launchAttemptAt: nowIso(),
+      ...(attach ? { ownerAttached: true, ownerAttachedAt: now, ownerWaitPid: process.pid, ownerWaitToken: launchToken,
+        leaseRenewedAt: now, leaseExpiresAt: now + current.leaseSec * 1000 } : {}),
       ...(request.forked ? { threadId: request.threadId } : {}),
       ...(job.direct ? { direct: true } : {}) };
   });
@@ -1731,7 +1775,10 @@ function enqueueBackgroundTask(cwd, job, request) {
   } catch (error) {
     const current = updateJob(root, job.id, latest => {
       if (latest.status !== "queued" || latest.executionClaim) return null;
-      return error?.firstSpawnFailed === true ? abandonedLaunch(latest, error.message) : { launchUncertainAt: nowIso() };
+      if (error?.firstSpawnFailed !== true) return { launchUncertainAt: nowIso() };
+      const provisional = launchToken && latest.ownerId === waitOwner && latest.ownerWaitToken === launchToken && latest.ownerWaitPid === process.pid;
+      return { ...abandonedLaunch(latest, error.message),
+        ...(provisional ? { ownerAttached: false, ownerDetachedAt: Date.now(), ownerDetachReason: "returned" } : {}) };
     });
     recordFinishedJob(current);
     if (!current.executionClaim) throw error;
@@ -1740,6 +1787,7 @@ function enqueueBackgroundTask(cwd, job, request) {
     ? { pid: child.pid } : null);
 
   return {
+    launchToken: queuedRecord.ownerWaitToken === launchToken ? launchToken : null,
     payload: {
       jobId: queuedRecord.id,
       ...(queuedRecord.agentName ? { agentName: queuedRecord.agentName } : {}),
@@ -1801,7 +1849,7 @@ async function handleReviewCommand(argv, config) {
     jobClass: "review",
     summary: metadata.summary
   });
-  Object.assign(job, taskArtifactPaths(workspaceRoot, job.id));
+  Object.assign(job, taskArtifactPaths(workspaceRoot, job.id), { turnSubmission: null });
   await runForegroundCommand(
     job,
     async (progress) => {
@@ -1820,9 +1868,12 @@ async function handleReviewCommand(argv, config) {
         onProgress: progress,
         signal: runtime.abort.signal
       }); } catch (error) {
-        if (!runtime.reason) throw error;
         const stored = readStoredJob(workspaceRoot, job.id);
-        execution = { threadId: stored.threadId, turnId: stored.turnId, payload: { turnEnded: false } };
+        if (!runtime.reason && stored?.cancelRequested) runtime.stop(stored.cancelRequested.reason);
+        if (!runtime.reason) throw error;
+        const notStarted = !stored.turnId && stored.turnSubmission === null;
+        execution = { threadId: stored.threadId, turnId: stored.turnId,
+          payload: { turnEnded: notStarted, ...(notStarted ? { turnStatus: "notStarted" } : {}) } };
       } finally { runtime.close(); }
       if (runtime.reason) {
         Object.assign(execution.payload, { status: 1, interruptionReason: runtime.reason, interruptionConfirmed: execution.payload.turnEnded === true });
@@ -1880,11 +1931,13 @@ function handleReserveName(argv) {
 }
 
 const permissionFlags = ["claude-permission-mode", "native-cwd", "native-isolation"];
-const nativePermissionOptions = config => ({ ...config, internalValueOptions: [...(config.internalValueOptions ?? []), ...permissionFlags] });
-function taskPermissionPolicy(options, cwd, previous) {
-  if (permissionMappingSetup().permissionMapping !== "claude" || (options["claude-permission-mode"] === undefined && !previous)) return null;
-  const { file } = defaultSandboxSetup();
-  const configuredSandbox = fs.existsSync(file) ? readTomlField(fs.readFileSync(file, "utf8"), ["default_sandbox"]) : undefined;
+// Keep delivery flags out of the permission hook's public option lists.
+const deferAck = "native-defer-ack", inspectResult = "native-inspect";
+const nativePermissionOptions = config => ({ ...config, internalValueOptions: [...(config.internalValueOptions ?? []), ...permissionFlags],
+  booleanOptions: [...config.booleanOptions, deferAck] });
+function taskPermissionPolicy(options, cwd, previous, preferences = requireSafetyPreferences()) {
+  if (preferences.permission_mapping !== "claude" || (options["claude-permission-mode"] === undefined && !previous)) return null;
+  const configuredSandbox = preferences.default_sandbox;
   const confinement = permissionWorktree(cwd, { hostCwd: options["native-cwd"] ?? cwd,
     isolation: options["native-isolation"], worktree: previous?.worktree });
   // Older records did not distinguish an explicit ceiling; retain their grant
@@ -1968,10 +2021,10 @@ async function handleTask(argv) {
   } else if (declaredAgentType !== undefined && options.backend === "antigravity") {
     throw new Error(`The ${declaredAgentType} worker requires --backend codex; dispatch fugato:gemini-native for Antigravity.`);
   }
-  const budgetDefaults = budgetDefaultsSetup();
+  const preferences = requireSafetyPreferences();
   const budget = newJobBudget(
-    options["max-minutes"] !== undefined ? budgetLimit(options["max-minutes"], "max-minutes") : budgetDefaults.defaultMaxMinutes === "off" ? null : budgetDefaults.defaultMaxMinutes,
-    options["max-tokens"] !== undefined ? budgetLimit(options["max-tokens"], "max-tokens") : budgetDefaults.defaultMaxTokens === "off" ? null : budgetDefaults.defaultMaxTokens
+    options["max-minutes"] !== undefined ? budgetLimit(options["max-minutes"], "max-minutes") : preferences.default_max_minutes === "off" ? null : preferences.default_max_minutes,
+    options["max-tokens"] !== undefined ? budgetLimit(options["max-tokens"], "max-tokens") : preferences.default_max_tokens === "off" ? null : preferences.default_max_tokens
   );
   for (const flag of ["name", "agent-name"]) {
     if (/^(task|review|job)-/i.test(options[flag] ?? "")) {
@@ -2182,19 +2235,19 @@ async function handleTask(argv) {
   if (sandbox === "read-only" && write) throw new Error("--sandbox read-only cannot be combined with --write.");
   requireTaskRequest(prompt, resumeLast, threadId);
   if (!continued && sandbox === undefined) {
-    const configured = defaultSandboxSetup().defaultSandbox;
+    const configured = preferences.default_sandbox ?? BUILTIN_DEFAULT_SANDBOX;
     if (options.write === false) sandbox = "read-only";
     else if (write && configured === "read-only") sandbox = "workspace-write";
     else sandbox = configured;
   }
   const previousPolicy = previousRequest?.permissionPolicy ?? (recordedSandbox === "read-only" && options["claude-permission-mode"] !== undefined ? { sandbox: recordedSandbox } : null);
-  const permissionPolicy = taskPermissionPolicy(options, cwd, previousPolicy);
+  const permissionPolicy = taskPermissionPolicy(options, cwd, previousPolicy, preferences);
   if (permissionPolicy) sandbox = permissionPolicy.sandbox;
   const turnSandbox = options["turn-sandbox"];
   const effective = turnSettings(sandbox, permissionPolicy, turnSandbox);
   if (backend === "antigravity") {
     validateAntigravityTask({ options, ...effective, budget });
-    if (permissionMappingSetup().permissionMapping === "claude") throw new Error("Antigravity ACP does not support Claude permission mapping. Use a Codex worker while permission mapping is enabled.");
+    if (preferences.permission_mapping === "claude") throw new Error("Antigravity ACP does not support Claude permission mapping. Use a Codex worker while permission mapping is enabled.");
   }
   write = sandbox !== "read-only";
   const agentType = contextRequest?.agentType ?? declaredAgentType ?? (nativeAgentName ? (backend === "antigravity" ? "fugato:gemini-native" : "fugato:codex-native") : null);
@@ -2224,24 +2277,30 @@ async function handleTask(argv) {
     forkRequest = { forked: true, forkSourceSha256: sourceSha256, forkSlice, forkImportId: importId,
       forkLabel: "imported Claude conversation (fidelity not verified)" };
   };
-  if (options.fork && !dispatchNonce) await importFork();
   // The browser is unrestricted by default: mirror the saved preference into
   // the browser runtime's own file before Codex starts (a no-op once written).
   if (backend === "codex") {
-    try { ensureBrowserApproval(); } catch (error) { process.stderr.write(`Browser approval preference not applied: ${error.message}\n`); }
+    const approvalErrors = Object.values(runtimeApprovalErrors());
+    if (approvalErrors.length) throw new Error(approvalErrors.map(error => error.message).join("\n"));
+    try { ensureBrowserApproval(); } catch (error) {
+      if (preferences.browser_approval === "ask") throw new Error(`Could not enforce browser_approval = "ask" in browser/config.toml. ${error.message}`);
+      process.stderr.write(`Browser approval preference not applied: ${error.message}\n`);
+    }
     // Computer Use: in mirror mode (the default) the apps the user marked "always
     // allow" in their Codex app are copied into the isolated runtime's own
     // approval file (read-only on ~/.codex; a no-op once in step).
     try { ensureComputerUseApproval(); } catch {
-      // Retry an interrupted mirror before starting the runtime. Persistent
-      // failures leave the old allowlist or a fully recorded new one; pending
-      // provenance is retained, so no partial grant becomes explicit consent.
-      try { ensureComputerUseApproval(); } catch (error) { process.stderr.write(`Computer Use approval preference not applied: ${error.message}\n`); }
+      // Retry once. Never start with a stale grant or an unverified allowlist.
+      try { ensureComputerUseApproval(); } catch (error) {
+        if (!error.computerUseWarning) throw error;
+        process.stderr.write(`Computer Use approval preference not applied: ${error.message}\n`);
+      }
     }
     // Project instructions: let Codex read CLAUDE.md where no AGENTS.md exists
     // (its own project_doc_fallback_filenames; a no-op once written).
     try { ensureProjectDocs(); } catch (error) { process.stderr.write(`Project instructions preference not applied: ${error.message}\n`); }
   }
+  if (options.fork && !dispatchNonce) await importFork();
   const taskMetadata = buildTaskRunMetadata({
     backend,
     prompt,
@@ -2307,14 +2366,14 @@ async function handleTask(argv) {
       return { job, request, reused: false, waitOwner };
     });
     if (reused) {
-      await waitForJob(workspaceRoot, job, { owner: waitOwner, timeoutSec: options["timeout-sec"], direct: true, quiet: options.quiet, toolUseId: dispatchToolUseId });
+      await waitForJob(workspaceRoot, job, { native: options[deferAck], owner: waitOwner, timeoutSec: options["timeout-sec"], direct: true, quiet: options.quiet, toolUseId: dispatchToolUseId });
       return;
     }
-    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    const { payload, launchToken } = enqueueBackgroundTask(cwd, job, request, options.follow || options.direct ? waitOwner : null);
     if (options.follow || options.direct) {
       // Native-like single call: submit, then stay attached as the owner until the
       // job ends, needs an answer, or the wait budget runs out.
-      await waitForJob(workspaceRoot, job, { owner: waitOwner, timeoutSec: options["timeout-sec"], feedLimit: options["feed-limit"], json: options.json, direct: options.direct, quiet: options.quiet, toolUseId: dispatchToolUseId });
+      await waitForJob(workspaceRoot, job, { native: options[deferAck], owner: waitOwner, launchToken, timeoutSec: options["timeout-sec"], feedLimit: options["feed-limit"], json: options.json, direct: options.direct, quiet: options.quiet, toolUseId: dispatchToolUseId });
       return;
     }
     if (options.detached) {
@@ -2440,17 +2499,6 @@ async function handleTaskWorker(argv) {
       }),
     { logFile }
   );
-}
-
-// Reports stored by earlier releases lack the run settings; fill them from the
-// recorded request so task/wait/result --report always show them.
-function withRunSettings(report, request) {
-  if (request?.backend === "antigravity") Object.assign(report, { backend: "antigravity", provider: "Google Antigravity" });
-  for (const key of ["model", "effort", "serviceTier"]) report[key] ??= request?.[key] ?? null;
-  if (request?.forked) {
-    for (const key of ["forked", "forkSourceSha256", "forkImportId", "forkLabel", "threadId"]) report[key] = request[key];
-  }
-  return report;
 }
 
 function processAlive(pid) {
@@ -2648,7 +2696,7 @@ function hasCapturedAnswer(result) {
   return Boolean(result?.structured || (typeof result?.rawOutput === "string" && result.rawOutput.trim()));
 }
 
-export async function reconcileLostTurn(workspaceRoot, job, { turnResult = null, interruptRequested = false, admittingJobId = null, isCurrent = () => true, privateWhenBusy = false } = {}) {
+export async function reconcileLostTurn(workspaceRoot, job, { turnResult = null, interruptRequested = false, admittingJobId = null, isCurrent = () => true, privateWhenBusy = false, deadline = null } = {}) {
   let stored = restoreMissingTaskRecord(workspaceRoot, job);
   if (!isCurrent(stored)) return { outcome: "unknown" };
   // Each ACP connection owns one process. A second connection cannot read
@@ -2676,7 +2724,7 @@ export async function reconcileLostTurn(workspaceRoot, job, { turnResult = null,
         ? { status: "failed", phase: "failed", pid: null, completedAt: nowIso(), errorMessage: "Worker exited before its turn outcome was recorded." } : null);
     }
     let result = turnResult ?? (stored.threadId ? await readAppServerTurn(workspaceRoot, stored, {
-      admittingJobId, privateWhenBusy: privateWhenBusy || Boolean(admittingJobId)
+      admittingJobId, privateWhenBusy: privateWhenBusy || Boolean(admittingJobId), deadline
     }) : { turnStatus: "notStarted" });
     if (!result) return recordTurnResolution(workspaceRoot, stored, "unknown", { status: "unknown", detail: "The recorded turn is not readable. It may not have been persisted; do not automatically rerun it." }, isCurrent);
     const ambiguous = { turnResolution: "unknown", recovery: { status: "unknown", detail: "The thread's recorded ownership is incomplete or ambiguous; no turn was attributed to this job." } };
@@ -2901,35 +2949,12 @@ async function handleStatus(argv) {
     : `${rendered}\nOlder finished jobs omitted in this scope: ${report.historyOmitted}\n`, options.json);
 }
 
-function storedWorkerReport(current, job = current) {
-  const report = { ...(current.report ?? buildWorkerReport({ threadId: current.threadId ?? null,
-    approvedBrowserOrigins: current.approvedBrowserOrigins ?? [], approvedComputerApps: current.approvedComputerApps ?? [],
-    ...(current.result?.codex ? { status: current.status === "completed" ? 0 : 1, rawOutput: current.result.codex.stdout } : {}),
-    ...(current.result ?? { status: 1, error: current.errorMessage ?? "No stored result." }) },
-  { jobId: job.id, rawOutputFile: job.rawOutputFile, resultFile: job.resultFile })) };
-  if (current.jobClass === "review") {
-    report.status = current.status;
-    // Review prose is not a worker status declaration or an input request.
-    delete report.question;
-    if (current.status === "completed") report.blockers = [];
-    if (current.result?.errorCode === "review_output_invalid") {
-      report.blockers = [{ code: "review_output_invalid", message: current.result.validationError }];
-    }
-    if (current.result?.errorCode === "review_wrapper_exited") {
-      report.blockers = current.result.blockers?.length
-        ? current.result.blockers
-        : [{ code: "review_wrapper_exited", message: current.result.error ?? current.errorMessage ?? "Review wrapper exited before its turn outcome was recorded." }];
-      if (current.recovery && !report.recovery) report.recovery = current.recovery;
-      if (current.turnResolution !== undefined && report.turnResolution === undefined) report.turnResolution = current.turnResolution;
-      if (current.result.turnEnded !== undefined && report.turnEnded === undefined) report.turnEnded = current.result.turnEnded;
-    }
-  }
-  return report;
-}
-
 async function handleResult(argv) {
-  const { options, positionals } = parseCommandInput(argv, COMMAND_OPTIONS.result);
+  const { options, positionals } = parseCommandInput(argv, {
+    ...COMMAND_OPTIONS.result, booleanOptions: [...COMMAND_OPTIONS.result.booleanOptions, inspectResult]
+  });
   validatePositionalArity(positionals, 1, "result");
+  const emit = options[inspectResult] ? outputResult : outputTrackedResult;
 
   let cwd = resolveCommandCwd(options);
   let reference = options.thread ?? positionals[0] ?? "";
@@ -2967,12 +2992,10 @@ async function handleResult(argv) {
       report.recovery = inferredNotice;
       report.notice = [report.notice, inferredNotice.detail].filter(Boolean).join(" ");
     }
-    Object.assign(withRunSettings(report, storedJob?.request), leaseExpiryReport(storedJob ?? job),
-      storedJob?.agentName ? { agentName: storedJob.agentName } : {});
     const output = options.details
       ? current.jobClass === "review" ? renderReviewDetails(fullReport(report, current), current) : fullReport(report, current)
       : directReport(report, current);
-    await outputTrackedResult(output, true, current, output.status);
+    await emit(output, true, current, output.status);
     process.exitCode = exitCodeForReport(output.status);
     return;
   }
@@ -2982,7 +3005,7 @@ async function handleResult(argv) {
     ...(inferredNotice && unconfirmedInferredTask(storedJob) ? { recovery: inferredNotice } : {})
   };
 
-  await outputTrackedResult(options.json ? payload : renderStoredJobResult(job, storedJob), options.json, storedJob ?? job);
+  await emit(options.json ? payload : renderStoredJobResult(job, storedJob), options.json, storedJob ?? job);
 }
 
 function handleTaskResumeCandidate(argv) {
@@ -3078,21 +3101,28 @@ async function handleCancel(argv) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const active = listJobs(workspaceRoot).filter(job => ACTIVE.has(job.status) &&
     (job.sessionId === undefined ? job.ownerId : job.sessionId) === sessionId);
-  const jobs = [];
-  for (const job of active) {
-    try { await cancelWorker(workspaceRoot, job.id, payload => jobs.push(payload), {
-      expect: current => (current.sessionId === undefined ? current.ownerId : current.sessionId) === sessionId
+  // Each invocation commits its session-checked stop synchronously, then
+  // waits here before polling, discovering handles or contacting a runtime.
+  let startConfirmation;
+  const batch = new Promise(resolve => { startConfirmation = resolve; });
+  const pending = active.map(async job => {
+    let outcome;
+    try { await cancelWorker(workspaceRoot, job.id, payload => { outcome = payload; }, {
+      batch, expect: current => (current.sessionId === undefined ? current.ownerId : current.sessionId) === sessionId
     }); }
     catch (error) {
-      jobs.push({ jobId: job.id, ...(job.agentName ? { agentName: job.agentName } : {}), status: "error", confirmation: "unconfirmed", detail: error.message });
+      outcome = { jobId: job.id, ...(job.agentName ? { agentName: job.agentName } : {}), status: "error", confirmation: "unconfirmed", detail: error.message };
       process.exitCode = 2;
     }
-  }
+    return outcome;
+  });
+  startConfirmation(Date.now() + 6000);
+  const jobs = await Promise.all(pending);
   const payload = { workspaceRoot, sessionId, jobs, ...(jobs.length ? {} : { detail: "No active jobs for this Claude session in this workspace." }) };
   outputCommandResult(payload, jobs.length ? `${jobs.map(job => JSON.stringify(job, null, 2)).join("\n")}\n` : `${payload.detail}\n`, options.json);
 }
 
-async function cancelWorker(cwd, reference, report, { expect = null } = {}) {
+async function cancelWorker(cwd, reference, report, { expect = null, batch = null } = {}) {
   let namedWorker = false;
   let selectedTarget;
   const reportOutcome = current => {
@@ -3158,8 +3188,9 @@ async function cancelWorker(cwd, reference, report, { expect = null } = {}) {
       }
       // Give the live worker its chance to send session/cancel on the original
       // connection. A dead worker can no longer signal its orphaned group.
-      for (const deadline = Date.now() + 6000; Date.now() < deadline && ACTIVE.has(current.status)
-          && (!current.pid || processAlive(current.pid));) {
+      const deadline = batch ? await batch : Date.now() + 6000;
+      while (Date.now() < deadline && ACTIVE.has(current.status)
+          && (!current.pid || processAlive(current.pid))) {
         await sleep(100);
         current = readStoredJob(snapshot.workspaceRoot, stored.id);
       }
@@ -3175,13 +3206,14 @@ async function cancelWorker(cwd, reference, report, { expect = null } = {}) {
       reportOutcome(readStoredJob(snapshot.workspaceRoot, stored.id));
       return;
     }
-    if (stored && !ACTIVE.has(stored.status) && !unresolvedTask(stored)) {
+    const recovering = unresolvedTask(stored);
+    if (stored && !ACTIVE.has(stored.status) && !recovering) {
       reportOutcome(stored);
       return;
     }
     // Save intent before handle discovery or an interrupt can race recovery.
     // Keep a protected launch reservation index-only until its launcher writes.
-    if (unresolvedTask(stored)) {
+    if (recovering) {
       if (readStoredJob(snapshot.workspaceRoot, stored.id)) {
         const current = requestCancel(snapshot.workspaceRoot, stored.id, "cancelled_by_user", { expect });
         if (!current) { reportUnchanged(snapshot.workspaceRoot, stored); return; }
@@ -3192,15 +3224,19 @@ async function cancelWorker(cwd, reference, report, { expect = null } = {}) {
         let current, applied = false;
         updateState(snapshot.workspaceRoot, state => {
           current = state.jobs.find(job => job.id === stored.id);
-          if (current && (!expect || expect(current))) { current.cancelRequested = cancelRequested; applied = true; }
+          if (current && ACTIVE.has(current.status) && (!expect || expect(current))) {
+            current.cancelRequested ??= cancelRequested;
+            applied = true;
+          }
         });
-        if (expect && !applied) { reportUnchanged(snapshot.workspaceRoot, current ?? stored); return; }
-        stored = { ...stored, cancelRequested };
+        if (!applied) { reportUnchanged(snapshot.workspaceRoot, current ?? stored); return; }
+        stored = current;
       }
     }
-    if (stored && !stored.turnId) {
+    const deadline = batch && recovering ? await batch : null;
+    if (recovering && !stored.turnId) {
       if (unresolvedTask(stored)) {
-        await reconcileLostTurn(snapshot.workspaceRoot, stored);
+        await reconcileLostTurn(snapshot.workspaceRoot, stored, { deadline });
         stored = readStoredJob(snapshot.workspaceRoot, stored.id) ?? stored;
       }
       if (stored.recovered && stored.recovery?.turnStatus === "notStarted") {
@@ -3208,7 +3244,7 @@ async function cancelWorker(cwd, reference, report, { expect = null } = {}) {
         const otherOwner = inventory.jobs.find(candidate => candidate.id !== stored.id &&
           (processAlive(candidate.pid) || (candidate.turnId && (ACTIVE.has(candidate.status) || unresolvedTask(candidate)))));
         const backgroundTerminals = stored.threadId && inventory.complete && !otherOwner
-          ? await cleanAppServerBackgroundTerminals(snapshot.workspaceRoot, stored.threadId)
+          ? await cleanAppServerBackgroundTerminals(snapshot.workspaceRoot, stored.threadId, deadline)
           : { cleaned: !stored.threadId, detail: stored.threadId ? "Cleanup deferred: another job may own this thread's terminals." : null };
         const committed = updateJob(snapshot.workspaceRoot, stored.id, () => ({ backgroundTerminals, turnInterruptAttempted: false, turnInterrupted: false }));
         const payload = { jobId: stored.id, ...(stored.agentName ? { agentName: stored.agentName } : {}), status: committed.status, confirmation: "confirmed",
@@ -3217,7 +3253,7 @@ async function cancelWorker(cwd, reference, report, { expect = null } = {}) {
         return;
       }
     }
-    if (unresolvedTask(stored) && !stored.turnId) {
+    if (recovering && unresolvedTask(stored) && !stored.turnId) {
       const payload = { jobId: stored.id, ...(stored.agentName ? { agentName: stored.agentName } : {}), status: "interrupt_unconfirmed", confirmation: "unconfirmed",
         turnInterruptAttempted: false, turnInterrupted: false, reason: "cancelled_by_user",
         detail: stored.recovery?.detail ?? "No unique turn handle could be discovered; cancellation is unconfirmed." };
@@ -3225,8 +3261,8 @@ async function cancelWorker(cwd, reference, report, { expect = null } = {}) {
       process.exitCode = 2;
       return;
     }
-    if (unresolvedTask(stored) && stored.threadId && stored.turnId) {
-      const interruption = await interruptAppServerTurn(snapshot.workspaceRoot, stored);
+    if (recovering && unresolvedTask(stored) && stored.threadId && stored.turnId) {
+      const interruption = await interruptAppServerTurn(snapshot.workspaceRoot, stored, deadline);
       const attempted = interruption.attempted && Boolean(interruption.transport);
       const interrupted = attempted && interruption.result?.turnStatus === "interrupted";
       updateJob(snapshot.workspaceRoot, stored.id, () => ({ backgroundTerminals: interruption.backgroundTerminals,
@@ -3258,14 +3294,15 @@ async function cancelWorker(cwd, reference, report, { expect = null } = {}) {
     return;
   }
   appendLogLine(job.logFile, "Cancelled by user: interrupt requested; awaiting confirmation.");
-  for (const deadline = Date.now() + 6000; ACTIVE.has(current.status) && Date.now() < deadline;) {
+  const deadline = batch ? await batch : Date.now() + 6000;
+  while (ACTIVE.has(current.status) && Date.now() < deadline) {
     if (current.pid && unresolvedTask(current)) break;
     await sleep(100);
     current = readStoredJob(workspaceRoot, job.id);
   }
   if (current.pid && unresolvedTask(current)) {
     // The worker accepted the stop but died before publishing confirmation.
-    return cancelWorker(workspaceRoot, job.id, report, { expect });
+    return cancelWorker(workspaceRoot, job.id, report, { expect, batch });
   }
   reportOutcome(current);
 }
@@ -3384,7 +3421,7 @@ function attachOwnerWait(workspaceRoot, id, owner, token, answer, toolUseId) {
     const hasPid = Number.isSafeInteger(current.ownerWaitPid) && current.ownerWaitPid > 0;
     const live = current.ownerAttached && now - (current.leaseRenewedAt ?? 0) < OWNER_GRACE_MS &&
       (!hasPid || processAlive(current.ownerWaitPid));
-    if (live) throw new Error("An owner wait is already attached; no new wait was attached or answer sent.");
+    if (live && (current.ownerWaitPid !== process.pid || current.ownerWaitToken !== token)) throw new Error("An owner wait is already attached; no new wait was attached or answer sent.");
     return { ...deliveryBinding(current, toolUseId), ownerAttached: true, ownerAttachedAt: now, ownerDetachedAt: null, ownerDetachReason: null,
       ownerWaitPid: process.pid, ownerWaitToken: token,
       leaseRenewedAt: now, leaseExpiresAt: now + (current.leaseSec ?? 180) * 1000,
@@ -3410,23 +3447,27 @@ function updateOwnerWait(workspaceRoot, id, owner, token, reason = null) {
   return result;
 }
 
-async function waitForJob(workspaceRoot, job, { owner, timeoutSec, minIntervalSec, afterQuestion, feedLimit, json, direct, quiet, answer, details, toolUseId }) {
+async function waitForJob(workspaceRoot, job, { native, owner, launchToken, timeoutSec, minIntervalSec, afterQuestion, feedLimit, json, direct, quiet, answer, details, toolUseId }) {
   const timeout = seconds(timeoutSec, direct ? WAIT_MAX_SEC : WAIT_DEFAULT_SEC, "--timeout-sec", WAIT_MAX_SEC);
   const feedMax = feedLimit === undefined ? FEED_LIMIT_DEFAULT : /^\d+$/.test(String(feedLimit)) ? Number(feedLimit) : (() => { throw new Error("--feed-limit must be a non-negative integer."); })();
   let streamed = 0;
   const minimum = minIntervalSec === undefined ? null : seconds(minIntervalSec, 10, "--min-interval-sec", WAIT_MAX_SEC);
   if (direct || details) json = true;
   const reader = activityReader(owner), started = Date.now(), activity = [];
-  let recoveryRetryAt = 0, recoveryBackoffMs = 1000;
+  let recoveryRetryAt = 0, recoveryBackoffMs = 1000, lastRecoveryKey, lastRecovery;
+  const recoveryHandle = current => JSON.stringify([current.threadId, current.turnId, current.pid,
+    current.turnSubmission, current.cancelRequested, current.acpProcessPid, current.acpProcessExited]);
+  const recoveryKey = current => JSON.stringify([recoveryHandle(current), current.status,
+    current.turnResolution, current.recovery?.status]);
   let cursor = 0, initialized = false;
   const persistCursor = () => updateJob(workspaceRoot, job.id, stored => fs.existsSync(resolveJobFile(workspaceRoot, job.id))
     ? { activityCursors: { ...stored.activityCursors, [reader]: Math.max(cursor, stored.activityCursors?.[reader] ?? 0) } } : null);
   let renewalTimer = null, renewalError = null, outputError = null, detachReason = null;
   let finalWrite = null, stopping = false;
   const stopRenewal = () => { clearTimeout(renewalTimer); renewalTimer = null; };
-  const waitToken = owner ? randomUUID() : null;
-  let attached = false;
-  const startPpid = process.ppid;
+  const waitToken = launchToken ?? (owner ? randomUUID() : null);
+  let attached = Boolean(launchToken);
+  const startPpid = launchToken ? LAUNCH_PARENT_PID : process.ppid;
   // An owner that leaves abnormally cannot tell the worker; mark the detach so the
   // worker interrupts after the grace period unless a replacement wait re-attaches.
   const detach = reason => { stopRenewal(); if (attached && !detachReason) { detachReason = reason; try { updateOwnerWait(workspaceRoot, job.id, owner, waitToken, reason); } catch { /* best effort */ } } };
@@ -3439,7 +3480,7 @@ async function waitForJob(workspaceRoot, job, { owner, timeoutSec, minIntervalSe
       ...(current.threadId ? { continuationCommand: continuationReport({ ...current, direct: true }).continuationCommand } : {}) };
     // Native dispatches persist their nonce before startup. The host discards
     // an aborted process stream; the adapter marks the stop it actually returns.
-    if (writeDirectLineSync(details ? fullReport(stopped, current) : directReport(stopped, current)) && !current.dispatchNonce) {
+    if (writeDirectLineSync(details ? fullReport(stopped, current) : directReport(stopped, current)) && !native && !current.dispatchNonce) {
       markReportEmitted(current, stopped.status);
     }
   };
@@ -3481,7 +3522,9 @@ async function waitForJob(workspaceRoot, job, { owner, timeoutSec, minIntervalSe
       if (direct) directOutputStarted = true;
       finalWrite = writeLine(line).then(() => {
         if (json && activity.length) persistCursor();
-        markReportEmitted(current, output.status);
+        // Only an adapter that explicitly took responsibility for delivery
+        // waits for Claude's acceptance. Older adapters also pass --native-cwd.
+        if (!native) markReportEmitted(current, output.status);
       });
       await finalWrite;
     }
@@ -3499,16 +3542,17 @@ async function waitForJob(workspaceRoot, job, { owner, timeoutSec, minIntervalSe
       ...(activityOmitted ? { activityOmitted } : {}), ...(activityEvicted ? { activityEvicted } : {}) };
   };
   try {
-    // Keep the same immediate renewal and <= 1 s cadence, independent of output.
+    // Attachment already renewed the lease. Keep the <= 1 s cadence independent of output.
     // Check the parent here too: a blocked final/feed write must never keep an
     // orphaned owner's lease alive. Signals and every detach clear this timer.
+    const renewalInterval = current => Math.min(1000, (current.leaseSec ?? 180) * 250);
     const renew = () => {
       if (detachReason) return;
       if (process.ppid !== startPpid) { void stopOwner("parent_exit"); return; }
       try {
         const current = updateOwnerWait(workspaceRoot, job.id, owner, waitToken);
         if (current.ownerId !== owner || current.ownerWaitToken !== waitToken || current.ownerWaitPid !== process.pid) { stopRenewal(); return; }
-        renewalTimer = setTimeout(renew, Math.min(1000, (current.leaseSec ?? 180) * 250));
+        renewalTimer = setTimeout(renew, renewalInterval(current));
       } catch (error) { renewalError = error; stopRenewal(); }
     };
     for (;;) {
@@ -3540,31 +3584,43 @@ async function waitForJob(workspaceRoot, job, { owner, timeoutSec, minIntervalSe
             ...(latest.report?.continuationCommand ? { report: { ...latest.report, ...continuationReport({ ...latest, direct: true }) } } : {}) });
         if (owner) {
           current = attachOwnerWait(workspaceRoot, job.id, owner, waitToken, answer, toolUseId);
-          attached = current.ownerWaitToken === waitToken;
-          if (attached) renew();
+          attached = current.ownerId === owner && current.ownerWaitToken === waitToken && current.ownerWaitPid === process.pid;
+          if (attached) renewalTimer = setTimeout(renew, Math.max(0, current.leaseRenewedAt + renewalInterval(current) - Date.now()));
         }
         initialized = true;
       }
       const moved = ownershipNotice(current, owner);
       if (moved) { detachReason = "moved"; stopRenewal(); await finish({ ...moved, ...reported(), cursor }, 2); return; }
       if (attached && current.ownerWaitToken !== waitToken) { stopRenewal(); throw new Error("This owner wait was replaced; the replacement is responsible for waiting."); }
+      if (current.jobClass === "review" && ACTIVE.has(current.status)) {
+        current = reconcileDeadReviewWrapper(workspaceRoot, current) ?? current;
+      }
       let recovery = null;
       if (needsAcpRecovery(current) || unresolvedTask(current)) {
-        let resolution;
+        // Keep polling local state at feed speed. Only repeated remote reads
+        // back off, and a changed handle or stop must be observed immediately.
+        if (lastRecoveryKey !== recoveryKey(current)) { recoveryRetryAt = 0; recoveryBackoffMs = 1000; }
         if (Date.now() >= recoveryRetryAt) {
-          resolution = await reconcileLostTurn(workspaceRoot, current);
+          const handle = recoveryHandle(current);
+          const resolution = await reconcileLostTurn(workspaceRoot, current);
           current = readStoredJob(workspaceRoot, job.id);
           if (!current) continue;
-          // Unreachable turns remain protected, but an unavailable runtime
-          // must not receive a recovery request on every 100 ms snapshot tick.
-          if (resolution.recovery?.status === "unreachable") {
+          const key = recoveryKey(current);
+          if (key !== lastRecoveryKey || resolution.recovery?.status !== lastRecovery?.status) recoveryBackoffMs = 1000;
+          lastRecoveryKey = key;
+          lastRecovery = resolution.recovery;
+          if (handle !== recoveryHandle(current)) {
+            // A concurrent change during the read needs a fresh attempt too.
+            recoveryRetryAt = 0;
+            recoveryBackoffMs = 1000;
+          } else {
             recoveryRetryAt = Date.now() + recoveryBackoffMs;
             recoveryBackoffMs = Math.min(recoveryBackoffMs * 2, 30000);
-          } else { recoveryRetryAt = 0; recoveryBackoffMs = 1000; }
+          }
         }
         // A failed wrapper with a live or unknown turn is still pending. Keep
         // captured final answers and intentional stop outcomes deliverable.
-        if (unresolvedTask(current) && current.status === "failed") recovery = current.recovery ?? resolution?.recovery;
+        if (unresolvedTask(current) && current.status === "failed") recovery = current.recovery ?? lastRecovery;
       }
       const next = (current.activity ?? []).filter(event => event.seq > cursor);
       if (next[0]?.seq > cursor + 1) {
@@ -3601,12 +3657,11 @@ async function waitForJob(workspaceRoot, job, { owner, timeoutSec, minIntervalSe
           logFile: current.logFile, rawOutputFile: current.rawOutputFile, resultFile: current.resultFile,
           approvedBrowserOrigins: current.approvedBrowserOrigins ?? [], approvedComputerApps: current.approvedComputerApps ?? [],
           summary: recovery.detail, recovery: { ...recovery, recoveryCommand: blocker.recoveryCommand, cancelCommand: blocker.cancelCommand }, blockers: [blocker] }
-          : terminal ? { ...storedWorkerReport(current, job), ...leaseExpiryReport(current) } : progressSnapshot(current);
+          : terminal ? storedWorkerReport(current, job) : progressSnapshot(current);
         if (current.agentName) report.agentName = current.agentName;
         // Compact reports may contain captured commands and assistant snippets too.
         // Preserve handles/paths; redact only display text, never serialized JSON.
         if (terminal) {
-          withRunSettings(report, current.request);
           for (const key of ["verification", "keyFindings", "assumptions"]) {
             if (report[key]) report[key] = report[key].map(redactActivity);
           }
@@ -3640,7 +3695,7 @@ async function handleWait(argv) {
   const { workspaceRoot, job } = buildSingleJobSnapshot(selected.cwd, selected.reference);
   if (options.owner === undefined && (DUET_INVOCATION || positionals[0].toLowerCase() === job.agentName?.toLowerCase())) options.owner = selected.job.ownerId;
   checkLivePermission(options, workspaceRoot, job);
-  await waitForJob(workspaceRoot, job, { owner: options.owner, timeoutSec: options["timeout-sec"], minIntervalSec: options["min-interval-sec"], afterQuestion: options["after-question"], feedLimit: options["feed-limit"], json: options.json, direct: options.direct, quiet: options.quiet, details: options.details, toolUseId });
+  await waitForJob(workspaceRoot, job, { native: options[deferAck], owner: options.owner, timeoutSec: options["timeout-sec"], minIntervalSec: options["min-interval-sec"], afterQuestion: options["after-question"], feedLimit: options["feed-limit"], json: options.json, direct: options.direct, quiet: options.quiet, details: options.details, toolUseId });
 }
 
 async function handleSteer(argv) {
@@ -3672,7 +3727,7 @@ async function handleAnswer(argv) {
     checkLivePermission(options, workspaceRoot, job);
     const text = readStdinIfPiped();
     if (options.direct) {
-      await waitForJob(workspaceRoot, job, { owner: options.owner, afterQuestion: options.question,
+      await waitForJob(workspaceRoot, job, { native: options[deferAck], owner: options.owner, afterQuestion: options.question,
         timeoutSec: options["timeout-sec"], direct: true, quiet: options.quiet, answer: { questionId: options.question, text }, toolUseId });
       return;
     }
@@ -3766,8 +3821,11 @@ async function handleOrchestrationMode(argv, modeName) {
       ? `Usage: /fugato:${verb} ${usage}\nIf the arguments describe a task, Read both ${payload.protocolCoreFile} (core v${payload.protocolCoreVersion}) and ${payload.protocolFile} (${modeName} v${payload.protocolVersion}) before orchestrating; otherwise do not read them.\nFor this task, apply the core protocol and "${heading}". Task-prefix options override saved options; a one-shot task leaves the session mode unchanged.\n`
       : "";
     const defaultLine = defaultMode === "off" ? "" : `default mode: ${defaultMode} (fugato setup --default-mode)\n`;
+    const roles = personaModels ? null : effectiveRoleTable({ cwd: resolveCommandCwd(options) });
+    const fallbacks = roles ? modeCodexFallbacks(roles, modeName) : [];
     const modelLine = personaModels ? `persona models: ${Object.entries(personaModels).map(([id, entry]) => `${id} ${entry.model.value}/${entry.effort.value}`).join(", ")}`
-      : `models: roles ${formatRoleSummary(effectiveRoleTable({ cwd: resolveCommandCwd(options) }))}; roleless default ${models.model}/${models.effort}`;
+      : `models: roles ${formatRoleSummary(roles)}; roleless default ${models.model}/${models.effort}` +
+        (fallbacks.length ? `\nFor a required Codex participant, report the fallback and omit --role. ${fallbacks.join(", ")}` : "");
     const roomLine = latestRoom ? `latest room: ${latestRoom.roomId} (${latestRoom.status}, ${latestRoom.intensity}); needs the chair: ${latestRoom.attention.length}; members ${latestRoom.members.map(member => `${member.name}:${member.status} workspace ${member.workspace.path} (${member.workspace.hasChanges === null ? "changes unknown" : member.workspace.hasChanges ? "changed" : "clean"})`).join(", ")}; open items ${latestRoom.counts.openItems}\n` : "";
     const text = `${latestRoom ? renderAttention(latestRoom) : ""}${renderOrchestrationMode(mode, modeName)}\n${modelLine}\n${defaultLine}${roomLine}${preamble}`;
     outputCommandResult(payload, text, options.json);
@@ -3888,27 +3946,28 @@ async function handleRoundtable(argv) {
     : action === "close" ? ["title", "label", "selects", "unreviewed"] : action === "status" ? ["delivery"] : [], `roundtable ${action}`);
   if (action === "start") {
     const requestCwd = resolveCommandCwd(options), cwd = resolveWorkspaceRoot(requestCwd), overrides = {};
-    for (const value of options["persona-model"] ?? []) {
+    const settings = options["persona-model"] ?? [];
+    const catalog = settings.length ? readModelCache() : null, snapshot = settings.length ? readModelSnapshot() : null;
+    for (const value of settings) {
       const match = /^([^=]+)=(.+)$/.exec(value);
       if (!match || !PERSONA_IDS.includes(match[1])) throw new Error("--persona-model needs a known persona=model[:effort].");
-      const [, persona, setting] = match, separator = setting.lastIndexOf(":");
-      const suffix = separator < 0 ? null : setting.slice(separator + 1);
-      const hasEffort = suffix !== null;
-      const model = normalizeRequestedModel(hasEffort ? setting.slice(0, separator) : setting);
+      const [, persona, setting] = match;
+      const { model: slug, effort: suffix, hint = "" } = parseModelSetting(setting, catalog, snapshot);
+      const model = normalizeRequestedModel(slug);
       if (!model || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(model)) throw new Error("Invalid persona model.");
       const seatBackend = backendForModel(model);
       let effort;
-      if (hasEffort) {
+      if (suffix !== undefined) {
         const trimmed = suffix.trim().toLowerCase();
         if (!trimmed || (seatBackend === "antigravity" ? !GEMINI_EFFORTS.includes(trimmed) : !isSupportedReasoningEffort(trimmed))) {
           throw new Error(seatBackend === "antigravity"
-            ? `Invalid Gemini effort for ${persona}: ${suffix}. Use ${GEMINI_EFFORTS.join(", ")}.`
-            : "Invalid persona effort.");
+            ? `Invalid Gemini effort for ${persona}: ${suffix}. Use ${GEMINI_EFFORTS.join(", ")}.${hint}`
+            : "Invalid persona effort." + hint);
         }
         effort = trimmed;
       }
       if (Object.hasOwn(overrides, persona)) throw new Error(`Duplicate --persona-model for ${persona}.`);
-      overrides[persona] = { model, ...(hasEffort ? { effort } : {}) };
+      overrides[persona] = { model, ...(effort !== undefined ? { effort } : {}) };
     }
     const intensity = options.intensity ?? "standard";
     const roles = options.roles?.split(",").map(id => id.trim()) ?? INTENSITIES[intensity]?.roster ?? [];
@@ -4107,6 +4166,11 @@ async function handleDoctor(argv) {
 
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
+  // 1.12.1 also exits successfully here, with plain help instead of JSON.
+  if (subcommand === "help" && argv.length === 1 && argv[0] === "--native-capabilities") {
+    outputResult({ nativeReportFlags: [deferAck, inspectResult] }, true);
+    return;
+  }
   if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h") {
     printUsage();
     return;

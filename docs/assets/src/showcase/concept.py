@@ -1,5 +1,5 @@
 """How it works, drawn literally: Claude plans criteria and briefs, workers run, Claude accepts on evidence."""
-import os, sys
+import json, os, re, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.environ.get('ART_DIR', os.path.join(HERE, '..', 'fugato'))); sys.path.insert(0, HERE)
 from art import INK, Glyphs as SerifGlyphs, layout, load, stroke, svg
@@ -10,12 +10,15 @@ ITALIC_SEMI = load('CormorantGaramond-Italic.ttf', {'wght': 600})
 ITALIC = load('CormorantGaramond-Italic.ttf', {'wght': 500})
 ROMAN = load('CormorantGaramond.ttf', {'wght': 500})
 PAL = {
-    'light': dict(ink='#202725', muted='#5F6E66', hair='#B9C3BD', claude='#C0613D', ok='#2F8445', canvas='#FFFFFF',
-                  lanes=['#202725', '#3B4942', '#536D62']),
-    'dark': dict(ink='#F5F3EC', muted='#9CAC9F', hair='#46524C', claude='#D9805F', ok='#7CC08A', canvas='#0D1117',
-                 lanes=['#F5F3EC', '#C5CDC3', '#9CAC9F']),
+    'light': dict(ink='#2B2140', muted='#6B6590', hair='#C9C5DF', claude='#C25A22', ok='#2C7550', canvas='#FFFFFF',
+                  lanes=['#594659', '#594659', '#594659']),
+    'dark': dict(ink='#F7EFE9', muted='#A9A6D4', hair='#474B80', claude='#EE9355', ok='#8FD3A8', canvas='#0D1117',
+                 lanes=['#F3ECE2', '#F3ECE2', '#F3ECE2']),
 }
 MONO = 21
+# The same drawings as in the live pane.
+SPRITES = open(os.path.join(HERE, '..', '..', '..', '..', 'plugins', 'codex-live', 'hooks', 'sprites.ts')).read()
+INKS, WHOLE = (json.loads(re.search(rf'export const {name}[^=]*= (.*?);\n', SPRITES, re.S)[1]) for name in ('inks', 'whole'))
 
 
 class Page:
@@ -44,6 +47,14 @@ class Page:
                         self.add(f'<use href="#{gid}" x="{x + col * cw:.1f}" y="{y:.1f}" fill="{c}"/>')
                 col += 1
         return x + col * cw
+
+    def animal(self, theme, kind, pose, x, feet, size=4.0):
+        """Its feet stand on `feet`."""
+        rows = WHOLE[kind][pose]
+        for j, row in enumerate(rows):
+            for m in re.finditer(r'([a-z])\1*', row):
+                self.add(f'<rect x="{x + m.start() * size:.1f}" y="{feet - (len(rows) - j) * size:.1f}" width="{len(m[0]) * size:.1f}" '
+                         f'height="{size:.1f}" fill="{INKS[theme][m[1]]}" shape-rendering="crispEdges"/>')
 
     def line(self, x1, y1, x2, y2, color=None, width=1.6, dash=None):
         da = f' stroke-dasharray="{dash}"' if dash else ''
@@ -74,7 +85,8 @@ def concept(theme):
     pg = Page(theme)
     p = pg.p
     A, B, C = 0, 560, 1190
-    pg.text('Claude plans', 46, A, 52, ITALIC_SEMI)
+    e = pg.text('Claude plans', 46, A, 52, ITALIC_SEMI)
+    pg.animal(theme, 'claude', 'look', e + 16, 54)
     pg.text('Workers run', 46, B, 52, ITALIC_SEMI)
     pg.text('Claude accepts', 46, C, 52, ITALIC_SEMI)
     pg.text('acceptance criteria and one brief per worker', 25, A, 92, ROMAN, p['muted'])
@@ -101,11 +113,11 @@ def concept(theme):
         tone = p['lanes'][k]
         d = stroke(nx + 16, y - 7, nx + 16 + (lane_end - nx - 16) * 0.55, 9, lane_end, 18)
         pg.add(f'<path d="{d}" stroke="{tone}" stroke-width="3.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>')
+        # The worker walks along its line. When it has reported it lies down.
+        pg.animal(theme, 'codex', 'b' if state == 'running' else 'rest', lane_end - 46, y - 17)
         if state == 'running':
             pg.line(lane_end + 10, y - 16, B + 610, y - 16, p['claude'], 3.2, '2 9')
-            pg.add(f'<circle cx="{lane_end:.1f}" cy="{y - 16:.1f}" r="6.5" fill="{p["canvas"]}" stroke="{p["claude"]}" stroke-width="2.6"/>')
         else:
-            pg.add(f'<circle cx="{lane_end:.1f}" cy="{y - 16:.1f}" r="6.5" fill="{tone}"/>')
             pg.arrow(lane_end + 14, C - 14, y - 16, 'report' if k == 0 else None)
         pg.code([(role, p['muted'], False)], nx + 16, y + 26)
         # Claude accepts.

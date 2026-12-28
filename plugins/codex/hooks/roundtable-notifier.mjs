@@ -484,6 +484,12 @@ async function pruneRecords($, context, loop, deadline, lease, roomStatus) {
   }
 }
 
+// Cache only absence. A room write invalidates even a scan that was already
+// in progress. Positive scans still read the current membership on every pass.
+export function roomBindingChanged(session) {
+  for (const loop of loops.values()) if (loop.id.startsWith(session + ':')) delete loop.bindingScan;
+}
+
 async function deliveryPass($, loop, wake = false, token) {
   const { id } = loop;
   if (loop.busy || loops.get(id) !== loop) return;
@@ -494,14 +500,20 @@ async function deliveryPass($, loop, wake = false, token) {
     // No idle wake is possible without a native room binding. Ordinary tool
     // calls (including refused Agent calls) must not start companion processes.
     if (wake) {
+      if (loop.bindingScan?.empty) return;
+      const scan = loop.bindingScan = {};
       let bound = false;
       for (const key of await observed($, lease, () => $.store.keys())) {
         if (!key.startsWith(keyFor(context.session, ''))) continue;
         const state = await read($, key, lease);
         if (state.session === context.session && state.roundtable && isNativeType(state.type)) { bound = true; break; }
       }
-      if (!bound) return;
-    } else if (!await hasTimerWork($, context, loop, lease)) return;
+      if (!bound) { scan.empty = true; return; }
+    } else {
+      if (!await hasTimerWork($, context, loop, lease)) return;
+      // A room appeared in another hook instance.
+      delete loop.bindingScan;
+    }
     const start = await observed($, lease, () => $.clock.now());
     if (wake && start - (loop.lastDeliveryAt ?? -Infinity) < DELIVERY_INTERVAL_MS) return;
     if (wake) loop.lastDeliveryAt = start;
@@ -584,6 +596,7 @@ export async function startRoundtableNotifier($) {
 }
 
 export function registerRoundtableNotifier(on) {
+  for (const loop of loops.values()) delete loop.bindingScan;
   on('tool.call', async ($, e, next) => {
     let loop;
     if (!e.agentId) {

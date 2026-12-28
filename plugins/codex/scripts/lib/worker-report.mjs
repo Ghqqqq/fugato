@@ -6,19 +6,124 @@ import { classifyBrowserBlocker, classifyCodexError, classifyKnownBlockers, dedu
 
 export { classifyBrowserBlocker };
 
-const shorten = (text, max = 240) => snippet(text, max);
-// Targets are diagnostic excerpts. Strip URL userinfo while keeping scheme and
-// host, then keep the prefix up to the first credential and omit its tail,
-// including quoted, space-separated or escaped values.
+const shorten = (text, max = 240) => snippet(redactReportText(text), max);
 const URL_USERINFO = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s/?#'"`]+)@([^\s/?#'"`,;<>|&()@]+)/gi;
-const AUTH_CREDENTIAL = /\bauthorization["']?\s*[:=]\s*|\b(?:bearer|basic)\s+/i;
-const SECRET_ASSIGNMENT = /(?:^|[^a-z0-9])(?:token|(?:api|access)[-_]?key|(?:access|refresh)[-_]?token|password|passwd|(?:client[-_]?)?secret)["']?\s*[:=]\s*|--(?:token|api[-_]?key|password|secret)\s+/i;
-export function redactDenialCredentials(text) {
-  const withoutUserinfo = text.replace(URL_USERINFO, "$1[REDACTED]@$3");
-  const auth = AUTH_CREDENTIAL.exec(withoutUserinfo), assignment = SECRET_ASSIGNMENT.exec(withoutUserinfo);
-  const first = assignment && (!auth || assignment.index < auth.index) ? assignment : auth;
-  return first ? withoutUserinfo.slice(0, first.index + first[0].length) + "[REDACTED]" : withoutUserinfo;
+const PREFIXED_VALUE = /(?<![\w$<]|\$\{|process\.env\.)(?:npm_(?!config_|package_|lifecycle_|execpath\b|node_execpath\b)|gh[pousr]_|github_pat_|sk-|xox(?=[\w-]{2})|AKIA|eyJ)[\w+/=-]+(?:\.[\w+/=-]+)*/g;
+const AUTH_CREDENTIAL = /\bauthorization(?:\\?["'])?\s*[:=]\s*|\b(?:bearer|basic)\s+/;
+const SECRET_ASSIGNMENT = /(?<![a-z0-9])(?:token|(?:api|access)[-_]?key|(?:access|refresh)[-_]?token|password|passwd|(?:client[-_]?)?secret)(?:\\?["'])?\s*[:=]\s*/;
+const NPM_CREDENTIAL = /(?<![a-z0-9])_(?:auth(?:token)?|password)(?:\\?["'])?(?:\s*[:=]\s*|\s+)/;
+const SECRET_FLAG = /--(?:token|(?:access|refresh)[-_]?token|(?:api|access)[-_]?key|password|secret)(?:=|\s+)/;
+const CREDENTIALS = new RegExp([AUTH_CREDENTIAL, SECRET_ASSIGNMENT, NPM_CREDENTIAL, SECRET_FLAG].map(re => re.source).join("|"), "gi");
+const AUTH_SCHEME = /([a-z][a-z-]{1,31})[ \t]+/iy;
+const PLACEHOLDER = /^(?:\[REDACTED\]|\$\w+|\$\{\w+\}|<[\w.-]+>|process\.env\.\w+)$/;
+const BARE_VALUE = /(?:[^\s'"`\\,;|&()]|\\[^\r\n"'])+/y;
+
+// Read once from the end of a matched key. Preserve both JSON delimiters
+// and shell quotes, including JSON embedded in another string (\"...\").
+function credentialValue(text, index, command) {
+  const escaped = text[index] === "\\";
+  const quote = text[index + Number(escaped)];
+  if (quote === '"' || quote === "'") {
+    const start = index + (escaped ? 2 : 1);
+    let end = start;
+    while (end < text.length && text[end] !== "\n") {
+      if (escaped ? text[end] === "\\" && text[end + 1] === quote : text[end] === quote) {
+        return { start, end, next: end + (escaped ? 2 : 1), quoted: true };
+      }
+      if (escaped && text.startsWith("\\\\\\", end)) end += 4; // Embedded escaped quote or backslash
+      else end += text[end] === "\\" && end + 1 < text.length ? 2 : 1;
+    }
+    return { start, end, next: end, quoted: true };
+  }
+  BARE_VALUE.lastIndex = index;
+  const next = BARE_VALUE.exec(text) ? BARE_VALUE.lastIndex : index;
+  let end = next;
+  if (!command) {
+    const variable = text.slice(index, end).includes("${");
+    while (end > index && /[.!?:}\]]/.test(text[end - 1])) {
+      if (text.endsWith("[REDACTED]", end) || (variable && text[end - 1] === "}")) break;
+      end--;
+    }
+  }
+  return { start: index, end, next, quoted: false };
 }
+
+// -u belongs to curl only until the next unquoted shell separator. Scan
+// forwards even when thousands of curl mentions have no user argument.
+const CURL_TOKEN = /(?<![^\s/\\('"|;&`])curl(?:\.exe)?(?=\s)|(?<=\s)(?:-u[ \t]*|--user(?:=|[ \t]+))|\\.|["';|&\n]/g;
+function redactCurlUsers(text, mode) {
+  if (!text.includes("curl")) return text;
+  let active = false, quote = "", from = 0, result = "";
+  CURL_TOKEN.lastIndex = 0;
+  for (let match; (match = CURL_TOKEN.exec(text));) {
+    const token = match[0];
+    if (token.startsWith("curl")) { active = true; quote = ""; continue; }
+    if (!active) continue;
+    if (token === '"' || token === "'") {
+      if (!quote || quote === token) quote = quote ? "" : token;
+    } else if (!quote && /[;|&\n]/.test(token)) active = false;
+    else if (!quote && token.startsWith("-")) {
+      if (mode === "target") return text.slice(0, CURL_TOKEN.lastIndex) + "[REDACTED]";
+      let { start, end, next, quoted } = credentialValue(text, CURL_TOKEN.lastIndex, mode === "command");
+      CURL_TOKEN.lastIndex = next;
+      const colon = text.slice(start, next).indexOf(":");
+      if (colon < 0) continue;
+      start += colon + 1;
+      // Both -u "user:pass word" and -u user:"pass word" are valid.
+      if (!quoted && start === next) {
+        ({ start, end, next } = credentialValue(text, next, mode === "command"));
+        CURL_TOKEN.lastIndex = next;
+      }
+      if (start >= end || PLACEHOLDER.test(text.slice(start, end))) continue;
+      result += text.slice(from, start) + "[REDACTED]";
+      from = end;
+    }
+  }
+  return result + text.slice(from);
+}
+
+function looksLikeCredential(value) {
+  return value.length >= 12 && /[a-z]/i.test(value) && (/[0-9+/=]/.test(value)
+    || (/^[a-z]+$/i.test(value) && /[a-z]/.test(value) && /[A-Z]/.test(value) && value.length % 4 === 0));
+}
+
+// Denial targets are short diagnostic excerpts. Elsewhere preserve the
+// surrounding text. Explicit command arguments may contain short secrets,
+// while prose frequently describes a flag or type without supplying a value.
+function redactCredentials(value, mode) {
+  const target = mode === "target";
+  const text = redactCurlUsers(redactActivity(value).replace(URL_USERINFO, "$1[REDACTED]@$3"), mode);
+  let result = "", from = 0;
+  CREDENTIALS.lastIndex = 0;
+  for (let match; (match = CREDENTIALS.exec(text));) {
+    const header = /^authorization/i.test(match[0]);
+    AUTH_SCHEME.lastIndex = CREDENTIALS.lastIndex;
+    const scheme = header && !target && AUTH_SCHEME.exec(text);
+    if (scheme && !looksLikeCredential(scheme[1])) CREDENTIALS.lastIndex = AUTH_SCHEME.lastIndex;
+    if (!target && /\s$/.test(match[0]) && text.startsWith("--", CREDENTIALS.lastIndex)) continue;
+    const { start, end, next, quoted } = credentialValue(text, CREDENTIALS.lastIndex, mode === "command");
+    let first = start;
+    AUTH_SCHEME.lastIndex = start;
+    if (header && quoted && AUTH_SCHEME.exec(text)) first = AUTH_SCHEME.lastIndex;
+    const token = text.slice(first, end);
+    // A bare Basic scheme needs a token-like value to distinguish "basic checks".
+    if (/^basic/i.test(match[0]) && !quoted && !/[0-9_+/=-]|[a-z][A-Z]|[A-Z][a-z]/.test(token)) continue;
+    if (target) {
+      result = text.slice(0, CREDENTIALS.lastIndex) + "[REDACTED]";
+      from = text.length;
+      break;
+    }
+    CREDENTIALS.lastIndex = next;
+    if (!token || PLACEHOLDER.test(token) || (mode === "prose" && !quoted && !looksLikeCredential(token))) continue;
+    result += text.slice(from, first) + "[REDACTED]";
+    from = end;
+  }
+  return (result + text.slice(from)).replace(PREFIXED_VALUE, "[REDACTED]");
+}
+
+export const redactDenialCredentials = text => redactCredentials(text, "target");
+export const redactReportText = text => redactCredentials(text, "prose");
+export const redactCommandCredentials = text => redactCredentials(text, "command");
 
 // Runtime evidence comes from the job result. Older stored reports may only
 // have its bounded projection, in which case retain any earlier omission count.
@@ -32,7 +137,7 @@ export function denialReportFields(source, limit, guidanceLimit) {
     if (actions.length >= limit) { omitted++; continue; }
     actions.push({ code: shorten(entry.code ?? "approval_denied", 64) || "approval_denied", guidance,
       ...(typeof entry.tool === "string" ? { tool: shorten(entry.tool, 64) } : {}),
-      ...(typeof entry.target === "string" ? { target: shorten(redactDenialCredentials(entry.target), 200) } : {}) });
+      ...(typeof entry.target === "string" ? { target: snippet(redactDenialCredentials(entry.target), 200) } : {}) });
   }
   return {
     ...(actions.length ? { deniedActions: actions } : {}),
@@ -125,8 +230,33 @@ export function taskArtifactPaths(workspaceRoot, jobId) {
   return { rawOutputFile: `${base}.output.txt`, resultFile: `${base}.result.json` };
 }
 
+export function redactQuestion(question) {
+  if (typeof question === "string") return redactReportText(question);
+  const safe = { ...question };
+  for (const key of ["text", "answer", "guidance"]) {
+    if (typeof safe[key] === "string") safe[key] = redactReportText(safe[key]);
+  }
+  if (Array.isArray(safe.options)) safe.options = safe.options.map(redactReportText);
+  return safe;
+}
+
+export function redactBlocker(blocker) {
+  if (typeof blocker === "string") return redactReportText(blocker);
+  const safe = { ...blocker };
+  for (const key of ["message", "tool", "guidance", "app", "server", "origin"]) {
+    if (typeof safe[key] === "string") safe[key] = redactReportText(safe[key]);
+  }
+  if (typeof safe.target === "string") safe.target = redactDenialCredentials(safe.target);
+  const pending = safe.code === "thread_busy" && safe.answerCommand && safe.question?.kind === "action-approval";
+  if (safe.question && !pending) safe.question = redactQuestion(safe.question);
+  return safe;
+}
 // Structured blocker: { code, app? | tabId?, sessionId?, closed?, message? }; null fields are dropped.
-const blockerEntry = blocker => Object.fromEntries(Object.entries({ ...blocker, ...(typeof blocker.message === "string" ? { message: shorten(blocker.message) } : {}) }).filter(([, v]) => v !== null && v !== undefined));
+function blockerEntry(blocker) {
+  const safe = redactBlocker(blocker);
+  if (typeof safe.message === "string") safe.message = snippet(safe.message, 240);
+  return Object.fromEntries(Object.entries(safe).filter(([, v]) => v !== null && v !== undefined));
+}
 export const REPORT_LINE_BUDGET = 60;
 /** @type {[string, string | null, number][]} */
 const BUDGET_LISTS = [["touchedFiles", "touchedFilesOmitted", 1], ["keyFindings", null, 1], ["verification", null, 1], ["claimedVerification", null, 1], ["preExistingChanges", "preExistingChangesOmitted", 1], ["assumptions", null, 0], ["unconsumedSteers", "unconsumedSteersOmitted", 0], ["deniedActions", "deniedActionsOmitted", 1], ["blockers", "blockersOmitted", 1]];
@@ -146,13 +276,17 @@ function fitBudget(report) {
 }
 
 // Declared blockers and essential questions outrank a successful declaration.
-// Only an unfinished-work opening contradicts a structured "completed";
-// other summary content does not override the declared fields.
+// A structured summary can describe starting a service or working on Linux.
+// Reserve the override for a plan, an explicit non-start or a wait for input.
+const planOnly = /^(?:(?:I(?:['’]ll| will| (?:am going|plan) to)|Let me)\s+(?:first\s+)?(?:start|begin|inspect|check|review|investigate|implement|fix|run|look|read|analy[sz]e|update|make|test|verify|work)\b|我(?:将|会)(?:先|开始))/i;
+const notStarted = /^(?:I (?:have not|haven['’]t)|Work has not) (?:yet )?(?:started|begun)\b/i;
+const waitingForInput = /^(?:(?:I(?: am|['’]m) )?(?:waiting for|awaiting) (?:your |user |the user['’]s )?(?:answer|reply|response|input|approval|confirmation|decision|instructions?)\b|(?:我)?正在等待(?:你|您|用户))/i;
 function declaredStatus(structured) {
   if (structured.blockers.length) return "blocked";
   if (structured.question) return "needs_input";
   if (structured.status !== "completed") return structured.status;
-  return unfinishedOpening.test(structured.summary.trim()) ? "needs_input" : "completed";
+  const summary = structured.summary.trim();
+  return planOnly.test(summary) || notStarted.test(summary) || waitingForInput.test(summary) ? "needs_input" : "completed";
 }
 
 export function buildWorkerReport(payload, meta = {}) {
@@ -177,7 +311,7 @@ export function buildWorkerReport(payload, meta = {}) {
   // names the summary so the parent sees why.
   const declared = structured?.status === "blocked" && !structured.blockers.length && !known.length
     ? [{ code: "reported_blocked", message: structured.summary || "Codex reported blocked without details." }] : structured?.blockers ?? [];
-  const findings = structured ? structured.keyFindings : lines(prose);
+  const findings = structured ? structured.keyFindings : lines(redactReportText(prose));
   const touched = payload.touchedFiles ?? [];
   const commands = payload.commandExecutions ?? [];
   const preExisting = payload.preExistingChanges ?? [];
@@ -221,7 +355,7 @@ export function buildWorkerReport(payload, meta = {}) {
     threadId: payload.threadId ?? null,
     turnId: payload.turnId ?? null,
     exitCode: runtimeBlocker ? 2 : payload.status,
-    ...(runtimeBlocker && payload.error ? { error: redactActivity(payload.error) } : {}),
+    ...(runtimeBlocker && payload.error ? { error: redactReportText(payload.error) } : {}),
     sandbox: payload.sandbox ?? "unknown",
     approvalPolicy: payload.approvalPolicy ?? "unknown",
     // Run settings, so the parent can confirm e.g. that --fast took effect.
@@ -229,7 +363,7 @@ export function buildWorkerReport(payload, meta = {}) {
     effort: payload.effort ?? meta.request?.effort ?? null,
     serviceTier: payload.serviceTier ?? meta.request?.serviceTier ?? null,
     ...(payload.startupTimings ? { startupTimings: Object.entries(payload.startupTimings).map(([phase, value]) => `${phase}: ${value == null ? "unobserved" : typeof value === "number" ? `${value}ms` : `elapsed=${value.elapsedMs ?? "unknown"}ms${value.durationMs !== undefined ? ` duration=${value.durationMs}ms` : ""}`}`).join("; ") } : {}),
-    ...(payload.startupWarning ? { startupWarning: payload.startupWarning } : {}),
+    ...(payload.startupWarning ? { startupWarning: redactReportText(payload.startupWarning) } : {}),
     ...(payload.interruptionReason ? { interruptionReason: payload.interruptionReason, interruptionConfirmed: payload.interruptionConfirmed } : {}),
     approvedBrowserOrigins: origins.slice(0, 3),
     ...(origins.length > 3 ? { approvedBrowserOriginsOmitted: origins.length - 3 } : {}),
@@ -242,7 +376,7 @@ export function buildWorkerReport(payload, meta = {}) {
     preExistingChangesOmitted: Math.max(0, preExisting.length - 3),
     fileTrackingStatus: payload.fileTracking?.status ?? "partial",
     fileTrackingBasis: payload.fileTracking?.basis ?? "Reported file-change events only; no workspace snapshot.",
-    verification: commands.slice(origins.length ? -2 : -3).map(c => shorten(`${c.command ?? "command"}: exit ${c.exitCode ?? "unknown"}, ${c.status ?? "unknown"}`)),
+    verification: commands.slice(origins.length ? -2 : -3).map(c => snippet(`${redactCommandCredentials(c.command ?? "command")}: exit ${c.exitCode ?? "unknown"}, ${c.status ?? "unknown"}`, 240)),
     verificationBasis: "Captured command events; parent has not independently verified.",
     ...(structured?.verification.length ? { claimedVerification: structured.verification.slice(0, 3).map(s => shorten(s)) } : {}),
     keyFindings: findings.slice(0, structured ? 5 : findingsLimit).map(s => shorten(s)),

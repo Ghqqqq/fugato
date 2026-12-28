@@ -5,9 +5,9 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { resolveStateRoot, resolveStateDirForRoot, updateJob } from "./state.mjs";
+import { crewSessionWorkspaces } from "./crew-index.mjs";
 import { resolveIsolatedCodexHome } from "./codex-home.mjs";
-import { ACTIVE, directReport, progressSnapshot, leaseExpiryReport } from "./job-runtime.mjs";
-import { buildWorkerReport } from "./worker-report.mjs";
+import { ACTIVE, directReport, progressSnapshot, storedWorkerReport } from "./job-runtime.mjs";
 import { snippet } from "./activity.mjs";
 
 const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -64,7 +64,16 @@ function eligible(job, now) {
     && !(job.ownerAttached && processAlive(job.ownerWaitPid));
 }
 
-function sessionRecords(sessionId, env, select) {
+function* stateDirectories(root) {
+  const directory = fs.opendirSync(root);
+  try {
+    for (let entry; (entry = directory.readSync());) {
+      if (entry.isDirectory()) yield path.join(root, entry.name);
+    }
+  } finally { directory.closeSync(); }
+}
+
+function sessionRecords(sessionId, env, select, useCrew = false) {
   if (!id(sessionId)) throw new Error("Invalid session.");
   const root = resolveStateRoot(env);
   if (!fs.existsSync(root)) return [];
@@ -73,28 +82,25 @@ function sessionRecords(sessionId, env, select) {
   let entries = 0, bytes = 0;
   // Match listSessionJobs' current-session/workspace scope, with hard scan and
   // read bounds and strict parsing instead of its best-effort migration reads.
-  const directory = fs.opendirSync(root);
-  try {
-    for (let entry; (entry = directory.readSync());) {
-      if (++entries > 256) throw new Error("State scan limit.");
-      if (!entry.isDirectory()) continue;
-      const stateDir = path.join(root, entry.name), file = path.join(stateDir, "state.json");
-      if (!fs.existsSync(file)) continue;
-      const text = readRegular(file, { limit: 2 * 1024 * 1024 });
-      if (text === null || (bytes += Buffer.byteLength(text)) > 8 * 1024 * 1024) throw new Error("State read limit.");
-      const state = JSON.parse(text);
-      if (!object(state) || !Array.isArray(state.jobs) || state.jobs.length > 2000) throw new Error("Invalid state index.");
-      for (const job of state.jobs) {
-        if (!object(job)) throw new Error("Invalid job.");
-        if (sessionOf(job) !== sessionId || job.reportTracking !== 1 || !select(job)) continue;
-        if (!id(job.id) || typeof job.workspaceRoot !== "string" || !path.isAbsolute(job.workspaceRoot)
-            || resolveStateDirForRoot(job.workspaceRoot, env) !== stateDir || seen.has(job.id)) throw new Error("Invalid job mapping.");
-        seen.add(job.id);
-        if (records.length >= 2000) throw new Error("Job scan limit.");
-        records.push({ job, file: path.join(stateDir, "jobs", `${job.id}.json`) });
-      }
+  const candidates = useCrew ? crewSessionWorkspaces(sessionId, env) : null;
+  for (const stateDir of candidates ?? stateDirectories(root)) {
+    const file = path.join(stateDir, "state.json");
+    if (!fs.existsSync(file)) continue;
+    const text = readRegular(file, { limit: 2 * 1024 * 1024 });
+    if (text === null || (bytes += Buffer.byteLength(text)) > 8 * 1024 * 1024) throw new Error("State read limit.");
+    const state = JSON.parse(text);
+    if (!object(state) || !Array.isArray(state.jobs) || state.jobs.length > 2000) throw new Error("Invalid state index.");
+    if (!candidates && state.jobs.length && ++entries > 256) throw new Error("State scan limit.");
+    for (const job of state.jobs) {
+      if (!object(job)) throw new Error("Invalid job.");
+      if (sessionOf(job) !== sessionId || job.reportTracking !== 1 || !select(job)) continue;
+      if (!id(job.id) || typeof job.workspaceRoot !== "string" || !path.isAbsolute(job.workspaceRoot)
+          || resolveStateDirForRoot(job.workspaceRoot, env) !== stateDir || seen.has(job.id)) throw new Error("Invalid job mapping.");
+      seen.add(job.id);
+      if (records.length >= 2000) throw new Error("Job scan limit.");
+      records.push({ job, file: path.join(stateDir, "jobs", `${job.id}.json`) });
     }
-  } finally { directory.closeSync(); }
+  }
   return records;
 }
 
@@ -112,7 +118,7 @@ export function claimUnreported({ sessionId }, env = process.env, now = Date.now
   const claimed = [];
   try {
     if (!Number.isFinite(now)) return null;
-    const records = sessionRecords(sessionId, env, job => eligible(job, now))
+    const records = sessionRecords(sessionId, env, job => eligible(job, now), true)
       .sort((a, b) => a.job.completedAt.localeCompare(b.job.completedAt) || a.job.id.localeCompare(b.job.id));
     // Validate the whole candidate scan before any mutation. An empty scan is
     // strictly read-only: no migration, directories, locks or marker writes.
@@ -156,7 +162,7 @@ function finishNoticeClaims({ sessionId, claims }, env, confirm, now) {
         || !claims.every(claim => object(claim) && id(claim.jobId) && claimToken(claim.token))
         || new Set(claims.map(claim => claim.jobId)).size !== claims.length) return null;
     const tokens = new Map(claims.map(claim => [claim.jobId, claim.token]));
-    const records = sessionRecords(sessionId, env, job => tokens.has(job.id));
+    const records = sessionRecords(sessionId, env, job => tokens.has(job.id), true);
     checkMarkRecords(records);
     inStateHome(env, () => {
       for (const { job } of records) updateJob(job.workspaceRoot, job.id, current =>
@@ -177,19 +183,29 @@ export function releaseNoticed(request, env = process.env) {
   return finishNoticeClaims(request, env, false, Date.now());
 }
 
-// Native aborts can hand Claude a synthesized stopped report before the job
-// itself ends. turn.complete runs this after the aborted step can no longer
-// call processes. Do not require terminal state for that already-emitted report.
-export function markEmitted({ sessionId, jobIds }, env = process.env) {
+// Native turn.complete acknowledges a verified report. A synthesized stop
+// can reach Claude before the job itself ends. Check the owner under the lock
+// too, since it can rotate within the same session after the adapter's read.
+export function markEmitted({ sessionId, jobIds, ownerId, workspaceRoot }, env = process.env) {
   try {
-    if (!Array.isArray(jobIds) || !jobIds.length || jobIds.length > noticeLimit || !jobIds.every(id)
+    if (!id(sessionId) || !Array.isArray(jobIds) || !jobIds.length || jobIds.length > noticeLimit || !jobIds.every(id)
         || new Set(jobIds).size !== jobIds.length) return null;
-    const records = sessionRecords(sessionId, env, job => jobIds.includes(job.id));
+    // New adapters know the root from the exact, owner-verified status read.
+    // Derive the private path here, never accept a caller-supplied state path.
+    // Cached adapters can still acknowledge stops without a locator.
+    let records;
+    if (workspaceRoot !== undefined) {
+      if (jobIds.length !== 1 || typeof workspaceRoot !== "string" || !path.isAbsolute(workspaceRoot)
+          || typeof ownerId !== "string" || !ownerId) return null;
+      const file = path.join(resolveStateDirForRoot(workspaceRoot, env), "jobs", `${jobIds[0]}.json`);
+      records = [{ job: { id: jobIds[0], workspaceRoot }, file }];
+    } else records = sessionRecords(sessionId, env, job => jobIds.includes(job.id), true);
     checkMarkRecords(records);
     inStateHome(env, () => {
       for (const { job } of records) updateJob(job.workspaceRoot, job.id, current =>
         current.id === job.id && current.workspaceRoot === job.workspaceRoot && current.reportTracking === 1
-          && sessionOf(current) === sessionId && !current.reportEmittedAt
+          && (workspaceRoot === undefined ? sessionOf(current) : current.sessionId) === sessionId
+          && (ownerId === undefined || current.ownerId === ownerId) && !current.reportEmittedAt
           ? { reportEmittedAt: new Date().toISOString() } : null, { lockTimeoutMs: 100 });
     });
     return { ok: true };
@@ -353,8 +369,7 @@ function storedReport(job, env) {
     && ["signal", "parent_exit", "stdout_closed"].includes(job.ownerDetachReason);
   const payload = ownerStopped ? { status: "owner_stopped", jobId: job.id }
     : ACTIVE.has(job.status) ? progressSnapshot(job)
-    : { ...(job.report ?? buildWorkerReport(job.result ?? { status: 1, error: job.errorMessage ?? "No stored result." },
-      { jobId: job.id, rawOutputFile: job.rawOutputFile, resultFile: job.resultFile })), ...leaseExpiryReport(job) };
+    : storedWorkerReport(job);
   return directReport(payload, job, env);
 }
 
@@ -395,7 +410,7 @@ export function markDeliveryEmitted({ text, sessionId, jobId, status }, env = pr
     inStateHome(env, () => updateJob(job.workspaceRoot, jobId, current =>
       current.id === jobId && current.workspaceRoot === job.workspaceRoot && current.jobClass === "task"
         && current.reportTracking === 1 && !current.reportEmittedAt && boundHere(current, sessionId, notification.toolUseId)
-        && terminal.has(storedReport(current, env).status)
+        && storedReport(current, env).status === status
         ? { reportEmittedAt: new Date().toISOString() } : null, { lockTimeoutMs: 100 }));
     return { ok: true };
   } catch { return null; }

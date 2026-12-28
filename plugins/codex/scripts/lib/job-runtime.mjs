@@ -7,7 +7,7 @@ import { listJobs, updateJob, readJobFile, resolveJobFile, resolveStateRoot, res
 import { inertIndexlessWorkspace } from "./indexless-state.mjs";
 import { APPROVAL_OPTIONS, ACTION_APPROVAL_OPTIONS, parseApprovalAnswer, parseActionApprovalAnswer } from "./server-requests.mjs";
 import { finishJournalJob } from "./run-journal.mjs";
-import { buildWorkerReport, denialReportFields } from "./worker-report.mjs";
+import { buildWorkerReport, denialReportFields, redactBlocker, redactCommandCredentials, redactQuestion, redactReportText } from "./worker-report.mjs";
 import { jobBackend } from "./backends.mjs";
 import { dedupeBlockers } from "./blockers.mjs";
 import { reportJobs, reportWorkerTarget } from "./worker-resolve.mjs";
@@ -136,6 +136,51 @@ export function uniqueTurnAttribution(job, turn, inventory = recordedThreadJobs(
     return turnInJobStartWindow(candidate, turn.startedAt) !== false;
   });
 }
+// Reports stored by earlier releases lack the run settings; fill them from the
+// recorded request so task/wait/result --report always show them.
+function withRunSettings(report, request) {
+  if (request?.backend === "antigravity") Object.assign(report, { backend: "antigravity", provider: "Google Antigravity" });
+  for (const key of ["model", "effort", "serviceTier"]) report[key] ??= request?.[key] ?? null;
+  if (request?.forked) {
+    for (const key of ["forked", "forkSourceSha256", "forkImportId", "forkLabel", "threadId"]) report[key] = request[key];
+  }
+  return report;
+}
+
+export function storedWorkerReport(current, job = current) {
+  const report = { ...(current.report ?? buildWorkerReport({ threadId: current.threadId ?? null,
+    approvedBrowserOrigins: current.approvedBrowserOrigins ?? [], approvedComputerApps: current.approvedComputerApps ?? [],
+    ...(current.result?.codex ? { status: current.status === "completed" ? 0 : 1, rawOutput: current.result.codex.stdout } : {}),
+    ...(current.result ?? { status: 1, error: current.errorMessage ?? "No stored result." }) },
+  { jobId: job.id, rawOutputFile: job.rawOutputFile, resultFile: job.resultFile })) };
+  // A launch can be stopped before a worker exists to write its report.
+  // Its nonzero process result alone cannot distinguish a stop from failure.
+  if (!current.report && current.jobClass === "task") {
+    if (["cancelled", "interrupted"].includes(current.status)) report.status = current.status;
+    if (current.recovered) Object.assign(report, { recovered: true, recoveredAt: current.recoveredAt,
+      recovery: current.recovery, turnResolution: current.turnResolution, turnEnded: current.result?.turnEnded });
+  }
+  if (current.jobClass === "review") {
+    report.status = current.status;
+    // Review prose is not a worker status declaration or an input request.
+    delete report.question;
+    if (current.status === "completed") report.blockers = [];
+    if (current.result?.errorCode === "review_output_invalid") {
+      report.blockers = [{ code: "review_output_invalid", message: current.result.validationError }];
+    }
+    if (current.result?.errorCode === "review_wrapper_exited") {
+      report.blockers = current.result.blockers?.length
+        ? current.result.blockers
+        : [{ code: "review_wrapper_exited", message: current.result.error ?? current.errorMessage ?? "Review wrapper exited before its turn outcome was recorded." }];
+      if (current.recovery && !report.recovery) report.recovery = current.recovery;
+      if (current.turnResolution !== undefined && report.turnResolution === undefined) report.turnResolution = current.turnResolution;
+      if (current.result.turnEnded !== undefined && report.turnEnded === undefined) report.turnEnded = current.result.turnEnded;
+    }
+  }
+  return Object.assign(withRunSettings(report, current.request), leaseExpiryReport(current),
+    current.agentName ? { agentName: current.agentName } : {});
+}
+
 export function recordFinishedJob(job) {
   if (!job?.runId || ACTIVE.has(job.status) || job.journalFinishedStatus === job.status) return;
   try {
@@ -168,6 +213,9 @@ export const OWNER_GRACE_MS = (() => {
 })();
 export const PAUSE_THRESHOLD_MS = 2000;
 export function pauseAdjustment(job, gapMs, now) {
+  // A question callback or another process may have accounted for this wake
+  // while the watchdog was waiting for its turn to run.
+  if (Number.isFinite(job.lastPauseAt)) gapMs = Math.min(gapMs, now - job.lastPauseAt);
   if (!Number.isFinite(gapMs) || gapMs <= PAUSE_THRESHOLD_MS || !ACTIVE.has(job.status) || job.cancelRequested) return null;
   const patch = { lastPauseMs: gapMs, lastPauseAt: now };
   // The owner may already have renewed after wake. Never put its heartbeat in
@@ -181,6 +229,26 @@ export function pauseAdjustment(job, gapMs, now) {
     patch.budget = { ...job.budget, runningSince: Math.min(job.pendingQuestion.expiresAt + gapMs, now) };
   }
   return patch;
+}
+
+// Budget writes also run in the MCP bridge and the cancel CLI. Those processes
+// have no worker timer. On systems whose monotonic clock stops in suspend,
+// the change in its offset from wall time measures the intervening sleep.
+const clockOffset = now => now - Number(process.hrtime.bigint() / 1000000n);
+export function updateBudgetJob(cwd, id, mutate, options = {}, observedAt = null) {
+  const runtime = [...budgetRuntimes].find(entry => entry.id === id && entry.cwd === cwd);
+  return updateJob(cwd, id, job => {
+    const now = observedAt ?? Date.now();
+    if (!budgetEnabled(job.budget) || job.budget.turnEndedAt != null) return mutate(job, now);
+    const offset = clockOffset(now);
+    const gap = runtime ? now - runtime.lastTickAt : offset - job.budget.clockOffsetMs;
+    const pause = pauseAdjustment(job, gap, now);
+    const patch = mutate(pause ? { ...job, ...pause } : job, now);
+    if (!patch) return null;
+    const result = { ...pause, ...patch };
+    if (result.budget || pause) result.budget = { ...(result.budget ?? job.budget), clockOffsetMs: offset };
+    return result;
+  }, options);
 }
 export function renewLease(cwd, id, owner) {
   return updateJob(cwd, id, job => {
@@ -219,7 +287,7 @@ export function continuationReport(job) {
 }
 // The details view retains the full report and the old direct-mode commands,
 // summary and expanded lists. JSON/feed callers keep their existing payloads.
-export function fullReport(payload, job = {}) {
+export function fullReport(payload, job = {}, outcomes = commandOutcomes(job.result?.commandExecutions)) {
   const reason = budgetReason(payload.interruptionReason ?? job.result?.interruptionReason ?? job.cancelRequested?.reason);
   const report = { ...payload,
     ...(job.request?.role ? { role: job.request.role } : {}),
@@ -257,7 +325,7 @@ export function fullReport(payload, job = {}) {
     if (structured?.blockers?.length || (report.status === "completed" && report.blockers?.length)) report.status = "blocked";
     else if (report.status === "completed" && structured?.question) {
       report.status = "needs_input";
-      report.question = redactActivity(structured.question);
+      report.question = structured.question;
     }
   }
   if (ACTIVE.has(report.status) || report.status === "needs_answer") {
@@ -294,44 +362,63 @@ export function fullReport(payload, job = {}) {
         return { ...current, ...blocker, ...Object.fromEntries(["cancelCommand", "recoveryCommand", "answerCommand"]
           .filter(key => current?.[key] !== undefined).map(key => [key, current[key]])) };
       });
-      report.blockers = [...inferred, ...expanded].map(blocker => ({ ...blocker,
-        ...(typeof blocker.message === "string" ? { message: redactActivity(blocker.message) } : {}) }));
+      report.blockers = [...inferred, ...expanded];
       report.blockersOmitted = 0;
     }
-    const denialSource = Array.isArray(job.result?.deniedActions) ? job.result : payload;
-    if (Array.isArray(denialSource.deniedActions)) {
-      delete report.deniedActions;
-      delete report.deniedActionsOmitted;
-      Object.assign(report, denialReportFields(denialSource, DETAILS_LIST_LIMIT, 1000));
-    }
-    if (Number.isSafeInteger(job.result?.denialResumes) && job.result.denialResumes > 0) report.denialResumes = job.result.denialResumes;
     for (const [target, values] of [
       ["touchedFiles", job.result?.touchedFiles],
       ["preExistingChanges", job.result?.preExistingChanges],
-      ["verification", job.result?.commandExecutions?.map(capturedCheckText)]
+      ["verification", job.result?.commandExecutions]
     ]) {
       if (!Array.isArray(values)) continue;
-      report[target] = values.slice(0, DETAILS_LIST_LIMIT).map(value => redactActivity(value).slice(0, 2000));
+      report[target] = values.slice(0, DETAILS_LIST_LIMIT).map(value =>
+        (target === "verification" ? capturedCheckText(value) : redactReportText(value)).slice(0, 2000));
       report[`${target}Omitted`] = Math.max(0, values.length - DETAILS_LIST_LIMIT);
     }
     if (job.result?.structured) {
       for (const target of ["keyFindings", "assumptions"]) {
         const values = job.result.structured[target] ?? [];
-        report[target] = values.slice(0, DETAILS_LIST_LIMIT).map(value => redactActivity(value).slice(0, 2000));
+        report[target] = values.slice(0, DETAILS_LIST_LIMIT).map(value => redactReportText(value).slice(0, 2000));
         report[`${target}Omitted`] = Math.max(0, values.length - DETAILS_LIST_LIMIT) + (job.result.structured[`${target}Omitted`] ?? 0);
       }
       const claimed = job.result.structured.verification ?? [];
-      report.claimedVerification = claimed.slice(0, DETAILS_LIST_LIMIT).map(value => redactActivity(value).slice(0, 2000));
+      report.claimedVerification = claimed.slice(0, DETAILS_LIST_LIMIT).map(value => redactReportText(value).slice(0, 2000));
       report.claimedVerificationOmitted = Math.max(0, claimed.length - DETAILS_LIST_LIMIT) + (job.result.structured.verificationOmitted ?? 0);
     }
-    const text = redactActivity(job.result?.structured?.summary ?? job.result?.rawOutput ?? job.result?.codex?.stdout ?? "").trim();
+    const text = redactReportText(job.result?.structured?.summary ?? job.result?.rawOutput ?? job.result?.codex?.stdout ?? "").trim();
     if (text) {
       report.summary = truncate(text, DIRECT_SUMMARY_LIMIT);
       if (text.length > DIRECT_SUMMARY_LIMIT) report.summaryTruncated = true;
     }
   }
-  const failed = job.result?.commandExecutions?.filter(capturedCheckFailed).length ?? 0;
-  if (failed) report.checks = { ...report.checks, failed };
+  const denialSource = Array.isArray(job.result?.deniedActions) ? job.result : payload;
+  if (Array.isArray(denialSource.deniedActions)) {
+    delete report.deniedActions;
+    delete report.deniedActionsOmitted;
+    Object.assign(report, denialReportFields(denialSource, DETAILS_LIST_LIMIT, 1000));
+  }
+  if (Number.isSafeInteger(job.result?.denialResumes) && job.result.denialResumes > 0) report.denialResumes = job.result.denialResumes;
+  if (outcomes) report.checks = { ...report.checks, ...outcomes.counts };
+  else if (report.checks?.total === undefined && Number.isSafeInteger(report.verificationOmitted)) {
+    report.checks = { ...report.checks, total: (report.verification?.length ?? 0) + report.verificationOmitted };
+  }
+  // Legacy payloads may contain unsanitized evidence even without a stored
+  // result. Preserve the exact operation and choices only while an approval is pending.
+  const pendingApproval = report.status === "needs_answer" && report.question?.kind === "action-approval";
+  for (const key of ["summary", "headline", "message", "notice", "error", "changedFilesNote", "startupWarning"]) {
+    if (typeof report[key] === "string") report[key] = redactReportText(report[key]);
+  }
+  if (Array.isArray(report.blockers)) report.blockers = report.blockers.map(redactBlocker);
+  if (!pendingApproval) {
+    if (typeof report.questionMessage === "string") report.questionMessage = redactReportText(report.questionMessage);
+    if (report.question) report.question = redactQuestion(report.question);
+  }
+  if (Array.isArray(report.questionHistory)) report.questionHistory = report.questionHistory.map(redactQuestion);
+  if (Array.isArray(report.unconsumedSteers)) report.unconsumedSteers = report.unconsumedSteers.map(row =>
+    typeof row?.text === "string" ? { ...row, text: redactReportText(row.text) } : row);
+  for (const key of ["touchedFiles", "preExistingChanges", "assumptions", "keyFindings", "claimedVerification", "verification"]) {
+    if (Array.isArray(report[key]) && report[key] === payload[key]) report[key] = report[key].map(key === "verification" ? redactCheck : redactReportText);
+  }
   return report;
 }
 const DIRECT_SUMMARY_LIMIT = 8000;
@@ -352,11 +439,34 @@ export function envelopeBytes({ summary, ...envelope }) {
   }
   return Buffer.byteLength(JSON.stringify(envelope));
 }
-const brief = value => truncate(redactActivity(value).replace(/\s+/g, " ").trim(), 240);
-const capturedCheckText = c => `${c.command ?? "command"}: exit ${c.exitCode ?? "unknown"}, ${c.status ?? "unknown"}`;
+const brief = value => truncate(redactReportText(value).replace(/\s+/g, " ").trim(), 240);
+const capturedCheckText = c => `${redactCommandCredentials(c.command ?? "command")}: exit ${c.exitCode ?? "unknown"}, ${c.status ?? "unknown"}`;
 const capturedCheckFailed = c => (typeof c.exitCode === "number" && c.exitCode !== 0) || c.status === "failed";
+function commandOutcomes(commands) {
+  if (!commands) return null;
+  // Match before redaction or clipping. Missing commands or cwd cannot establish
+  // a rerun. Reinsert repeated keys to preserve the final execution order.
+  const latest = new Map();
+  let failed = 0, passedLater = 0;
+  for (const [index, command] of commands.entries()) {
+    const key = command.command && command.cwd ? JSON.stringify([command.cwd, command.command]) : index;
+    const failures = latest.get(key)?.failures ?? 0;
+    const failure = Number(capturedCheckFailed(command));
+    failed += failure;
+    latest.delete(key);
+    latest.set(key, { command, index, failures: failures + failure });
+  }
+  for (const { command, failures } of latest.values()) {
+    if (command.exitCode === 0 && (command.status == null || command.status === "completed")) passedLater += failures;
+  }
+  return { latest, counts: { total: commands.length, ...(failed ? { failed } : {}), ...(passedLater ? { passedLater } : {}) } };
+}
 const checkSuffix = /: exit (-?\d+|unknown), (\S+)$/;
-const checkCommand = /(?:^|[\s/;&|])(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|lint|build|type-?check)\b|node\s+--test\b|(?:pytest|tsc|eslint|jest|vitest)\b|go\s+test\b|cargo\s+(?:test|build)\b|make\s+(?:test|lint|build|type-?check)\b)/i;
+function redactCheck(value) {
+  const suffix = checkSuffix.exec(value);
+  return suffix ? redactCommandCredentials(value.slice(0, suffix.index)) + suffix[0] : redactCommandCredentials(value);
+}
+const checkCommand = /(?:^|[\s/'";&|])(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|lint|build|type-?check)\b|node\s+--test\b|(?:pytest|tsc|eslint|jest|vitest)\b|go\s+test\b|cargo\s+(?:test|build)\b|make\s+(?:test|lint|build|type-?check)\b)/i;
 function checkPriority(text) {
   const suffix = checkSuffix.exec(text);
   const failed = suffix && capturedCheckFailed({ exitCode: suffix[1] === "unknown" ? null : Number(suffix[1]), status: suffix[2] });
@@ -369,7 +479,9 @@ function briefCheck(value) {
 }
 const blockerIdentifiers = ["app", "tabId", "sessionId", "predecessorJobId", "predecessorStatus", "method", "kind", "server", "origin"];
 const compactQuestion = question => ({ id: question.id ?? null, kind: question.kind ?? "question", text: question.kind === "action-approval" ? question.text : redactActivity(question.text),
-  options: (question.options ?? []).map(redactActivity),
+  // fullReport has already redacted finished approvals. Live choices are
+  // protocol values: the worker compares the parent's reply byte for byte.
+  options: question.kind === "action-approval" ? [...(question.options ?? [])] : (question.options ?? []).map(redactReportText),
   ...(question.optionsOmitted ? { optionsOmitted: question.optionsOmitted } : {}),
   expiresInSec: Number.isFinite(question.expiresAt) ? Math.max(0, Math.ceil((question.expiresAt - Date.now()) / 1000)) : question.expiresInSec ?? null });
 
@@ -429,10 +541,11 @@ function fitDirectEnvelope(report, checkPriorities) {
 }
 
 export function directReport(payload, job = {}, env = process.env) {
-  const full = fullReport(payload, job);
+  const outcomes = commandOutcomes(job.result?.commandExecutions);
+  const full = fullReport(payload, job, outcomes);
   if (full.budgetNote) full.summary = `${full.budgetNote}\n${full.summary ?? full.headline ?? ""}`;
   // Stored results can predate the merged compact projection.
-  const blockers = dedupeBlockers([...(payload.blockers ?? []), ...(full.blockers ?? [])]);
+  const blockers = dedupeBlockers([...(payload.blockers ?? []).map(redactBlocker), ...(full.blockers ?? [])]);
   full.blockers = blockers.slice(0, 3);
   const blockersOmitted = Math.max(blockers.length, (payload.blockers?.length ?? 0) + (payload.blockersOmitted ?? 0)) - full.blockers.length;
   if (full.reason?.code === "budget_exceeded") full.blockers = [...(full.blockers ?? []), {
@@ -477,8 +590,17 @@ export function directReport(payload, job = {}, env = process.env) {
   if (full.changedFilesShared) Object.assign(report, { changedFilesShared: true, changedFilesNote: full.changedFilesNote });
   // Rank all captured commands before applying either text or list budgets;
   // the details view's independent caps must not hide a late failed check.
-  const ran = job.result?.commandExecutions?.map(capturedCheckText) ?? full.verification ?? [];
-  const selectedChecks = ran.map((text, index) => ({ text, index, priority: checkPriority(text) }));
+  const selectedChecks = outcomes ? Array.from(outcomes.latest.values(), ({ command, index, failures }) => ({
+    command, index, priority: (failures ? 2 : 0) + (checkCommand.test(command.command) ? 1 : 0)
+  })) : (full.verification ?? []).map((text, index) => ({ text, index, priority: checkPriority(text) }));
+  // Leave room for both the latest verification and an outstanding failure
+  // even when one category alone would fill the whole sample.
+  if (outcomes) {
+    const check = selectedChecks.findLast(entry => checkCommand.test(entry.command.command) && !capturedCheckFailed(entry.command));
+    const failure = selectedChecks.findLast(entry => capturedCheckFailed(entry.command));
+    if (check) check.priority = 4;
+    if (failure) failure.priority = 5;
+  }
   if (selectedChecks.length > DIRECT_CHECK_LIMIT) {
     // Select once, before briefing or envelope fitting. This bounds repeated
     // JSON work regardless of how many command events the turn captured.
@@ -487,12 +609,15 @@ export function directReport(payload, job = {}, env = process.env) {
     selectedChecks.sort((a, b) => a.index - b.index);
   }
   const checkPriorities = selectedChecks.map(check => check.priority);
-  if (ran.length || full.claimedVerification?.length || full.checks?.failed) {
-    report.checks = { ran: selectedChecks.map(check => briefCheck(check.text)), claimed: (full.claimedVerification ?? []).map(brief),
+  const total = full.checks?.total;
+  const count = total ?? full.verification?.length ?? 0;
+  if (total !== undefined || count || full.claimedVerification?.length || full.checks?.failed) {
+    report.checks = { ran: selectedChecks.map(check => briefCheck(check.command ? capturedCheckText(check.command) : check.text)),
+      claimed: (full.claimedVerification ?? []).map(brief),
+      ...(total !== undefined ? { total } : {}),
       ...(full.checks?.failed ? { failed: full.checks.failed } : {}),
-      omitted: ran.length - selectedChecks.length
-        + Math.max(0, (job.result?.structured?.verification?.length ?? 0) - (full.claimedVerification?.length ?? 0))
-        + (job.result?.structured?.verificationOmitted ?? 0) };
+      ...(full.checks?.passedLater ? { passedLater: full.checks.passedLater } : {}),
+      omitted: count - selectedChecks.length + (full.claimedVerificationOmitted ?? 0) };
   }
   if (full.assumptions?.length) report.assumptions = full.assumptions.slice(0, 12).map(brief);
   if (full.keyFindings?.length) report.keyFindings = full.keyFindings.slice(0, 12).map(brief);
@@ -514,7 +639,7 @@ export function directReport(payload, job = {}, env = process.env) {
   const rawNotice = typeof full.notice === "string" && full.notice.trim() ? full.notice
     : typeof job.notice === "string" && job.notice.trim() ? job.notice : null;
   const noticeText = rawNotice
-    ? truncate(redactActivity(rawNotice).replace(/\s+/g, " ").trim(), 600)
+    ? truncate(redactReportText(rawNotice).replace(/\s+/g, " ").trim(), 600)
     : totalUnconsumed
       ? `${totalUnconsumed} mid-turn steering ${totalUnconsumed === 1 ? "message was" : "messages were"} not delivered before the Gemini turn ended; resend with SendMessage if still needed.`
       : null;
@@ -651,17 +776,23 @@ export function leaseExpiryReport(job) {
   if ((job.result?.interruptionReason ?? job.report?.interruptionReason ?? job.interruptionReason) !== "lease_expired") return {};
   return { interruptionReason: "lease_expired", ...continuationReport(job) };
 }
+const questionOptions = question => question.kind === "action-approval" ? [...(question.options ?? [])]
+  : (question.options ?? []).map(option => snippet(option, 160));
 export function questionMessage(question) {
-  return `Question ${question.id}: ${question.kind === "action-approval" ? question.text : snippet(question.text, 1000)} | Options: ${question.options?.length ? question.options.map(option => JSON.stringify(snippet(option, 160))).join("; ") : "(none)"}`;
+  const options = questionOptions(question);
+  return `Question ${question.id}: ${question.kind === "action-approval" ? question.text : snippet(question.text, 1000)} | Options: ${options.length ? options.map(option => JSON.stringify(option)).join("; ") : "(none)"}`;
+}
+function cancellationPatch(job, reason, now) {
+  return { cancelRequested: { reason, at: new Date().toISOString() },
+    ...(budgetEnabled(job.budget) ? { budget: advanceBudget(job, now, { running: false }) } : {}) };
 }
 export function requestCancel(cwd, id, reason = "cancelled_by_user", { expect = null, ...options } = {}) {
   let applied = false;
-  const result = updateJob(cwd, id, job => {
+  const result = updateBudgetJob(cwd, id, (job, now) => {
     if (!(ACTIVE.has(job.status) || unresolvedTask(job)) || (expect && !expect(job))) return null;
     applied = true;
     if (job.cancelRequested) return null;
-    return { cancelRequested: { reason, at: new Date().toISOString() },
-      ...(budgetEnabled(job.budget) ? { budget: advanceBudget(job, Date.now(), { running: false }) } : {}) };
+    return cancellationPatch(job, reason, now);
   }, options);
   // Conditional callers must distinguish an unchanged record from cancellation.
   return expect && !applied ? null : result;
@@ -742,7 +873,7 @@ export async function askParentQuestion(cwd, id, question, context = {}) {
     while (!context.signal?.aborted && !context.stopped?.() && !cancelled() && Date.now() < deadline) {
       let ready = false, ended = false, full = false;
       updateJob(cwd, id, current => {
-        if (!ACTIVE.has(current.status) || current.cancelRequested || current.turnId !== turnId) { ended = true; return {}; }
+        if (!ACTIVE.has(current.status) || current.cancelRequested || current.turnId !== turnId || context.ownsTurn?.(current) === false) { ended = true; return null; }
         const queue = (current.questionQueue ?? []).filter(entry => entry.expiresAt > Date.now() && entry.turnId === turnId && !questionCallerGone(entry.caller, caller));
         if (!queue.some(entry => entry.id === ticketId)) {
           if (admitted) { ended = true; return {}; }
@@ -768,7 +899,7 @@ export async function askParentQuestion(cwd, id, question, context = {}) {
   }
 }
 
-async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "question", callId = null, binding = null }, { signal = null, cancelSignal = null, onProgress = null, stopped = () => false, cancelled, caller = questionCaller, turnId = null, deadline }) {
+async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "question", callId = null, binding = null }, { signal = null, cancelSignal = null, onProgress = null, stopped = () => false, cancelled, caller = questionCaller, turnId = null, deadline, ownsTurn = null }) {
   let questionId = `${kind}-${randomUUID()}`;
   let askedAt = new Date(Date.now()).toISOString();
   // Tool call IDs come from the dynamic request or MCP _meta.callId. Approval
@@ -782,14 +913,14 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
       answer: answer === undefined ? null : answer.slice(0, 2000), resolution
     };
     return {
-      questionHistory: [...(current.questionHistory ?? []).slice(-19), entry],
+      questionHistory: [...(current.questionHistory ?? []).slice(-19), kind === "action-approval" ? redactQuestion(entry) : entry],
       ...recordApprovalResolution(current, entry)
     };
   };
   let admission;
-  const admittedJob = updateJob(cwd, id, current => {
+  const admittedJob = updateBudgetJob(cwd, id, (current, now) => {
+    if (ownsTurn?.(current) === false) { admission = "interrupted"; return null; }
     let patch = {};
-    const now = Date.now();
     const previous = current.pendingQuestion;
     const callerGone = previous && questionCallerGone(previous.caller, caller);
     // Transfer an undelivered answer only to an exact call on the same turn.
@@ -814,7 +945,7 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
       patch = { pendingQuestion: null, phase: current.cancelRequested ? "interrupting" : "running",
         ...(budgetEnabled(current.budget) ? { budget: advanceBudget(current, now) } : {}),
         lastQuestion: { id: previous.id, resolution },
-        questionHistory: [...(current.questionHistory ?? []).slice(-19), archived],
+        questionHistory: [...(current.questionHistory ?? []).slice(-19), archived.kind === "action-approval" ? redactQuestion(archived) : archived],
         ...recordApprovalResolution(current, archived) };
       current = { ...current, ...patch };
     }
@@ -855,7 +986,7 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
     else if (ownsQuestion(current) && current.pendingQuestion.answer !== undefined) { text = current.pendingQuestion.answer; resolution = "answered"; }
     return { text, resolution };
   } finally {
-    updateJob(cwd, id, current => {
+    updateBudgetJob(cwd, id, (current, now) => {
       if (!ownsQuestion(current)) {
         // Admission may already have archived this abandoned question. Never
         // clear a successor's slot, restore its phase or duplicate its history.
@@ -863,7 +994,7 @@ async function askParentQuestionSlot(cwd, id, { question, options = [], kind = "
       }
       return { ...historyPatch(current, resolution, current.pendingQuestion.answer), lastQuestion: { id: questionId, resolution },
         pendingQuestion: null, phase: resolution === "interrupted" || current.cancelRequested ? "interrupting" : "running",
-        ...(budgetEnabled(current.budget) ? { budget: advanceBudget(current, Date.now(), { running: resolution !== "interrupted" && ACTIVE.has(current.status) }) } : {}) };
+        ...(budgetEnabled(current.budget) ? { budget: advanceBudget(current, now, { running: resolution !== "interrupted" && ACTIVE.has(current.status) }) } : {}) };
     });
     onProgress?.(`Parent question ${resolution}: ${questionId}.`);
   }
@@ -887,15 +1018,44 @@ const BUDGET_TICK_MS = 5000;
 export function supervisesQueueLease(signal, jobFile) {
   return Boolean(jobFile && runtimeJobs.get(signal)?.jobFile === jobFile);
 }
-/** Freezes running-time accounting once the exact root turn has durably ended. */
-// Run the owner/cancellation checks now rather than at the next 250 ms tick.
-// Called immediately before a turn is submitted, so an owner stop that has
-// already been recorded can never be followed by a new turn.
+// Refresh the watchdog (including budgets) before the locked admission below.
 export function runtimeStopRequested(signal) {
   const runtime = runtimeJobs.get(signal);
   try { runtime?.pollStop?.(); } catch { /* the tick records its own failures */ }
   return Boolean(signal?.aborted || runtime?.reason);
 }
+// The durable submission is the point of admission. A competing stop or
+// owner detach must be checked on that same record, even after a clean poll.
+export function admitTurnSubmission(cwd, { jobId = null, signal = null }, threadId, transport, handles = {}, resume = false) {
+  if (runtimeStopRequested(signal)) return false;
+  if (!jobId) return true;
+  const runtime = runtimeJobs.get(signal);
+  let admitted = false;
+  const saved = updateBudgetJob(cwd, jobId, (job, now) => {
+    if (!ACTIVE.has(job.status) || job.cancelRequested || signal?.aborted ||
+        (job.pid && job.pid !== process.pid) || (job.executionClaim && job.executionClaim.pid !== process.pid)) return null;
+    if (resume ? !job.turnSubmission || job.threadId !== threadId || job.turnId !== handles.turnId
+      : job.turnSubmission || job.turnId || (job.threadId && job.threadId !== threadId)) return null;
+    const reason = runtime?.parentExited(job) ? "parent_exit"
+      : job.leaseExpiresAt && now >= job.leaseExpiresAt ? "lease_expired"
+      : ownerLost(job, now) ? job.ownerAttached ? "owner_lost" : "owner_stopped" : null;
+    if (reason) return cancellationPatch(job, reason, now);
+    admitted = true;
+    const at = new Date().toISOString();
+    return { threadId, ...handles,
+      // ACP has its turn handle at submission. Codex starts the clock when
+      // turn/start acknowledges the handle. Denial resumes share that budget.
+      ...(!resume && handles.turnId && budgetEnabled(job.budget)
+        ? { budget: advanceBudget({ ...job, ...handles, threadId }, now) } : {}),
+      turnSubmission: resume
+      ? { ...job.turnSubmission, resumedAt: at, denialResumes: (job.turnSubmission.denialResumes ?? 0) + 1 }
+      : { at, transport, threadId } };
+  });
+  // Aborting can itself publish progress. Never call it inside updateJob.
+  if (saved.cancelRequested) runtime?.stop(saved.cancelRequested.reason);
+  return admitted;
+}
+/** Freezes running-time accounting once the exact root turn has durably ended. */
 export function recordTurnBudgetEnd(signal, threadId, turnId) {
   runtimeJobs.get(signal)?.recordTurnBudgetEnd(threadId, turnId);
 }
@@ -927,19 +1087,18 @@ export class JobRuntime {
     }
     const foregroundOwner = initial.ownerId;
     const originalOwner = current => foreground && current.ownerId === foregroundOwner && !current.retiredOwnerIds?.length;
-    let lastTickAt = Date.now();
+    this.parentExited = current => originalOwner(current) && process.ppid !== startPpid;
+    this.lastTickAt = Date.now();
     const tick = () => {
       if (this.reason) return;
-      const now = Date.now(), gap = now - lastTickAt;
-      lastTickAt = now;
-      const paused = gap > PAUSE_THRESHOLD_MS;
+      const now = Date.now(), paused = now - this.lastTickAt > PAUSE_THRESHOLD_MS;
       try {
         // Shift the current record under its lock before checking a wake tick.
         // Cancellation still wins, and normal checks resume on the next tick.
-        const job = paused ? updateJob(cwd, id, current => pauseAdjustment(current, gap, now)) : readJobFile(resolveJobFile(cwd, id));
+        const job = this.observeClock(now);
         const sameOwner = current => current.ownerId === job.ownerId && current.ownerAttachedAt === job.ownerAttachedAt;
         if (job.cancelRequested) this.stop(job.cancelRequested.reason);
-        else if (originalOwner(job) && process.ppid !== startPpid) this.stop("parent_exit", {
+        else if (this.parentExited(job)) this.stop("parent_exit", {
           expect: current => !current.cancelRequested && originalOwner(current)
         });
         // Evaluate every tick from this record; only persistence is throttled.
@@ -958,14 +1117,24 @@ export class JobRuntime {
     this.pollStop = tick;
     tick(); this.timer = setInterval(tick, 250);
   }
+  observeClock(now) {
+    const gap = now - this.lastTickAt;
+    const job = gap > PAUSE_THRESHOLD_MS ? updateJob(this.cwd, this.id, current => {
+      const pause = pauseAdjustment(current, gap, now);
+      if (pause && budgetEnabled(current.budget)) pause.budget = { ...(pause.budget ?? current.budget), clockOffsetMs: clockOffset(now) };
+      return pause;
+    }) : readJobFile(resolveJobFile(this.cwd, this.id));
+    this.lastTickAt = now;
+    return job;
+  }
   recordTurnBudgetEnd(threadId, turnId) {
     if (!this.budgetActive || this.turnEndedAt != null || !threadId || !turnId) return;
     const now = Date.now();
-    const updated = updateJob(this.cwd, this.id, job => {
+    const updated = updateBudgetJob(this.cwd, this.id, job => {
       if (job.threadId !== threadId || job.turnId !== turnId || job.budget?.turnEndedAt != null) return null;
       const budget = advanceBudget(job, now, { running: false, tokens: this.budgetTokens });
       return { budget: { ...budget, turnEndedAt: now } };
-    });
+    }, {}, now);
     if (updated.budget?.turnEndedAt != null) {
       this.turnEndedAt = updated.budget.turnEndedAt;
       budgetRuntimes.delete(this);
@@ -974,7 +1143,7 @@ export class JobRuntime {
   checkBudget(tokens = undefined, expected = null, current = null, now = Date.now()) {
     if (!this.budgetActive || this.turnEndedAt != null) return false;
     try {
-      current ??= readJobFile(resolveJobFile(this.cwd, this.id));
+      current ??= this.observeClock(now);
       if (current.budget?.turnEndedAt != null) {
         this.turnEndedAt = current.budget.turnEndedAt;
         budgetRuntimes.delete(this);
@@ -989,8 +1158,8 @@ export class JobRuntime {
       let job = current;
       if (transition || now - this.budgetCheckedAt >= BUDGET_TICK_MS &&
           (budget.consumedMs !== current.budget.consumedMs || budget.consumedTokens !== current.budget.consumedTokens)) {
-        job = updateJob(this.cwd, this.id, latest => matches(latest) && latest.budget?.turnEndedAt == null
-          ? { budget: advanceBudget(latest, Date.now(), { tokens: this.budgetTokens }) } : null);
+        job = updateBudgetJob(this.cwd, this.id, (latest, at) => matches(latest) && latest.budget?.turnEndedAt == null
+          ? { budget: advanceBudget(latest, at, { tokens: this.budgetTokens }) } : null);
         this.budgetCheckedAt = now;
       }
       if (job.budget?.turnEndedAt != null) {
@@ -1074,11 +1243,11 @@ export class JobRuntime {
     return resolution === "answered" ? parseApprovalAnswer(text) : "deny";
   }
   close() {
-    budgetRuntimes.delete(this);
     if (this.budgetActive && this.turnEndedAt == null) try {
-      updateJob(this.cwd, this.id, current => current.budget?.turnEndedAt != null ? null
-        : { budget: advanceBudget(current, Date.now(), { running: false, tokens: this.budgetTokens }) });
+      updateBudgetJob(this.cwd, this.id, (current, now) => current.budget?.turnEndedAt != null ? null
+        : { budget: advanceBudget(current, now, { running: false, tokens: this.budgetTokens }) });
     } catch { /* Preserve the last durable consumption if the store is unavailable. */ }
+    budgetRuntimes.delete(this);
     runtimeJobs.delete(this.abort.signal); clearInterval(this.timer); for (const [signal, handler] of this.handlers) process.off(signal, handler);
   }
 }
@@ -1115,5 +1284,5 @@ export function progressSnapshot(job) {
     headline: `${pending ? "waiting for parent" : job.currentItem?.summary ?? phase} · ${elapsed}`.slice(0, 60), phase, elapsed, elapsedMs,
     startupTimings: { mcpReady: null, ...job.startupTimings }, startupWarning: job.startupWarning ?? null,
     currentItem: job.currentItem ?? null, completedItems: job.completedItems ?? [],
-    ...(pending ? { questionMessage: questionMessage(pending), question: { id: pending.id, kind: pending.kind ?? "question", text: pending.kind === "action-approval" ? pending.text : snippet(pending.text, 1000), options: pending.options.map(option => snippet(option, 160)), expiresAt: pending.expiresAt } } : {}) };
+    ...(pending ? { questionMessage: questionMessage(pending), question: { id: pending.id, kind: pending.kind ?? "question", text: pending.kind === "action-approval" ? pending.text : snippet(pending.text, 1000), options: questionOptions(pending), expiresAt: pending.expiresAt } } : {}) };
 }

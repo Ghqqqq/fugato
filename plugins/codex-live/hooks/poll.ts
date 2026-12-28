@@ -1,26 +1,51 @@
-import { atom, read } from 'claude-code';
+import { atom, read, update } from 'claude-code';
 import type { EngineInterface } from 'claude-code';
-import type { CodexLiveJob, CodexLiveJobApprovals, CodexLiveMarker, CodexLiveState } from '../types';
-import { ATTENTION_SESSION_LIMIT, attention, boundState, clean, detailedTurns, expireQuestion, fitState, groupedSessions, jobSummary, jobView, markerView, normalizeSessions, oldestJob,
-  retainedTurns, sessionForId, sessionId, statusLine, unavailableJob, usageSnapshots, visibleSessions } from './model';
+import type { CodexLiveJob, CodexLiveJobApprovals, CodexLiveLine, CodexLiveMarker, CodexLiveState, ForumRoom } from '../types';
+import { ATTENTION_SESSION_LIMIT, CLAUDE_AGENT_PREFIX, attention, boundState, clean, detailedTurns, expireQuestion, fitState, groupedSessions, jobLifecycle, jobSummary, jobView, liveLine, markerView, normalizeSessions, oldestJob,
+  retainedTurns, sessionForId, sessionId, unavailableJob, unresolvedInferred, usageSnapshots, visibleSessions } from './model';
 import { feedLines, hasIndexSummary, paneLayout, normalizeFeed, recentEndedJobIds, selectedJob, timelineAxis, timelineSpans } from './layout';
 import { createForumPoller, forumId, selectedForum } from './forum';
-import { checkedView, publishView, reportFailure, updateFailure, viewports } from './runtime';
+import { claudeDetails, mergeClaudeUsage, readClaudeAgents } from './claude';
+import { checkedView, openPane, publishView, quietSites, reportFailure, updateFailure, viewports } from './runtime';
 
 const view = atom({ plugin: 'fugato-live', key: 'view' } as const,
   { jobs: [], selectedId: null, nowMs: 0 } as CodexLiveState);
+const line = atom({ plugin: 'fugato-live', key: 'line' } as const, null as CodexLiveLine | null);
+const closedIn = atom({ plugin: 'fugato-live', key: 'closedIn' } as const, '');
 
 // Charge serialized UTF-16 bytes, including escaping, separately from the
 // published view's character budget. A single oversized read is never cached.
 const PAYLOAD_CACHE_BYTES = 8 * 1024 * 1024;
-const INDEX_READ_BYTES = 4 * 1024 * 1024; // The host's $.fs.read byte ceiling.
+const READ_BYTES = 4 * 1024 * 1024; // The host's $.fs.read byte ceiling for one call.
+const FILE_BYTES = 32 * 1024 * 1024;
+
+// A long turn's record can exceed one read. Take it in pieces that begin where a
+// character begins: a cut inside one would come back as U+FFFD on both sides.
+async function readWhole($: EngineInterface, path: string, size: number): Promise<string> {
+  if (size <= READ_BYTES) return $.fs.read(path);
+  if (size > FILE_BYTES) throw new Error('Record too large');
+  const before = jobStamp(await $.fs.stat(path));
+  let text = '';
+  for (let start = 0; start < size;) {
+    let end = Math.min(size, start + READ_BYTES);
+    if (end < size) for (const least = end - 16; ; end--) {
+      if (end <= least) throw new Error('Record has no safe place to divide');
+      const next = await $.fs.read(path, { offset: end, length: 4 });
+      if (next && next[0] !== '\uFFFD') break;
+    }
+    text += await $.fs.read(path, { offset: start, length: end - start });
+    start = end;
+  }
+  if (jobStamp(await $.fs.stat(path)) !== before) throw new Error('Record changed while it was read');
+  return text;
+}
 
 async function readIndexJobs($: EngineInterface, path: string, markers: ReadonlyMap<string, Cached>) {
   const jobs = new Map<string, Record<string, unknown>>();
   try {
     const stat = await $.fs.stat(path);
-    if (stat.kind !== 'file' || stat.size > INDEX_READ_BYTES) return jobs;
-    const index = JSON.parse(await $.fs.read(path));
+    if (stat.kind !== 'file') return jobs;
+    const index = JSON.parse(await readWhole($, path, stat.size));
     if (Array.isArray(index?.jobs)) for (const job of index.jobs) {
       if (markers.has(job?.id) && typeof job.status === 'string' && job.status.trim()) jobs.set(job.id, job);
     }
@@ -36,6 +61,7 @@ function staleView(job: CodexLiveJob): CodexLiveJob {
 function unresolvedFromIndex(index: Record<string, unknown>, job: CodexLiveJob, previous: CodexLiveJob): boolean {
   if (index.result) return !!job.unresolved;
   const gemini = job.backend === 'antigravity';
+  if (!gemini && index.jobClass === 'task' && !index.recovered && unresolvedInferred(index.status, index)) return true;
   if (index.recovered === true || index.turnEnded === true || (gemini
     ? index.acpProcessExited === true || index.turnSubmission === null : index.interruptionConfirmed === true)) return false;
   if (previous.unresolved) return true;
@@ -128,7 +154,8 @@ type Cached = {
   removed?: boolean;
 };
 
-export function createPoller($: EngineInterface, diagnostics?: {
+export function createPoller($: EngineInterface, options?: {
+  includeClaudeAgents?: boolean;
   onCompose?(): void; onBound?(): void; onLayout?(): void;
   onPayloadCache?(snapshot: { bytes: number; budget: number; ids: string[] }): void;
 }): (force?: boolean) => Promise<void> {
@@ -139,7 +166,12 @@ export function createPoller($: EngineInterface, diagnostics?: {
   let home = '';
   let displayHome = '';
   let canonical = false;
-  let lastStatus: string | undefined;
+  let lastLine: string | undefined;
+  // Null until said once: a notice pinned before a reload outlives the code that set it.
+  let lastStatus: string | undefined | null = null;
+  let discoverySince: number | undefined;
+  // When the pane first showed each failure, for its two minutes in the list.
+  const failureShown = new Map<string, number>();
   const cache = new Map<string, Cached>();
   // Evicted entries keep only a header summary and file identity, never raw/details.
   const evicted = new Map<string, Pick<Cached, 'job' | 'processedStamp' | 'lastRead' | 'marker' | 'markerMtime' | 'markerSize' |
@@ -156,7 +188,7 @@ export function createPoller($: EngineInterface, diagnostics?: {
   let bounded: { key: string; sources: (object | undefined)[]; state: CodexLiveState } | undefined;
   const payloads = new Map<Cached, number>(); // Insertion order is least recently used first.
   let payloadBytes = 0;
-  const observePayloads = () => diagnostics?.onPayloadCache?.({ bytes: payloadBytes, budget: PAYLOAD_CACHE_BYTES,
+  const observePayloads = () => options?.onPayloadCache?.({ bytes: payloadBytes, budget: PAYLOAD_CACHE_BYTES,
     ids: [...payloads.keys()].map(entry => entry.job.id) });
   const dropPayload = (entry: Cached) => {
     payloadBytes -= payloads.get(entry) ?? 0;
@@ -188,10 +220,12 @@ export function createPoller($: EngineInterface, diagnostics?: {
       const stored = await read($, view);
       let current = checkedView($, stored);
       const repaired = current !== stored;
-      const expected = JSON.stringify(stored);
-      const paneShown = async () => (await $.ui.panes()).some(pane => pane.id === 'fugato-live' && pane.isShown !== false);
+      // A pane can be open and undrawn: a tab behind another, or waiting for a wider terminal.
+      const paneShown = async () => (await $.ui.panes()).some(pane => pane.id === 'fugato-live' &&
+        pane.isShown !== false && pane.isPlaced !== false);
       let paneOpen = await paneShown();
       if (!force && !repaired && !groupedSessions(current.jobs).some(job => job.active) && !paneOpen && tick % 5 !== 1) return;
+      const expected = JSON.stringify(stored); // Up to 900k characters; idle ticks have left already.
       const now = await $.clock.now();
       const currentSession = await $.session.id();
       const sessionChanged = !!current.sessionId && current.sessionId !== currentSession;
@@ -199,10 +233,12 @@ export function createPoller($: EngineInterface, diagnostics?: {
         session = currentSession;
         cache.clear(); evicted.clear(); markerNames.clear(); retryMarker.clear(); foreignJobs.clear(); knownJobs.clear();
         markerErrors.clear(); jobErrors.clear(); lastDiscovery = '';
+        discoverySince = undefined; failureShown.clear();
         bounded = undefined;
         payloads.clear(); payloadBytes = 0;
       }
       if (sessionChanged) current = { jobs: [], selectedId: null, nowMs: 0 };
+      const claude = await readClaudeAgents($, current, now, !!options?.includeClaudeAgents);
       const currentSelection = sessionForId(groupedSessions(current.jobs), current.selectedId);
       detailedIds = new Set(currentSelection ? detailedTurns(currentSelection).map(job => job.id) : []);
       const previouslySeen = new Set(current.seenJobIds ?? current.jobs.map(job => job.id));
@@ -211,29 +247,32 @@ export function createPoller($: EngineInterface, diagnostics?: {
       const previousLatest = new Map(groupedSessions(current.jobs).map(group => [group.id, group.turns.at(-1)!]));
       const seen = new Set(previouslySeen);
       const joinedThreads = new Set<string>();
-      const opened = new Set(current.autoOpenedJobIds ?? current.jobs.filter(job => job.active).map(job => job.id));
+      const opened = new Set(current.autoOpenedJobIds ?? current.jobs.filter(job => job.active && job.backend !== 'claude').map(job => job.id));
       const firstEndedAtMs = { ...current.firstEndedAtMs };
       if (!home) {
         const override = await $.env.get('CODEX_COMPANION_HOME');
         const userHome = await $.env.get('HOME') || await $.env.get('USERPROFILE');
         displayHome = userHome || '';
         home = override || (userHome ? `${userHome}/.claude/codex-isolated` : '');
-        if (!home) return;
+        if (!home && !claude.jobs.length && !sessionChanged) return;
       }
-      if (!canonical && await $.fs.exists(home)) {
+      if (home && !canonical && await $.fs.exists(home)) {
         home = (await $.fs.stat(home, { resolve: true })).realPath || home;
         canonical = true;
       }
-      const { rooms: forumRooms, discovery: forumDiscovery } = await pollForum(home.replace(/\/$/, ''), currentSession, now, current, paneOpen);
+      const { rooms: forumRooms, discovery: forumDiscovery } = home
+        ? await pollForum(home.replace(/\/$/, ''), currentSession, now, current, paneOpen) : { rooms: [], discovery: undefined };
       const folder = `${home.replace(/\/$/, '')}/duet/sessions/${session}`;
       let directoryError = '';
       const diagnostic = (error: unknown) => clean(error instanceof Error ? error.message : String(error)).slice(0, 300);
       const missing = (error: unknown) => (error as { code?: string })?.code === 'ENOENT' ||
         /\bENOENT\b|no such file or directory/i.test(diagnostic(error));
-      const entries = await $.fs.list(folder).catch(error => {
+      const entries = !home ? [] : await $.fs.list(folder).catch(error => {
         // A fresh session has no marker directory yet. Other failures must not
         // be mistaken for an empty inventory, even if cached jobs are readable.
-        if (missing(error) && !previouslyKnown.size && current.hiddenFinishedBefore === undefined && !current.hiddenJobIds?.length) return [];
+        const tracked = [...previouslyKnown, ...(current.hiddenJobIds ?? [])];
+        if (missing(error) && tracked.every(id => id.startsWith(CLAUDE_AGENT_PREFIX)) &&
+            (tracked.length || current.hiddenFinishedBefore === undefined)) return [];
         directoryError = diagnostic(error) || 'Directory unreadable';
         return undefined;
       });
@@ -291,7 +330,9 @@ export function createPoller($: EngineInterface, diagnostics?: {
         $.ui.log(`fugato-live: ${discoveryWarning ?? 'Discovery recovered'}${directoryError ? ` · ${directoryError}` : ''}`, { to: 'debug' });
         lastDiscovery = discovery;
       }
+      discoverySince = discoveryWarning ? discoverySince ?? now : undefined;
       const newlyActive: string[] = [];
+      const newlyFailed = new Set<string>();
       const indexes = new Map<string, Awaited<ReturnType<typeof readIndexJobs>>>();
       const recovered = (entry: Cached) => {
         if (jobErrors.delete(entry.job.id)) $.ui.log(`fugato-live: Job ${clean(entry.job.id)} read recovered`, { to: 'debug' });
@@ -372,7 +413,7 @@ export function createPoller($: EngineInterface, diagnostics?: {
           if (stamp !== entry.processedStamp || entry.job.detailsUnavailable || historyDue ||
               (entry.job.active || entry.job.unresolved) && age >= 60_000) {
             if (historyDue) recheckedHistory = true;
-            const text = await $.fs.read(entry.marker.jobFile);
+            const text = await readWhole($, entry.marker.jobFile, stat.size);
             const raw = JSON.parse(text);
             if (!belongsHere(raw, entry)) continue;
             const job = jobView(raw, entry.marker, false, now);
@@ -398,6 +439,14 @@ export function createPoller($: EngineInterface, diagnostics?: {
           if (!previouslyKnown.has(entry.job.id) && entry.job.active && !opened.has(entry.job.id)) newlyActive.push(entry.job.id);
           seen.add(entry.job.id);
         }
+        if (jobLifecycle(entry.job).status === 'failed') {
+          // A correction from a previously finished view is news too, even
+          // if recovery preserved the original completion time.
+          const before = current.jobs.find(job => job.id === entry.job.id);
+          const ended = Date.parse(entry.job.completedAt);
+          if (before ? before.active || before.unresolved || ['completed', 'needs_input', 'blocked'].includes(before.status)
+            : !previouslyKnown.has(entry.job.id) && now - ended < 120_000) newlyFailed.add(entry.job.id);
+        }
         if (entry.job.finished) {
           // A reloaded cleared history has no retained end observation. Keep
           // its creation-time fallback instead of making it newly finished.
@@ -412,7 +461,7 @@ export function createPoller($: EngineInterface, diagnostics?: {
       // A reload may coincide with an unreadable marker/directory. Preserve
       // live and unresolved work even when marker-age pruning removed its marker.
       const restored: Cached[] = current.jobs.filter(job => {
-        if (cache.has(job.id) || foreignJobs.has(job.id)) return false;
+        if (job.backend === 'claude' || cache.has(job.id) || foreignJobs.has(job.id)) return false;
         if (job.finished && !job.unresolved && presentMarkers && !presentMarkers.has(`${job.id}.json`)) {
           removedJobs.add(job.id);
           return false;
@@ -428,7 +477,25 @@ export function createPoller($: EngineInterface, diagnostics?: {
       const knownIds = new Set([...cache.keys(), ...restored.map(entry => entry.job.id)]);
       const remembered: Cached[] = [...evicted.entries()].filter(([, entry]) => !knownIds.has(entry.job.id))
         .map(([markerName, entry]) => ({ ...entry, markerName, nextCheck: now + 10000 }));
-      let newest = [...cache.values(), ...restored, ...remembered].filter(entry => !foreignJobs.has(entry.job.id) && !removedJobs.has(entry.job.id))
+      // Agent rows share planning, retention and selection, but never enter
+      // the file/marker caches or trigger automatic pane opening.
+      const openForWorker = newlyActive.length > 0;
+      for (const id of newlyActive) opened.add(id);
+      const resumed = new Set<string>();
+      const agents: Cached[] = claude.jobs.map(job => {
+        const before = claude.previous.get(job.id);
+        if (job.active && !before) newlyActive.push(job.id);
+        if (job.status === 'failed' && before && !before.finished) newlyFailed.add(job.id);
+        if (!job.finished) {
+          resumed.add(job.id);
+          delete firstEndedAtMs[job.id];
+          failureShown.delete(job.id);
+        } else if (job.completedAt) firstEndedAtMs[job.id] = Date.parse(job.completedAt);
+        seen.add(job.id);
+        return { marker: { jobId: job.id, jobFile: '', summary: job.label, title: '', createdAt: job.createdAt },
+          markerName: '', job, nextCheck: Infinity };
+      });
+      let newest = [...cache.values(), ...restored, ...remembered, ...agents].filter(entry => !foreignJobs.has(entry.job.id) && !removedJobs.has(entry.job.id))
         .sort((a, b) => b.job.createdAt.localeCompare(a.job.createdAt) || b.job.id.localeCompare(a.job.id));
       // Expiry is a clock transition, including when the file is unchanged or unreadable.
       for (const entry of newest) {
@@ -440,13 +507,12 @@ export function createPoller($: EngineInterface, diagnostics?: {
         }
       }
       const byId = new Map(newest.map(entry => [entry.job.id, entry]));
-      for (const id of newlyActive) opened.add(id);
       // Selection and hydration use lightweight summaries, before any event
       // serialization or transcript layout. Replanning is cheap after hydration.
       const plan = (latest: CodexLiveState) => {
         // Migrate a saved total before adding a follow-up found on this poll.
         if (Object.keys(latest.turnCounts ?? {}).some(id => id.startsWith('thread:'))) latest = normalizeSessions(latest);
-        const rooms = [...forumRooms];
+        const rooms: ForumRoom[] = [...forumRooms];
         // A command can select an older room during this tick's filesystem
         // reads. Preserve that choice through CAS; hydrate it on the next tick.
         const openedForum = selectedForum(latest);
@@ -467,18 +533,30 @@ export function createPoller($: EngineInterface, diagnostics?: {
         const feeds = removedSessions.size && latest.feeds
           ? Object.fromEntries(Object.entries(latest.feeds).filter(([id]) => !foreignJobs.has(id) && !removedJobs.has(id) && !removedSessions.has(id)))
           : latest.feeds;
-        const visibility = normalizeSessions({ ...latest, forumRooms: rooms, jobs: newest.map(entry => entry.job), feeds, firstEndedAtMs, turnCounts });
+        const hiddenJobIds = latest.hiddenJobIds?.filter(id => !removedJobs.has(id) && !resumed.has(id));
+        const visibility = normalizeSessions({ ...latest, hiddenJobIds, forumRooms: rooms, jobs: newest.map(entry => entry.job), feeds, firstEndedAtMs, turnCounts });
         const visible = visibleSessions(visibility);
         const selectedSession = sessionForId(visible, visibility.selectedId);
         const activated = visible.filter(session => session.turns.some(job => newlyActive.includes(job.id)));
         // Preserve the reader's conversation, including stopped feed anchors.
         // Follow-ups already share its session ID; only an absent selection
         // allows a newly activated conversation to take focus.
-        const selectedId = selectedForum(visibility) ? visibility.selectedId : selectedSession?.id ?? activated[0]?.id
+        const selectedId = selectedForum(visibility) ? visibility.selectedId : selectedSession?.id
+          ?? activated.find(session => session.backend !== 'claude')?.id ?? activated[0]?.id
           ?? visible.find(session => session.active)?.id ?? visible[0]?.id ?? null;
         const protectedAttention = new Set(visible.filter(session => attention(session) === 'blocked')
           .sort((a, b) => oldestJob(b, a)).slice(0, ATTENTION_SESSION_LIMIT).map(session => session.id));
-        const retained = visible.filter((session, i) => i < 20 || session.active || session.unresolved ||
+        // An older Claude agent can fail while many younger agents run.
+        // Reserve a history slot for the alert until the pane has shown it.
+        const failures = visible.filter(job => job.backend === 'claude' && job.status === 'failed' &&
+          (newlyFailed.has(job.id) || latest.unseenFailedIds?.includes(job.id) ||
+            now - (failureShown.get(job.id) ?? -Infinity) < 120_000));
+        const history = new Set(failures.slice(0, 20));
+        for (const session of visible) {
+          if (history.size >= 20) break;
+          history.add(session);
+        }
+        const retained = visible.filter(session => history.has(session) || session.active || session.unresolved ||
           session.id === selectedId || protectedAttention.has(session.id));
         const retainedSessions = new Set(retained.map(session => session.id));
         const attentionOmitted = visible.filter(session => attention(session) && !retainedSessions.has(session.id)).length;
@@ -523,7 +601,7 @@ export function createPoller($: EngineInterface, diagnostics?: {
         hydrated = true;
         try {
           const stat = await $.fs.stat(entry.marker.jobFile);
-          const raw = JSON.parse(await $.fs.read(entry.marker.jobFile));
+          const raw = JSON.parse(await readWhole($, entry.marker.jobFile, stat.size));
           if (!belongsHere(raw, entry)) continue;
           const summary = jobView(raw, entry.marker, false, now);
           const approvals = jobApprovals(raw, summary, now);
@@ -568,14 +646,21 @@ export function createPoller($: EngineInterface, diagnostics?: {
       selectedPayloads.clear();
       selectedReads.clear();
       if (paneOpen && selectedForum(current)) paneOpen = await paneShown();
+      const agent = planned.selectedId && byId.get(planned.selectedId);
+      if (agent && agent.job.backend === 'claude') {
+        if (paneOpen) paneOpen = await paneShown();
+        const before = claude.previous.get(agent.job.id);
+        agent.job = await claudeDetails($, agent.job, before,
+          paneOpen && claude.available && (claude.listed.has(agent.job.agentId!) || !before?.detailsLoaded));
+      }
       const compose = (latest: CodexLiveState, selection?: ReturnType<typeof plan>): CodexLiveState => {
-        diagnostics?.onCompose?.();
+        options?.onCompose?.();
         if (sessionChanged && latest.sessionId !== currentSession) latest = current;
         const { visibility, selectedId, retained, retainedSessions, retainedIds, detailedIds, turnCounts, attentionOmitted } = selection ?? plan(latest);
         const sources: (object | undefined)[] = [];
         const jobs = newest.filter(entry => retainedIds.has(entry.job.id)).map(entry => {
           sources.push(entry.job);
-          if (!detailedIds.has(entry.job.id)) return { ...entry.job, homeDir: displayHome || undefined };
+          if (!detailedIds.has(entry.job.id) || entry.job.backend === 'claude') return { ...entry.job, homeDir: displayHome || undefined };
           if (!details.has(entry.job.id)) projectDetails(entry);
           const detail = details.get(entry.job.id);
           // Identity tokens keep the memo from retaining an evicted full payload.
@@ -587,22 +672,29 @@ export function createPoller($: EngineInterface, diagnostics?: {
             toolUses: detail.full.toolUses } : detail.full;
           return { ...full, homeDir: displayHome || undefined, detailsUnavailable: entry.job.detailsUnavailable, lastUpdateMs: entry.job.lastUpdateMs };
         });
-        const active = retained.some(session => session.active);
+        const unseen = new Set(retained.filter(session => session.status === 'failed' &&
+          (newlyFailed.has(session.lifecycleJobId) || latest.unseenFailedIds?.includes(session.lifecycleJobId)))
+          .map(session => session.lifecycleJobId));
+        if (paneOpen) for (const id of unseen) failureShown.set(id, now);
         const stale = jobs.some(job => job.detailsUnavailable);
-        let nowMs = forumRooms.length && paneOpen ? Math.floor(now / 1000) * 1000
-          : stale || jobs.some(job => !job.finished) ? Math.floor(now / 5000) * 5000 : latest.nowMs;
+        // Posts in a live room age by the second. Closed rooms only need their
+        // ages to move by the minute, and never backwards.
+        let nowMs = paneOpen && forumRooms.some(room => room.status !== 'closed') ? Math.floor(now / 1000) * 1000
+          : stale || jobs.some(job => !job.finished) ? Math.floor(now / 5000) * 5000
+            : paneOpen && forumRooms.length ? Math.max(latest.nowMs, Math.floor(now / 60_000) * 60_000) : latest.nowMs;
         if (!nowMs && (forumRooms.length || jobs.some(job => Number.isFinite(Date.parse(job.startedAt))))) nowMs = now;
         const approvalsByJob = approvalSnapshots(latest.approvalsByJob, newest.map(entry => entry.job), now, foreignJobs, removedJobs);
+        const usageByJob = mergeClaudeUsage(latest.usageByJob, claude.usage);
         let candidate: CodexLiveState = { ...latest, forumDiscovery, forumRooms: visibility.forumRooms?.map(room => ({ ...room,
           viewedPosts: paneOpen && room.posts && !room.warning && forumId(room) === selectedId && selectedId === current.selectedId
             ? room.postCount : latest.forumRooms?.find(old => old.roomId === room.roomId)?.viewedPosts })),
           jobs, selectedId, nowMs, sessionId: currentSession,
-          ...(latest.usageByJob || newest.some(entry => entry.job.usage) ? { usageByJob: usageSnapshots(
-            Object.fromEntries(Object.entries(latest.usageByJob ?? {}).filter(([id]) => !foreignJobs.has(id))), newest.map(entry => entry.job)) } : {}),
+          ...(usageByJob || newest.some(entry => entry.job.usage) ? { usageByJob: usageSnapshots(
+            Object.fromEntries(Object.entries(usageByJob ?? {}).filter(([id]) => !foreignJobs.has(id))), newest.map(entry => entry.job)) } : {}),
           ...(approvalsByJob ? { approvalsByJob } : latest.approvalsByJob ? { approvalsByJob: undefined } : {}),
           turnCounts: Object.fromEntries(Object.entries(turnCounts).filter(([id]) => retainedSessions.has(id))),
           discoveryWarning, attentionOmitted,
-          spinnerTick: active && (paneOpen || newlyActive.length) ? Math.floor(now / 1000) : latest.spinnerTick,
+          ...(unseen.size && !paneOpen ? { unseenFailedIds: [...unseen] } : latest.unseenFailedIds ? { unseenFailedIds: undefined } : {}),
           feeds: visibility.feeds && Object.fromEntries(Object.entries(visibility.feeds).filter(([id]) => retainedSessions.has(id) || id.startsWith('forum:'))),
           viewedSessionIds: visibility.viewedSessionIds,
           newSessionIds: [...new Set([...(visibility.newSessionIds ?? []),
@@ -611,11 +703,15 @@ export function createPoller($: EngineInterface, diagnostics?: {
             .filter(id => retainedSessions.has(id) && id !== selectedId),
           // Omitted marker rediscovery must not invalidate an unchanged retained transcript.
           seenJobIds: [...seen].filter(id => retainedIds.has(id)), autoOpenedJobIds: [...opened].filter(id => retainedIds.has(id)),
-          hiddenJobIds: latest.hiddenJobIds?.filter(id => !removedJobs.has(id)),
+          hiddenJobIds: visibility.hiddenJobIds,
           firstEndedAtMs: Object.fromEntries(Object.entries(firstEndedAtMs).filter(([id]) => retainedIds.has(id))),
           recentEndedIds: recentEndedJobIds(retained, now, job => {
-            const end = Date.parse(job.completedAt);
             const latestId = sessionForId(retained, job.id)!.lifecycleJobId;
+            // The line sends the person here for a failure, however old: list it
+            // until the pane has shown it for the usual two minutes.
+            if (unseen.has(latestId)) return now;
+            if (failureShown.has(latestId)) return failureShown.get(latestId)!;
+            const end = Date.parse(job.completedAt);
             return Number.isFinite(end) ? end : firstEndedAtMs[latestId] ?? NaN;
           }),
         };
@@ -633,14 +729,14 @@ export function createPoller($: EngineInterface, diagnostics?: {
           }
         }
         // Closed panes retain their last feed anchor. Reuse the bounded projection
-        // when only the clock/spinner changed; content identities and all other
+        // when only the clock changed; content identities and all other
         // state (including selection and concurrent interactions) invalidate it.
-        const key = JSON.stringify({ ...candidate, jobs: undefined, nowMs: undefined, spinnerTick: undefined });
+        const key = JSON.stringify({ ...candidate, jobs: undefined, nowMs: undefined });
         if (!paneOpen && bounded?.key === key && sources.length === bounded.sources.length &&
             sources.every((source, i) => source === bounded!.sources[i])) {
-          candidate = { ...bounded.state, nowMs, spinnerTick: candidate.spinnerTick };
+          candidate = { ...bounded.state, nowMs };
         } else {
-          diagnostics?.onBound?.();
+          options?.onBound?.();
           candidate = boundState(candidate);
           bounded = { key, sources, state: { ...candidate } };
         }
@@ -653,7 +749,7 @@ export function createPoller($: EngineInterface, diagnostics?: {
           const columns = measured?.columns ?? feed.columns;
           const rows = measured ? paneLayout(candidate, selected, measured.bodyRows, false, columns).rows : feed.rows ?? 8;
           if (columns) {
-            diagnostics?.onLayout?.();
+            options?.onLayout?.();
             candidate.feeds = { ...candidate.feeds, ['roomId' in selected ? forumId(selected) : selected.id]: normalizeFeed(feedLines(selected, nowMs, columns, feed), rows, { ...feed, columns }) };
           }
         }
@@ -669,6 +765,7 @@ export function createPoller($: EngineInterface, diagnostics?: {
       const selected = sessionForId(groupedSessions(candidate.jobs), candidate.selectedId);
       detailedIds = new Set(selected ? detailedTurns(selected).map(job => job.id) : []);
       const retainedIds = new Set(candidate.jobs.map(job => job.id));
+      for (const id of failureShown.keys()) if (id.startsWith(CLAUDE_AGENT_PREFIX) && !retainedIds.has(id)) failureShown.delete(id);
       knownJobs.clear();
       for (const entry of [...cache.values(), ...remembered]) if (!entry.removed && (entry.processedStamp !== undefined || hasIndexSummary(entry.job)) &&
         (retainedIds.has(entry.job.id) || !presentMarkers || presentMarkers.has(entry.markerName))) knownJobs.add(entry.job.id);
@@ -689,9 +786,22 @@ export function createPoller($: EngineInterface, diagnostics?: {
         markerNames.delete(entry.markerName);
         retryMarker.set(entry.markerName, now + 10000); // Eviction is not a permanent "seen" tombstone.
       }
-      const status = [candidate.discoveryWarning, statusLine(candidate.jobs, candidate.attentionOmitted)].filter(Boolean).join(' · ') || undefined;
+      if (openForWorker && await read($, closedIn) !== currentSession) {
+        await openPane($)
+          .catch(error => $.ui.log(`fugato-live: Pane not opened · ${diagnostic(error)}`, { to: 'debug' }));
+        paneOpen = await paneShown(); // The line must not flash under a pane that has just opened.
+      }
+      // An unreadable marker is read again after five seconds; only a warning
+      // that outlasts that retry is worth a line.
+      const words = paneOpen ? null : liveLine(candidate, now, discoverySince !== undefined && now - discoverySince >= 5000, claude.nativeRows);
+      const next = JSON.stringify(words);
+      lastLine ??= JSON.stringify(await read($, line));
+      if (next !== lastLine) { await update($, line, () => words); lastLine = next; }
+      // $.ui.status is a warning notice under the plugin's name on every surface.
+      // Where the host has no StatusLine it carries what needs the person, never
+      // normal work. The first ticks give the host time to ask for the site.
+      const status = quietSites.hasLine || tick <= 3 ? undefined : words?.alerts.map(alert => alert.text).join(' · ') || undefined;
       if (status !== lastStatus) { $.ui.status(status); lastStatus = status; }
-      if (newlyActive.length) await $.ui.open({ id: 'fugato-live', title: 'Fugato' });
     } catch (error) { reportFailure($, error); }
     finally {
       // Also release candidates after a rejected publication. Keep summaries and

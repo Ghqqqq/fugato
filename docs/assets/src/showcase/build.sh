@@ -11,7 +11,7 @@ trap 'rm -rf "$TMP"' EXIT
   --moduleResolution bundler --skipLibCheck --noCheck \
   "$ROOT/plugins/codex-live/hooks/layout.ts" "$ROOT/plugins/codex-live/hooks/model.ts" \
   "$ROOT/plugins/codex-live/hooks/command.ts" "$ROOT/plugins/codex-live/hooks/forum.ts" \
-  "$ROOT/plugins/codex-live/hooks/text.ts"
+  "$ROOT/plugins/codex-live/hooks/text.ts" "$ROOT/plugins/codex-live/hooks/animals.ts" "$ROOT/plugins/codex-live/hooks/sprites.ts"
 for f in "$TMP"/live/*.js; do
   sed -E "s#from '\./([a-z]+)'#from './\1.js'#g" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 done

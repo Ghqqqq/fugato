@@ -51,8 +51,11 @@ function guardedRoomPoller() {
       },
     },
     state: {
-      get: async () => ({ value: state, version }),
-      set: async (_ref: unknown, value: CodexLiveState) => { state = value; return { isSet: true, version: ++version }; },
+      get: async (ref: { key: string }) => ref.key === 'view' ? { value: state, version } : { value: undefined, version: 0 },
+      set: async (ref: { key: string }, value: CodexLiveState) => {
+        if (ref.key === 'view') state = value;
+        return { isSet: true, version: ++version };
+      },
     },
   };
 
@@ -161,14 +164,14 @@ test('poller aggregates room approval and token totals without CLI spawns and re
     const header1 = spanText(layout.top[1]!);
     expect(width(header0) <= columns).toBe(true);
     expect(width(header1) <= columns).toBe(true);
-    expect(header1).toContain('appr 1p/42a · 184k tok');
+    expect(header1).toContain('appr 1p/42a · 184.0k tok');
 
     for (const following of [true, false]) {
       const footer = footerLayout(room, state, columns, following, 2);
       const totalWidth = width(footer.left + (footer.toggleGap ?? '') + (footer.toggle ?? '') + footer.gap + footer.right + footer.jump)
         + (!following ? Math.min(3, Math.max(0, columns - width(footer.toggle ?? '') - width(footer.toggleGap ?? ''))) : 0);
       expect(totalWidth <= columns).toBe(true);
-      if (following) expect(footer.right).toBe('184k tok');
+      if (following) expect(footer.right).toBe('184.0k tok');
     }
   }
 
@@ -191,7 +194,7 @@ test('poller aggregates room approval and token totals without CLI spawns and re
     pending: 0, answered: 42, totalTokens: 184000, partialTokens: false, hasJobs: true,
   });
   const expiredHeader = spanText(paneLayout(expiredState, expiredRoom, 20, false, 60).top[1]!);
-  expect(expiredHeader).toContain('appr 0p/42a · 184k tok');
+  expect(expiredHeader).toContain('appr 0p/42a · 184.0k tok');
 
   // Evicted finished room jobs retain their totals via approvalsByJob and usageByJob.
   for (let i = 0; i < 24; i++) {
@@ -292,7 +295,7 @@ test('mounted fugato-live pane renders polled room totals in 60- and 80-column h
     expect(width(header0) <= bodyColumns).toBe(true);
     expect(width(header1) <= bodyColumns).toBe(true);
     expect(header1).toContain('conjecturer · critic');
-    expect(header1).toContain('appr 1p/42a · 184k tok');
+    expect(header1).toContain('appr 1p/42a · 184.0k tok');
     await ui.unmount();
   }
   expect(processCalls).toBe(0);

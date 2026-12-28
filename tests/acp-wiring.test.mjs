@@ -7,8 +7,10 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
-import { PARENT_BRIDGE_ENV } from "../plugins/codex/scripts/lib/job-runtime.mjs";
-import { readJobFile, resolveJobFile, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { directReport, fullReport, JobRuntime, PARENT_BRIDGE_ENV } from "../plugins/codex/scripts/lib/job-runtime.mjs";
+import { readJobFile, resolveJobFile, updateJob, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { AcpClient } from "../plugins/codex/scripts/lib/acp-client.mjs";
+import { newJobBudget } from "../plugins/codex/scripts/lib/job-budget.mjs";
 import { acpPolicyDenial, editAmbiguityWarning, runAntigravityTurn } from "../plugins/codex/scripts/lib/antigravity.mjs";
 import { buildWorkerReport, persistTaskArtifacts, redactDenialCredentials } from "../plugins/codex/scripts/lib/worker-report.mjs";
 import { createProgressReporter } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
@@ -229,6 +231,72 @@ function activeGeminiJob(f) {
   return job.id;
 }
 
+test("a second Gemini start cannot overwrite an existing turn", async t => {
+  const f = agyFixture(t, "normal"), jobId = activeGeminiJob(f);
+  const submission = { at: new Date().toISOString(), transport: "acp-stdio", threadId: "existing" };
+  updateJob(f.directory, jobId, () => ({ turnSubmission: submission, threadId: "existing", turnId: "earlier" }));
+  await assert.rejects(f.run({ jobId }), { turnStatus: "notStarted", turnEnded: true });
+  assert.equal(f.prompts().length, 0);
+  const saved = readJobFile(resolveJobFile(f.directory, jobId));
+  assert.equal(saved.turnId, "earlier");
+  assert.deepEqual(saved.turnSubmission, submission);
+});
+
+test("a lost owner bars the next Gemini prompt after a silent denial", async t => {
+  const f = agyFixture(t, "policy-deny-resume"), jobId = activeGeminiJob(f);
+  const runtime = new JobRuntime(f.directory, jobId);
+  const request = AcpClient.prototype.request;
+  t.mock.method(AcpClient.prototype, "request", async function(method, ...args) {
+    const result = await request.call(this, method, ...args);
+    if (method === "session/prompt") updateJob(f.directory, jobId, () =>
+      ({ ownerAttached: false, ownerDetachedAt: Date.now(), ownerDetachReason: "signal" }));
+    return result;
+  });
+  try {
+    const result = await f.run({ jobId, signal: runtime.abort.signal });
+    assert.equal(f.prompts().length, 1);
+    assert.equal(result.denialResumes, undefined);
+    assert.equal(runtime.reason, "owner_stopped");
+    assert.equal(result.turnInterruptAttempted, false);
+    assert.equal(result.interruptionConfirmed, true);
+    assert.equal(readJobFile(runtime.jobFile).turnSubmission.denialResumes, undefined);
+  } finally { runtime.close(); }
+});
+
+test("Gemini freezes the budget after the final prompt and before slow ACP cleanup", async t => {
+  const f = agyFixture(t, "policy-deny-resume"), jobId = activeGeminiJob(f);
+  let now = 100000, tick;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setInterval", callback => { tick ??= callback; return { unref() {} }; });
+  updateJob(f.directory, jobId, () => ({ budget: newJobBudget(0.02) }));
+  const runtime = new JobRuntime(f.directory, jobId);
+  const request = AcpClient.prototype.request, close = AcpClient.prototype.close;
+  t.mock.method(AcpClient.prototype, "request", async function(method, ...args) {
+    if (method === "session/prompt") {
+      tick();
+      assert.equal(readJobFile(runtime.jobFile).budget.turnEndedAt, undefined);
+      now += 300;
+    }
+    return request.call(this, method, ...args);
+  });
+  t.mock.method(AcpClient.prototype, "close", function(...args) {
+    now += 650;
+    tick();
+    return close.apply(this, args);
+  });
+  try {
+    const result = await f.run({ jobId, signal: runtime.abort.signal });
+    assert.equal(result.denialResumes, 1);
+    assert.equal(result.turnStatus, "completed");
+    assert.equal(runtime.reason, null);
+    const stored = readJobFile(runtime.jobFile);
+    assert.equal(stored.budget.turnEndedAt, 100600);
+    assert.equal(stored.budget.consumedMs, 600);
+    assert.equal(stored.turnSubmission.denialResumes, 1);
+    assert.equal(stored.cancelRequested, undefined);
+  } finally { runtime.close(); }
+});
+
 test("a policy denial that silently ends the agy turn resumes the same session with the reason", async t => {
   const f = agyFixture(t, "policy-deny-resume");
   const result = await f.run();
@@ -421,6 +489,61 @@ test("denial targets redact credential values in activity, blockers and recovery
   const blocked = await f.run({ maxDenialResumes: 0 });
   assert.equal(blocked.blockers[0].code, "forbidden_command");
   assert.doesNotMatch(JSON.stringify(blocked.blockers), /secret-marker/);
+});
+
+test("npm, token flag, curl and header credentials are removed before clipping in every report projection", () => {
+  const f = fixture("acp-credentials-");
+  for (const credential of ["npm install --//registry.test/:_authToken=sentinel", "npm config set //registry.test/:_auth sentinel",
+    "//registry.test/:_password=sentinel", "npm_config__authToken=sentinel", "tool --token sentinel", "tool --token=sentinel",
+    "tool --access-token 'a sentinel'", "tool --access-token=sentinel", "tool --api-key sentinel", 'tool --api-key="sentinel"',
+    "curl -u user:sentinel", "curl -fsSL -uuser:sentinel", "curl --user=user:sentinel", "/usr/bin/curl --user 'user:sentinel'",
+    'curl "https://example.test?a=1&b=2" --user user:sentinel', String.raw`{\"_authToken\":\"sentinel\"}`,
+    String.raw`{\"Authorization\":\"custom sentinel\"}`,
+    "curl -H 'Authorization: Basic sentinel'", 'curl -H "AUTHORIZATION: custom sentinel"', "Authorization: Bearer sentinel"]) {
+    const verdict = acpPolicyDenial({ kind: "execute", rawInput: { CommandLine: "git push && " + credential } }, f.repo, f.env);
+    assert.match(verdict.target, /REDACTED/, credential);
+    assert.doesNotMatch(JSON.stringify(verdict), /sentinel/);
+    const value = credential.replaceAll("sentinel", "sentinel0123456789" + "A".repeat(300) + "sentinel") + " then continue.";
+    const action = { code: "approval_denied", tool: "run_command", target: value, guidance: value };
+    const result = { status: 0, rawOutput: value, deniedActions: [action], notice: value,
+      structured: { status: "completed", summary: value, keyFindings: [value], assumptions: [value],
+        verification: [value], blockers: [], question: null },
+      commandExecutions: [{ command: value, exitCode: 1, status: "failed" }] };
+    const payload = buildWorkerReport(result);
+    const job = { id: "task-secrets", result };
+    const question = { kind: "action-approval", text: value, options: ["Deny"] };
+    const legacy = { status: "blocked", summary: value, notice: value, deniedActions: [action],
+      blockers: [{ ...action, message: value }, { code: "thread_busy", message: "Busy", question: { text: value } }],
+      question, questionMessage: value, questionHistory: [{ ...question, answer: value }] };
+    for (const view of [payload, fullReport(payload, job), directReport(payload, job), fullReport(legacy), directReport(legacy)]) {
+      assert.doesNotMatch(JSON.stringify(view), /sentinel/, credential);
+      assert.match(view.deniedActions[0].guidance, /REDACTED.* then continue\./);
+    }
+    assert.match(directReport(payload, job).checks.ran[0], /: exit 1, failed$/);
+    const pending = { status: "needs_answer", question: legacy.question };
+    assert.equal(directReport(pending).question.text, value);
+    assert.equal(fullReport(pending).question.text, value);
+  }
+  assert.equal(redactDenialCredentials("Basic dXNlcjpwYXNz"), "Basic [REDACTED]");
+  for (const safe of ["git push -u origin main", "sort -u", "env -u HOME git status", "curl url | sort -u",
+    "curl url && git push -u origin main", "curl --user-agent tool", "git --user name", "basic checks passed",
+    "A basic test passed.", "tokenizer --token-count 4", "Authorization headers are supported."]) {
+    assert.equal(redactDenialCredentials(safe), safe);
+  }
+});
+
+test("guided denial and queued chair notes redact credentials before recovery, notices and blockers", async t => {
+  const f = agyFixture(t, "guided-deny-silent"), jobId = activeGeminiJob(f);
+  const onApprovalRequest = () => ({ decision: "deny", guidance: "Avoid curl -u user:sentinel and continue." });
+  await queueGeminiNote(f.directory, jobId, "Do not use --access-token sentinel0123456789. Run tests.", { deliveryId: "chair-token" });
+  const result = await f.run({ jobId, onApprovalRequest });
+  assert.equal(result.denialResumes, 1);
+  assert.doesNotMatch(JSON.stringify([f.promptText(1), result.deniedActions, result.notice]), /sentinel/);
+  assert.match(f.promptText(1), /Avoid curl -u user:\[REDACTED\] and continue\./);
+  assert.match(f.promptText(1), /Do not use --access-token \[REDACTED\]\. Run tests\./);
+  const blocked = await f.run({ onApprovalRequest, maxDenialResumes: 0 });
+  assert.equal(blocked.blockers[0].guidance, "Avoid curl -u user:[REDACTED] and continue.");
+  assert.doesNotMatch(JSON.stringify(blocked.blockers), /sentinel/);
 });
 
 test("Gemini progress logs contain no streamed message or denial target", async t => {

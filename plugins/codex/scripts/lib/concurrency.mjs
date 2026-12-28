@@ -1,8 +1,6 @@
 import fs from "node:fs";
-import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { resolveIsolatedCodexHome } from "./codex-home.mjs";
-import { withJournalLock } from "./state.mjs";
+import { readJobFile, slotTurnEnded, withConcurrencySlots } from "./state.mjs";
 import { contextSetup } from "./setup-config.mjs";
 import { acpProcessGone, isAntigravityJob } from "./acp-process.mjs";
 import { supervisesQueueLease } from "./job-runtime.mjs";
@@ -12,27 +10,17 @@ const alive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== "ESRCH"; }
 };
 const readJob = file => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
-const ended = job => job?.result?.turnEnded === true || job?.result?.interruptionConfirmed === true || job?.interruptionConfirmed === true
-  || job?.recovery?.turnStatus === "notStarted" || job?.result?.turnStatus === "notStarted" || (job?.turnSubmission === null && !job?.turnId);
+// One maximum lease, starting at the first observation of BOTH a dead wrapper
+// and an unavailable record. Never age out a readable unresolved turn.
+const MISSING_RECORD_GRACE_MS = 86400 * 1000;
 
 // Lock order: concurrency reservation -> broker spawn -> thread admission.
-// The short counter transaction never holds any broker/thread/job-state lock.
-// A submitted turn's slot survives wrapper death until durable end evidence.
+// The short counter transaction never acquires a broker/thread/job-state lock.
 // Reviews never submit their reservation: only their live wrapper owns it.
-const validSlots = slots => Array.isArray(slots)
-  && slots.every(slot => slot && typeof slot.token === "string" && Number.isInteger(slot.pid) && typeof slot.submitted === "boolean");
 
 export function tryAcquireConcurrency({ limit, jobFile = null, env = process.env, backend = null, acpProcessGone: probeAcpGone = acpProcessGone }) {
   if (limit === "off") return { submitted() {}, release() {} };
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid concurrency limit.");
-  const directory = path.join(resolveIsolatedCodexHome(env), "duet", "concurrency"), file = path.join(directory, "slots.json");
-  let current = resolveIsolatedCodexHome(env);
-  for (const part of path.relative(current, file).split(path.sep)) {
-    current = path.join(current, part);
-    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
-    if (stat?.isSymbolicLink() || (current === file && stat && (!stat.isFile() || stat.nlink > 1))) throw new Error("Unsafe concurrency state path.");
-  }
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const probeDeadAcp = (candidates, probed) => {
     let anyGone = false;
     for (const { token, job } of candidates) {
@@ -43,22 +31,29 @@ export function tryAcquireConcurrency({ limit, jobFile = null, env = process.env
     }
     return anyGone;
   };
-  const transaction = (action, probed = new Map(), unprobed = null) => withJournalLock(directory, () => {
-    let slots;
-    try { slots = JSON.parse(fs.readFileSync(file, "utf8")); }
-    catch (error) { if (error.code !== "ENOENT") throw error; slots = []; }
-    if (!validSlots(slots)) throw new Error("Invalid concurrency state; refusing admission.");
+  const transaction = (action, probed = new Map(), unprobed = null) => withConcurrencySlots(env, (slots, save) => {
+    let changed = false;
     const initialCount = slots.length;
     slots = slots.filter(slot => {
       const ownerAlive = alive(slot.pid);
+      let job;
+      if (slot.submitted && !ownerAlive) {
+        try { job = readJobFile(slot.jobFile); }
+        catch { /* Missing, unreadable or mismatched private record. */ }
+      }
+      if (!ownerAlive && slot.submitted && (!job || typeof job !== "object" || Array.isArray(job))) {
+        const now = Date.now();
+        if (!Number.isFinite(slot.missingSince) || slot.missingSince > now) {
+          slot.missingSince = now;
+          changed = true;
+        }
+        return now - slot.missingSince < MISSING_RECORD_GRACE_MS;
+      }
+      if (slot.missingSince !== undefined) { delete slot.missingSince; changed = true; }
       // Live wrappers release in finally. Probe orphaned ACP groups outside the lock.
       if (!slot.submitted || ownerAlive) return ownerAlive;
-      const job = readJob(slot.jobFile);
-      // Older adversarial-review wrappers marked their reservation submitted.
-      if (job?.jobClass === "review") return false;
-      if (ended(job) && !job.acpTreeCleanupUnconfirmed) return false;
+      if (slotTurnEnded(job)) return false;
       if (isAntigravityJob(job)) {
-        if (job.acpProcessExited === true) return false;
         if (probed.has(slot.token)) return !probed.get(slot.token);
         unprobed?.push({ token: slot.token, job });
         return true;
@@ -67,12 +62,9 @@ export function tryAcquireConcurrency({ limit, jobFile = null, env = process.env
     });
     const pruned = slots.length !== initialCount;
     const result = action(slots);
-    if (!pruned && !result) return result;
-    const temp = `${file}.${randomUUID()}.tmp`;
-    try { fs.writeFileSync(temp, JSON.stringify(slots), { flag: "wx", mode: 0o600 }); fs.renameSync(temp, file); }
-    finally { fs.rmSync(temp, { force: true }); }
+    if (changed || pruned || result) save(slots);
     return result;
-  }, { lockTimeoutMs: 1000 });
+  }, { create: true });
   const token = randomUUID();
   const admit = slots => {
     if (slots.length >= limit) return false;

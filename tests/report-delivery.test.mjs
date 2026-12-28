@@ -11,7 +11,91 @@ import { register } from "../plugins/codex/hooks/report-delivery.mjs";
 import { approveDuet } from "../plugins/codex/scripts/duet-permission-hook.mjs";
 import { readDelivery, claimUnreported, confirmNoticed, releaseNoticed, ENDING_CLAIM_TTL_MS, markDeliveryEmitted, markEmitted, isC2Report } from "../plugins/codex/scripts/lib/report-delivery.mjs";
 import { directReport, fullReport } from "../plugins/codex/scripts/lib/job-runtime.mjs";
-import { resolveStateDir, updateJob } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, updateJob, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { startCrewSession } from "../plugins/codex/scripts/lib/crew-index.mjs";
+
+test("native acknowledgement uses the verified workspace and checks the locked job despite 257 populated indexes", t => {
+  const root = makeTempDir("native-mark-"), workspaceRoot = path.join(root, "repo");
+  fs.mkdirSync(workspaceRoot);
+  const previous = process.env.CODEX_COMPANION_HOME;
+  process.env.CODEX_COMPANION_HOME = path.join(root, "isolated");
+  t.after(() => { process.env.CODEX_COMPANION_HOME = previous; });
+  const sessionId = "native-session", ownerId = "owner", id = "task-delivered";
+  const job = { id, sessionId, ownerId, workspaceRoot, jobClass: "task", reportTracking: 1,
+    status: "completed", completedAt: new Date(Date.now() - 60000).toISOString() };
+  const file = writeJobFile(workspaceRoot, id, job);
+  upsertJob(workspaceRoot, job);
+  startCrewSession(sessionId, () => true);
+  const state = path.dirname(resolveStateDir(workspaceRoot));
+  for (let i = 0; i < 256; i++) {
+    const dir = path.join(state, "other-" + i);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ jobs: [{ id: "foreign", sessionId: "other" }] }));
+  }
+  const request = { sessionId, ownerId, workspaceRoot, jobIds: [id] };
+  const read = () => JSON.parse(fs.readFileSync(file));
+  const claims = claimUnreported({ sessionId });
+  assert.deepEqual(claims.map(entry => entry.jobId), [id]);
+  assert.deepEqual(releaseNoticed({ sessionId, claims }), { ok: true });
+  for (const changed of [{ workspaceRoot: root }, { sessionId: "other" }, { ownerId: "former" }, { ownerId: undefined }, { jobIds: ["other"] }]) {
+    markEmitted({ ...request, ...changed });
+    assert.equal(read().reportEmittedAt, undefined);
+  }
+  // The private record wins over a stale index when ownership rotates.
+  fs.writeFileSync(file, JSON.stringify({ ...read(), ownerId: "replacement" }));
+  markEmitted(request);
+  assert.equal(read().reportEmittedAt, undefined);
+  fs.writeFileSync(file, JSON.stringify({ ...read(), ownerId }));
+  assert.deepEqual(markEmitted(request), { ok: true });
+  const first = read().reportEmittedAt;
+  assert.ok(Number.isFinite(Date.parse(first)));
+  fs.writeFileSync(path.join(state, "other-0", "state.json"), "broken");
+  assert.deepEqual(markEmitted(request), { ok: true });
+  assert.equal(read().reportEmittedAt, first);
+  assert.deepEqual(claimUnreported({ sessionId }), []);
+});
+
+test("recovered launch stops have the same terminal status in notifications, wait and result", () => {
+  const root = makeTempDir("launch-notification-"), workspaceRoot = path.join(root, "repo");
+  fs.mkdirSync(workspaceRoot);
+  const env = { ...process.env, CLAUDE_CODE_TMPDIR: root, CODEX_COMPANION_HOME: path.join(root, "isolated") };
+  const sessionId = "native-session", state = resolveStateDir(workspaceRoot, env);
+  const tasks = path.join(root, `claude-${process.getuid()}`, "project", sessionId, "tasks");
+  fs.mkdirSync(tasks, { recursive: true });
+  fs.mkdirSync(path.join(state, "jobs"), { recursive: true });
+  const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
+  for (const [reason, status] of [["cancelled_by_user", "cancelled"], ["owner_lost", "interrupted"]]) {
+    const jobId = "task-" + status, file = path.join(state, "jobs", jobId + ".json");
+    const job = { id: jobId, workspaceRoot, sessionId, jobClass: "task", dispatchSessionId: sessionId, dispatchToolUseId: "tool",
+      status: "queued", reportTracking: 1, createdAt: new Date(0).toISOString(), launcherPid: 2147483647, cancelRequested: { reason } };
+    fs.writeFileSync(file, JSON.stringify(job));
+    fs.writeFileSync(path.join(state, "state.json"), JSON.stringify({ version: 1, config: {}, jobs: [job] }));
+    const call = (verb, ...args) => {
+      const output = run(process.execPath, [companion, verb, jobId, "--session", sessionId, "--cwd", workspaceRoot, ...args], { env });
+      assert.ok(output.stdout, output.stderr);
+      return JSON.parse(output.stdout);
+    };
+    assert.equal(call("status", "--json").job.status, status);
+    const stored = JSON.parse(fs.readFileSync(file));
+    assert.deepEqual([stored.report, stored.result.status, stored.result.turnEnded, stored.reportEmittedAt], [undefined, 1, true, undefined]);
+    const output = path.join(tasks, jobId + ".output");
+    fs.writeFileSync(output, JSON.stringify({ status: "failed", jobId }));
+    const text = `<task-notification><task-id>${jobId}</task-id><tool-use-id>tool</tool-use-id><output-file>${output}</output-file><status>failed</status><summary>Launcher exited</summary></task-notification>`;
+    const delivery = readDelivery({ text, sessionId }, env);
+    assert.equal(delivery.status, status);
+    const notification = JSON.parse(delivery.entry.split("\n")[1]);
+    assert.deepEqual(notification, call("result", "--report", "--native-inspect"));
+    markDeliveryEmitted({ text, sessionId, jobId, status: "failed" }, env);
+    assert.equal(JSON.parse(fs.readFileSync(file)).reportEmittedAt, undefined);
+    markDeliveryEmitted({ text, sessionId, jobId, status }, env);
+    assert.ok(JSON.parse(fs.readFileSync(file)).reportEmittedAt);
+    assert.deepEqual(notification, call("wait", "--direct", "--quiet"));
+    for (const verb of ["wait", "result"]) {
+      const details = call(verb, "--details");
+      assert.deepEqual([details.status, details.recovered, details.turnResolution, details.turnEnded], [status, true, "notStarted", true]);
+    }
+  }
+});
 
 test("delivery correlates real output/job files, preserves whole C2, and fails closed at provenance and context boundaries", async t => {
   const root = makeTempDir("duet14-c-delivery-");
@@ -346,6 +430,12 @@ test("delivery correlates real output/job files, preserves whole C2, and fails c
   assert.deepEqual(inspectUnreported({ sessionId: "unrelated" }, noticeEnv), []);
   assert.equal(releaseNoticed({ sessionId: session, claims: candidates.map(record => ({ jobId: record.id, token: "11111111-1111-4111-8111-111111111111" })) }, noticeEnv), null);
   assert.equal(markEmitted({ sessionId: session, jobIds: candidates.map(record => record.id) }, noticeEnv), null);
+  const rotated = { ...tracked, id: "task-rotated", ownerId: "current" };
+  seed(rotated);
+  markEmitted({ sessionId: session, jobIds: [rotated.id], ownerId: "previous" }, noticeEnv);
+  assert.equal(JSON.parse(fs.readFileSync(recordFile(rotated))).reportEmittedAt, undefined, "An obsolete owner cannot acknowledge a report");
+  markEmitted({ sessionId: session, jobIds: [rotated.id], ownerId: "current" }, noticeEnv);
+  assert.ok(JSON.parse(fs.readFileSync(recordFile(rotated))).reportEmittedAt);
   markEmitted({ sessionId: session, jobIds: ["task-foreign", "task-legacy", "task-running"] }, noticeEnv);
   for (const record of excluded.filter(record => ["task-foreign", "task-legacy"].includes(record.id))) {
     assert.equal(JSON.parse(fs.readFileSync(recordFile(record))).reportEmittedAt, undefined);

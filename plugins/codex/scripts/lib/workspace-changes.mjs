@@ -138,10 +138,10 @@ export function workspaceChangeAttribution(job, jobs) {
     if (other.status === "running") return true;
     const otherEnd = Date.parse(other.completedAt ?? other.updatedAt ?? "");
     if (Number.isFinite(otherEnd) && start < Math.max(Number.isFinite(otherStart) ? otherStart : -Infinity, otherEnd)) return true;
-    if (other.jobClass !== "task" || other.recovered || !["failed", "interrupted", "cancelled", "completed"].includes(other.status)) return false;
+    if (other.jobClass !== "task" || other.recovered || !["failed", "interrupted", "cancelled", "completed", "blocked", "needs_input"].includes(other.status)) return false;
     const activity = [other.updatedAt, other.completedAt].map(value => Date.parse(value ?? "")).filter(Number.isFinite);
     const leaseSec = Number(other.leaseSec ?? 1800);
-    const possiblyUnresolved = other.result || (other.turnSubmission && !other.turnId) ||
+    const possiblyUnresolved = other.result || (other.inferredCompletion === true && other.turnEnded === false) || (other.turnSubmission && !other.turnId) ||
       (other.turnResolution && !["completed", "failed", "interrupted", "notStarted"].includes(other.turnResolution)) ||
       (other.interruptionReason && other.interruptionConfirmed !== true);
     if (!possiblyUnresolved && activity.length && Math.max(...activity) < start - (Number.isFinite(leaseSec) && leaseSec >= 0 ? leaseSec : 1800) * 1000) return false;

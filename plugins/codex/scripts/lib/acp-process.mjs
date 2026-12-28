@@ -88,9 +88,11 @@ function queryWindowsProcess(pid) {
   }
 }
 
-export function processStartIdentity(pid) {
+export function processStartIdentity(pid, { wallClock = false } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return null;
-  if (process.platform === "linux") {
+  // Legacy broker records have only a file timestamp. Linux boot-relative
+  // ticks cannot be compared to it, so use the UTC ps reading in that case.
+  if (process.platform === "linux" && !wallClock) {
     try {
       const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
       const startTime = parseProcStatStartTime(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));

@@ -9,6 +9,10 @@ assignment: `implement` for the builder, `verify` for the breaker or
 fast speed. Apply the [high-stakes rule](ultra.md#worker-roles) and honor
 explicit user model and effort choices. The mode reminder prints `roles: default` when `implement`, `verify` and `architect` use built-ins, or lists only overridden tuples; check `fugato models` or `fugato duel status` for the full effective role table. Change a role with `fugato setup --role-model id=model[:effort]`.
 
+If the Codex party's role points to Claude or Gemini, Claude reports the Codex
+fallback shown by `fugato duel status` and passes its built-in `--model` and
+`--effort` without `--role`. The other party remains a Claude subagent.
+
 Claude's main loop plans, relays every substantive exchange, verifies evidence
 and arbitrates. The two participants retain their identities across rounds;
 they do not message each other directly, recursively delegate or add a judge

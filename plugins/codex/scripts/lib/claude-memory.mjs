@@ -3,7 +3,6 @@
 // supply a replacement. CLAUDE.md edits apply from the next Claude session.
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveStateRoot, withJournalLock } from "./state.mjs";
@@ -50,6 +49,7 @@ export function declaredAgentSkills(agentType, { pluginRoot = fileURLToPath(new 
       if (path.dirname(dir) === dir) break;
     }
     roots.push(path.join(resolveClaudeConfigRoot(env), "skills"));
+    const excluded = unselectedProfileFilter(env);
     const skills = [];
     for (const skill of names.slice(0, 16)) {
       if (typeof skill !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(skill) || [".", ".."].includes(skill)) continue;
@@ -59,7 +59,7 @@ export function declaredAgentSkills(agentType, { pluginRoot = fileURLToPath(new 
       for (const root of skill.startsWith("fugato:") ? [path.join(pluginRoot, "skills")] : roots) {
         const file = path.join(root, relative, "SKILL.md");
         try {
-          if (!fs.statSync(file).isFile() || fs.statSync(file).size > 24000) continue;
+          if (excluded(fs.realpathSync(file)) || !fs.statSync(file).isFile() || fs.statSync(file).size > 24000) continue;
           skills.push({ name: skill, path: file, text: fs.readFileSync(file, "utf8") }); break;
         } catch { /* Missing declarations never broaden the search to sessions. */ }
       }
@@ -108,7 +108,7 @@ function writeClaudeRecord(file, record) {
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
-export function recordClaudeTranscript({ sessionId, transcriptPath }, env = process.env) {
+export function recordClaudeTranscript({ sessionId, transcriptPath }, env = process.env, { lockTimeoutMs = 1000 } = {}) {
   if (!sessionId || typeof transcriptPath !== "string" || !path.isAbsolute(transcriptPath)) return;
   const file = claudeSnapshotFile(sessionId, env), dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -117,7 +117,7 @@ export function recordClaudeTranscript({ sessionId, transcriptPath }, env = proc
   withJournalLock(dir, () => {
     const previous = readClaudeRecord(sessionId, env) ?? { version: 1, sessionId };
     writeClaudeRecord(file, { ...previous, transcriptPath });
-  }, { lockTimeoutMs: 1000 });
+  }, { lockTimeoutMs });
 }
 
 export function readClaudeTranscript(sessionId, env = process.env) {
@@ -220,6 +220,15 @@ const inside = (root, file) => {
   const relative = path.relative(root, file);
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 };
+const real = directory => { try { return fs.realpathSync(directory); } catch { return path.resolve(directory); } };
+function unselectedProfileFilter(env) {
+  const selected = real(resolveClaudeConfigRoot(env));
+  const fallback = real(resolveClaudeConfigRoot({ HOME: env.HOME, USERPROFILE: env.USERPROFILE }));
+  if (selected === fallback) return () => false;
+  // A selected profile can itself be a symlink into a subfolder of ~/.claude.
+  const nested = inside(fallback, selected);
+  return file => inside(fallback, file) && !(nested && inside(selected, file));
+}
 const autoMemory = (file, config) => /[\\/]\.claude[\\/](?:projects[\\/].*[\\/]memory|agent-memory(?:-local)?)[\\/]/.test(file)
   || /^(?:projects[\\/].*[\\/]memory|agent-memory(?:-local)?)[\\/]/.test(path.relative(config, file));
 
@@ -229,8 +238,11 @@ export function scanClaudeInstructions(cwd, env = process.env) {
   const files = [], seen = new Set(), omittedPaths = [];
   const managed = process.platform === "darwin" ? "/Library/Application Support/ClaudeCode" : process.platform === "win32" ? path.join(env.ProgramFiles || "C:\\Program Files", "ClaudeCode") : "/etc/claude-code";
   const user = resolveClaudeConfigRoot(env);
+  const excluded = unselectedProfileFilter(env);
   const ancestors = [];
-  for (let dir = path.resolve(cwd); path.dirname(dir) !== dir; dir = path.dirname(dir)) ancestors.unshift(dir);
+  for (let dir = path.resolve(cwd); path.dirname(dir) !== dir; dir = path.dirname(dir)) {
+    if (!excluded(real(dir))) ancestors.unshift(dir);
+  }
   const memoryRoots = new Set();
   const excludeDirectory = directory => {
     try {
@@ -241,8 +253,10 @@ export function scanClaudeInstructions(cwd, env = process.env) {
   // Discover physical memory roots before loading any imports: aliases may
   // erase both the .claude spelling and the official memory directory name.
   for (const config of new Set([user, path.join(managed, ".claude"), ...ancestors.map(dir => path.join(dir, ".claude"))])) {
+    if (excluded(real(config))) continue;
     for (const name of ["projects", "agent-memory", "agent-memory-local"]) {
       const directory = path.join(config, name);
+      if (excluded(real(directory))) continue;
       if (name !== "projects") excludeDirectory(directory);
       try {
         for (const child of fs.readdirSync(directory)) {
@@ -255,7 +269,7 @@ export function scanClaudeInstructions(cwd, env = process.env) {
   function add(candidate, kind, root = path.dirname(candidate), parent, depth = 0, rule = false, logical = candidate) {
     try {
       const file = fs.realpathSync(candidate), tree = fs.realpathSync(root);
-      if (!inside(tree, file) || seen.has(file) || autoMemory(logical, user) || autoMemory(file, user)
+      if (excluded(file) || !inside(tree, file) || seen.has(file) || autoMemory(logical, user) || autoMemory(file, user)
           || autoMemory(path.resolve(root, path.relative(tree, file)), user)
           || [...memoryRoots].some(memory => inside(memory, file))) return;
       const stat = fs.statSync(file);
@@ -307,6 +321,7 @@ export function scanClaudeInstructions(cwd, env = process.env) {
     } catch { /* Unreadable policy and missing files are not loaded. */ }
   }
   function rules(root, kind, dir = root) {
+    if (excluded(real(dir))) return;
     if (++visited > 2048) { bounded = true; return; }
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
@@ -318,16 +333,11 @@ export function scanClaudeInstructions(cwd, env = process.env) {
   }
   add(path.join(managed, "CLAUDE.md"), "managed"); rules(path.join(managed, ".claude", "rules"), "managed");
   add(path.join(user, "CLAUDE.md"), "user"); rules(path.join(user, "rules"), "user");
-  // HOME/.claude is a user profile, not project config. When CLAUDE_CONFIG_DIR
-  // selects another profile, a workspace under HOME must not pull it back in.
-  const real = directory => { try { return fs.realpathSync(directory); } catch { return path.resolve(directory); } };
-  const defaultProfile = real(path.join(env.HOME || env.USERPROFILE || os.homedir(), ".claude"));
-  const unselectedProfile = defaultProfile !== real(user) ? defaultProfile : null;
   for (const dir of ancestors) {
     // Project aliases cannot widen the owning ancestor's containment tree.
     const root = real(dir);
     add(path.join(dir, "CLAUDE.md"), "project", root);
-    if (real(path.join(dir, ".claude")) !== unselectedProfile) {
+    if (!excluded(real(path.join(dir, ".claude")))) {
       add(path.join(dir, ".claude", "CLAUDE.md"), "project", root);
       rules(root, "project", path.join(dir, ".claude", "rules"));
     }

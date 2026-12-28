@@ -7,11 +7,11 @@ from fontTools.varLib import instancer
 
 FONTS = os.environ.get("FUGATO_FONTS", os.path.join(os.path.dirname(__file__), "fonts"))
 
-# Tones of the shipped mark (docs/assets/fugato-mark-*.svg), lightest stroke first.
-INK = {"light": ["#687A70", "#536D62", "#3B4942", "#202725"],
-       "dark": ["#7C8981", "#9CAC9F", "#C5CDC3", "#F5F3EC"]}
-TEXT = {"light": "#202725", "dark": "#F5F3EC"}
-MUTED = {"light": "#687A70", "dark": "#9CAC9F"}
+# The lavender of Herdr Link's pasture, lightest stroke first.
+INK = {"light": ["#9A93CF", "#7A72BF", "#5A5299", "#2B2140"],
+       "dark": ["#655EA6", "#8D86CF", "#B9B6E2", "#F7EFE9"]}
+TEXT = {"light": "#2B2140", "dark": "#F7EFE9"}
+MUTED = {"light": "#6B6590", "dark": "#A9A6D4"}
 
 
 def load(name, axes=None):

@@ -84,10 +84,10 @@ function reserveSessionName(used, { sessionId, preferredName = null, threadId = 
       throw error;
     }
   };
-  for (const job of jobs) {
-    if (!job.agentName) continue;
-    used.add(job.agentName.toLowerCase());
-    reserve(job.agentName);
+  const historical = new Set(jobs.filter(job => job.agentName).map(job => job.agentName.toLowerCase()));
+  for (const name of historical) {
+    used.add(name);
+    reserve(name);
   }
   if (preferredName) {
     const owners = jobs.filter(job => job.agentName?.toLowerCase() === preferredName.toLowerCase());

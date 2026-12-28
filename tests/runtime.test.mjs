@@ -963,6 +963,25 @@ test("stop hook skips clean workspaces and active or unresolved writers without 
   assert.equal(JSON.parse(stop().stdout).decision, "block", "stale/resolved records allow review");
 });
 
+test("stop gate verifies inferred blocked and needs_input writers against the private turn end", () => {
+  const { repo, env } = runtimeFixture();
+  setConfig(repo, "stopReviewGate", true);
+  for (const status of ["blocked", "needs_input"]) {
+    const job = { id: "inferred-" + status, jobClass: "task", status, sandbox: "workspace-write",
+      sessionId: "other-session", updatedAt: new Date().toISOString(), turnId: "turn" };
+    if (status === "blocked") Object.assign(job, { leaseExpiresAt: 0, inferredCompletion: true, turnEnded: false });
+    upsertJob(repo, job);
+    for (const turnEnded of [false, true]) {
+      writeJobFile(repo, job.id, { ...job, result: { inferredCompletion: true, turnEnded } });
+      const result = run(process.execPath, [STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo }) });
+      assert.equal(result.status, 0, result.stderr);
+      const note = JSON.parse(result.stdout).systemMessage;
+      if (turnEnded) assert.match(note, /no workspace changes/);
+      else assert.ok(note.includes("writable task " + job.id), note);
+    }
+  }
+});
+
 test("stop gate protects accepted handleless writers only within their owner lease", () => {
   const { repo, env } = runtimeFixture();
   setConfig(repo, "stopReviewGate", true);

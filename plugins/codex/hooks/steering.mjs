@@ -82,8 +82,10 @@ export function registerSteering(on, hasRoleHeader) {
       const session = await $.session.id();
       bindingDelivery = !isGemini;
       const state = await $.store.get(`native:v2:${session}:${matches[0].id}`);
+      // The answer owner wait can outlive the question. Its old status is
+      // not another displayed question, even before the first progress line.
       const parkedAtQuestion = state?.answer?.status === 'needs_answer'
-        || (state?.status === 'needs_answer' && !(isGemini && state.intent?.kind === 'answer' && !state.answer));
+        || (state?.status === 'needs_answer' && !(state.intent?.kind === 'answer' && !state.answer));
       // Snapshot the displayed id before any asynchronous steer or host queue
       // operation. A deferred steer always keeps its original brief intent.
       const questionId = !state?.bindingPending && state?.session === session && parkedAtQuestion

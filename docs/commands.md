@@ -161,7 +161,8 @@ flags or the saved worker defaults (recorded settings on follow-ups).
 
 Fresh rescue jobs use the roleless worker defaults (built-in
 `gpt-6-astra` / `xhigh`) unless explicitly overridden. Follow-ups retain
-recorded thread settings. See
+recorded thread settings, including the sandbox, unless explicitly changed.
+The rescue wrapper adds `--write` only for fresh edit requests. See
 [Default worker models](configuration.md#default-worker-models).
 If you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`. For planned,
 parallel work Claude honors the saved [worker dispatch](configuration.md#worker-dispatch)
@@ -214,7 +215,9 @@ requested, or `--ultrafast` only when the user explicitly names ultrafast) to ex
 bounded task end to end. Claude plans, writes a full brief and accepts every
 diff with its own checks. Rework stays on the same thread for at most two rounds
 after the initial result. An optional read-only verifier uses `--role verify`
-on a stable candidate after the executor returns. Pair has no mode options.
+on a stable candidate after the executor returns. When a required Codex role
+points to Claude or Gemini, Claude reports the Codex fallback and passes its
+model and effort without `--role`. Pair has no mode options.
 
 ```text
 Usage: /fugato:pair [on [<task>] | off | status | <task>]
@@ -234,6 +237,8 @@ One Claude general-purpose subagent participates alongside one Codex worker
 at normal speed (with `--fast` when requested, or `--ultrafast` only when the
 user explicitly names ultrafast). The Codex party uses `--role implement` for the builder,
 `--role verify` for the breaker or `--role architect` for design and analysis.
+If that row points to Claude or Gemini, Claude reports the Codex fallback
+and passes its model and effort without `--role`.
 The Claude participant inherits the session model and consumes the owner's
 Claude quota. Claude's main loop relays every substantive exchange and
 arbitrates the builder/breaker flow or reciprocal design critiques.
@@ -443,7 +448,15 @@ Repeat `--role-model` to set multiple roles. Use `id=default` to clear a
 role's saved settings. The high-stakes tuple is fixed. The legacy
 `--ultra-routine-model` shortcut supplies a saved Codex model for `scan`,
 `implement`, `investigate` and `review` unless a role has its own saved model.
+Both this shortcut and `--default-model` accept only Codex models. Add
+`--dry-run` to preview the role table after a change or reset.
 See [worker model configuration](configuration.md#default-worker-models).
+
+For setup mappings and `roundtable start --persona-model`, an exact match
+in the isolated cache or a fresh saved snapshot wins. Otherwise the last
+colon separates the effort. Use `implement=vendor:v1@` to select the model
+`vendor:v1` even offline, or `critic=vendor:v1@high` to specify high effort
+for that model.
 
 `fugato setup --default-mode off|ultra|pair|duel|roundtable` saves the orchestration mode for
 fresh Claude sessions and `/clear` (default `off`); run it separately from other
@@ -455,7 +468,7 @@ or `gemini-*` model); repeat the flag for different ids, or use `id=default` to 
 Run it separately from other setup changes; `--dry-run --json` previews without
 writes. Setup JSON includes `personaModels` with effective model/effort values:
 `model.source` is `saved`, `legacy`, `fallback` (Codex fallback for a
-Gemini-backed role) or `built-in`; `effort.source` is `saved` or `built-in`.
+Claude-backed or Gemini-backed role) or `built-in`. `effort.source` is `saved` or `built-in`.
 Model-only changes clear the saved effort. See [persona models](roundtable.md#models-and-redefinition).
 
 `fugato setup --dispatch auto|native|bash|default` selects Claude's dispatch
@@ -540,7 +553,8 @@ Checks reported (each with a stable `id`, `status` of `pass`, `warn` or `fail`,
   isolated home existence as a non-symlink directory, and read-only auth state
   (queries an already-running broker when present, otherwise reports auth file
   presence/absence as unverified without spawning `codex app-server`; skipped
-  with `--offline`).
+  with `--offline`). If the isolated home is rejected, doctor skips Codex
+  runtime selection and probes.
 - **Antigravity backend**: `agy` discovery (`FUGATO_ANTIGRAVITY_BIN` / `PATH`),
   `agy --version` check (`>= 1.5.15` required for Gemini session continuation),
   and one bounded ACP `initialize` probe reporting advertised auth methods
@@ -552,6 +566,7 @@ Checks reported (each with a stable `id`, `status` of `pass`, `warn` or `fail`,
 - **Configuration conflicts**: flags `permission_mapping=claude` when combined
   with active Gemini roles or roundtable seats, and warns when saved
   `default_sandbox` is not `danger-full-access` while Gemini roles/seats exist.
+  Malformed safety preferences fail the check and identify the file and key.
 - **Broker & state health**: workspace broker socket reachability, runtime
   identity match, stale broker sockets or spawn locks, dead-owner Antigravity
   admission locks, staged approval artifact disk usage and workspace `.state-lock`

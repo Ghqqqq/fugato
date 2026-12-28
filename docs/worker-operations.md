@@ -842,8 +842,10 @@ while unclassified nonzero exits remain `failed` (exit 1) and retain any
 captured blockers; on a zero-exit turn, a captured runtime refusal forces
 `blocked` (exit 2). Structured reports
 use the declared `status`, except that nonempty `blockers` force `blocked`, a
-nonempty `question` without blockers forces `needs_input`, and an unfinished-work
-opening changes `completed` to `needs_input`. Broader plan-or-question prose
+nonempty `question` without blockers forces `needs_input`, and a clear plan-only
+answer or a statement that work has not started or awaits input changes
+`completed` to `needs_input`. A summary about starting a program can describe
+completed work. Broader plan-or-question prose
 heuristics apply only to unstructured answers.
 
 The default direct/result view is report v2: `status`, `worker`, `jobId`,
@@ -856,9 +858,19 @@ for this turn only and is omitted when unknown. The envelope excluding `summary`
 UTF-8 byte cap) fits within 2000 bytes;
 text/lists may be shortened. `changedFilesOmitted` and `checks.omitted` count
 omitted entries; `question.optionsOmitted` and
-`blockers[].question.optionsOmitted` count omitted choices. `checks.ran`
-holds captured commands; `checks.claimed` holds
-Codex's verification claims. `question` has `id`, `kind`, `text`, `options`,
+`blockers[].question.optionsOmitted` count omitted choices.
+
+`checks.total` counts all captured command executions, including retries.
+`checks.failed` counts failed attempts. `checks.passedLater` counts the subset
+whose final run with the same command text and known working directory succeeded
+with exit code zero. Both failure counts are omitted when zero. The compact
+`checks.ran` sample keeps the last run of each such command and favors failures,
+reruns and test, build and lint commands. `checks.claimed` holds the worker's
+verification claims. `checks.omitted` combines omitted commands and claims.
+The native card shows command omissions separately from extra claims.
+Older reports without a total show the sample size only.
+
+`question` has `id`, `kind`, `text`, `options`,
 `expiresInSec`. `next` suggests `fugato wait`, `fugato answer`, a follow-up or
 observational recovery/status, or is null; it never authorizes resuming
 user-stopped work. A `thread_busy` report prefers the owner's pinned answer,
@@ -891,7 +903,10 @@ When another writable job overlapped in the same workspace, file tracking cannot
 attribute every edit to one worker. Reports with changed files add
 `changedFilesShared: true` and `changedFilesNote: "changedFiles may include other workers' edits."`;
 `--details` also includes `changedFilesSharedWith` with the overlapping worker/job
-identifiers. Check the actual diff against owned paths before accepting it.
+identifiers. An inferred `completed`, `blocked` or `needs_input` result can still
+overlap a later writer until the turn ends. Such writers also defer the Stop
+review gate. The native card shows the warning alongside the paths. Check the
+actual diff against owned paths before accepting it.
 
 For reviews, details also include the complete stored review text/findings and
 raw/result artifact paths; compact review summaries retain the 8,000-character cap.

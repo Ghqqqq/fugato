@@ -210,11 +210,17 @@ at 8000 characters (`summaryTruncated` when cut); the rest fits within 2000 byte
 except inline `action-approval` `question.text`, which has a separate 16 KiB raw
 UTF-8 byte cap.
 Nonempty fields include `blockers`, `question`, `changedFiles`, `checks.ran`
-(captured commands), `checks.claimed` (Codex's account), `checks.failed` (the
-number of failed captured commands, only when nonzero; also in `--details`), `assumptions`,
+(a sample of captured commands), `checks.claimed` (Codex's account), `assumptions`,
 `keyFindings`, then optional `usage` with integer `inputTokens`,
 `cachedInputTokens`, `outputTokens`, `reasoningOutputTokens` and `totalTokens`
 for this turn only (omitted when unknown). `next` suggests an action or is null.
+Both compact and detailed reports include `checks.total` when command evidence
+is available. An empty command list gives zero. An unknown count is omitted.
+The native card shows zero commands only alongside verification claims.
+When nonzero,
+`checks.failed` counts failed attempts and `checks.passedLater` counts those
+whose final rerun passed in the same working directory. Compact `checks.omitted`
+includes both omitted commands and omitted claims.
 `details` gives `fugato result '<jobId>' --details`, targeting the exact job even
 after a follow-up, for handles, settings, artifact paths and fuller evidence.
 Use it whenever compact evidence or question text was shortened.

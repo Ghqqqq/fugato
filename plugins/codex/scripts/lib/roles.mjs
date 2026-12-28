@@ -28,6 +28,17 @@ export function backendForModel(model) {
   return typeof model === "string" && model.trim().startsWith("gemini-") ? "antigravity" : "codex";
 }
 
+// The mode fixes the participant's backend. Ordinary --role dispatch must
+// still refuse a mismatch, so supply the roleless settings before dispatch.
+export function modeCodexFallbacks(table, mode) {
+  const ids = mode === "pair" ? ["implement", "verify"] : mode === "duel" ? ["implement", "verify", "architect"] : [];
+  return table.roles.filter(row => ids.includes(row.id) && row.backend !== "codex").map(row => {
+    const builtin = BUILTIN_ROLES[row.id];
+    const { model, effort } = builtin.fallback ?? builtin;
+    return `${row.id} (${row.backend}) → --model ${model} --effort ${effort}`;
+  });
+}
+
 /** @param {{ roles: { id: string, backend: string, model: string, effort: string }[] }} table
  * @param {{ role?: string, highStakes?: boolean, model?: string, effort?: string, backend?: string }} options */
 export function expandRole(table, { role, highStakes = false, model, effort, backend = "codex" }) {

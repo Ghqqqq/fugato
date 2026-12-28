@@ -274,3 +274,29 @@ test("a refusal surfaced only through the tool result makes the turn blocked wit
   assert.doesNotMatch(JSON.stringify(stored.blockers), /PRIVATE_FIXTURE_STACK|PRIVATE_FIXTURE_ARGUMENTS/);
   assert.equal(f.json(f.call("status", report.jobId, "--json")).job.status, "blocked");
 });
+
+test("startup refuses a stale mirrored app after both removal attempts fail", () => {
+  const f = fixture();
+  ensureComputerUseApproval({ env: f.env });
+  fs.writeFileSync(path.join(f.userDir, "config.toml"), '[apps]\nallowed = ["com.apple.finder", "com.new.App"]\n');
+  const attempts = path.join(f.dir, "attempts"), preload = path.join(f.dir, "removal-fault.cjs");
+  fs.writeFileSync(preload, `const fs = require("node:fs"), rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (to === ${JSON.stringify(f.isolatedFile)}) {
+    fs.appendFileSync(${JSON.stringify(attempts)}, "x");
+    throw Object.assign(new Error("Injected removal failure"), { code: "EACCES" });
+  }
+  return rename(from, to);
+};`);
+  const result = run(process.execPath, ["-r", preload, script, "task", "--json", "--report", "inspect"], {
+    cwd: f.repo, env: f.env
+  });
+  assert.equal(fs.readFileSync(attempts, "utf8"), "xx");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Computer Use.*com\.google\.Chrome.*permissions.*start again/i);
+  assert.ok(result.stderr.includes(f.isolatedFile), result.stderr);
+  assert.equal(fs.existsSync(path.join(f.dir, "fake-codex-state.json")), false);
+  assert.deepEqual(allowedIn(f.isolatedFile), ["com.google.Chrome", "com.apple.finder"]);
+  assert.equal(f.json(f.call("task", "--json", "--report", "inspect")).status, "completed");
+  assert.deepEqual(allowedIn(f.isolatedFile), ["com.apple.finder", "com.new.App"]);
+});

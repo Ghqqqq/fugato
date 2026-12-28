@@ -519,3 +519,42 @@ test("online continuation requires ACP version and loadSession while offline rep
   assert.match(offline.summary, /1\.5\.16/);
   assert.doesNotMatch(offline.summary, /continuation supported/);
 });
+
+test("doctor never reads a rejected home's runtime pin or launches its executable", async t => {
+  const f = createFixture({ withHome: false, withAgy: false });
+  const target = path.join(f.root, "rejected");
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, f.isolated);
+  const pin = path.join(target, "runtime.json"), binary = path.join(target, "codex"), probes = path.join(f.root, "probes");
+  writeExecutable(binary, `#!/bin/sh\necho "$*" >> "${probes}"\necho codex-cli 0.162.0\n`);
+  fs.writeFileSync(pin, JSON.stringify({ codexBinary: binary }));
+  const reads = [], read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (file, ...args) => {
+    if (typeof file === "string" && [target, f.isolated].some(dir => file.startsWith(dir + path.sep))) reads.push(file);
+    return read(file, ...args);
+  });
+  for (const offline of [true, false]) {
+    const report = await runDoctor({ cwd: f.repo, offline, env: f.env });
+    assert.equal(findCheck(report, "codex.home").code, "codex_home_symlink");
+    assert.deepEqual(reads, []);
+    assert.equal(fs.existsSync(probes), false);
+    assert.equal(findCheck(report, "codex.binary").code, "codex_selection_unavailable");
+  }
+});
+
+test("doctor reports each damaged safety preference by file and key without exposing values", async () => {
+  const f = createFixture({ withAgy: false }), pref = path.join(f.isolated, "duet", "config.toml");
+  fs.mkdirSync(path.dirname(pref));
+  const text = 'permission_mapping.mode = "claude"\nbrowser_approval : "ask"\ncomputer_use_approval = "private-value"\n' +
+    'computer_use_revoked_apps = ["bad value"]\nmax_concurrent.limit = 1\ndefault_max_tokens = [123]\n[default_sandbox]\nmode = "read-only"\n';
+  fs.writeFileSync(pref, text);
+  const report = await runDoctor({ cwd: f.repo, offline: true, env: f.env });
+  for (const key of ["default_sandbox", "permission_mapping", "browser_approval", "computer_use_approval",
+    "computer_use_revoked_apps", "max_concurrent", "default_max_tokens"]) {
+    const entry = findCheck(report, "config." + key);
+    assert.equal(entry.status, "fail", key);
+    assert.ok(entry.summary.includes("duet/config.toml") && entry.summary.includes(key), entry.summary);
+  }
+  assert.doesNotMatch(JSON.stringify(report), /private-value|bad value/);
+  assert.equal(fs.readFileSync(pref, "utf8"), text);
+});

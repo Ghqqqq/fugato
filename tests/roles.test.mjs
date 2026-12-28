@@ -109,6 +109,31 @@ model = "custom-codex"
   assert.deepEqual(on.read, off.read);
 });
 
+test("each role table reads catalog-only efforts once and picks up later changes", t => {
+  const f = fixture(), cache = path.join(f.env.CODEX_COMPANION_HOME, "models_cache.json");
+  const snapshot = path.join(path.dirname(f.file), "models-snapshot.json");
+  fs.writeFileSync(cache, JSON.stringify({ models: [] }));
+  const write = efforts => fs.writeFileSync(snapshot, JSON.stringify({
+    version: 1, source: "app-server", fetchedAt: new Date().toISOString(), models: [{ slug: "custom", efforts }]
+  }));
+  write(["ultra"]);
+  const opens = { cache: 0, snapshot: 0 }, open = fs.openSync;
+  t.mock.method(fs, "openSync", function (file, flags, ...args) {
+    if (typeof flags === "number" && file === cache) opens.cache++;
+    if (typeof flags === "number" && file === snapshot) opens.snapshot++;
+    return open.call(this, file, flags, ...args);
+  });
+  fs.writeFileSync(f.file, '[roles.scan]\neffort = "high"\n');
+  assert.equal(rowsById(f.table()).scan.effort, "high");
+  assert.deepEqual(opens, { cache: 0, snapshot: 0 });
+  fs.writeFileSync(f.file, ROLE_IDS.map(id => `[roles.${id}]\nmodel = "custom"\neffort = "ultra"\n`).join(""));
+  assert.ok(f.table().roles.every(row => row.effort === "ultra"));
+  assert.deepEqual(opens, { cache: 1, snapshot: 1 });
+  write([]);
+  assert.ok(f.table().roles.every(row => row.effort === BUILTIN_ROLES[row.id].effort));
+  assert.deepEqual(opens, { cache: 2, snapshot: 2 });
+});
+
 test("executable discovery uses the supplied PATH and binary override", () => {
   const f = fixture(), dir = path.dirname(f.agy);
   writeExecutable(f.agy, "");

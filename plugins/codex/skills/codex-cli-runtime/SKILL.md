@@ -36,7 +36,8 @@ Execution rules:
 - Do not inspect the repo, solve the task yourself, or add independent analysis.
 - Omit `--model` and `--effort` unless the user chose them; Fugato then applies the saved defaults (see the `fugato:models` skill). Respect explicit user choices, and allow `max` for difficult work when supported.
 - Pass an explicit `spark` model choice through unchanged as `--model spark`; the runtime resolves the alias.
-- For implementation and fix requests, add `--write`. For read-only requests or review, diagnosis, planning, or research without edits, pass `--sandbox read-only` explicitly instead.
+- Choose the route first. Only for fresh edits, add `--write` unless the user specified a sandbox. For fresh review, diagnosis, planning or research without edits, pass `--sandbox read-only`.
+- On `--to`, `--resume` or `--resume-last`, omit `--write` and `--sandbox` to keep the recorded sandbox, even for "apply the top fix". Only change it when the user explicitly requests a sandbox change, including an explicit read-only limit. Forward that choice as a runtime control and strip it from the brief.
 
 Command selection:
 - Use exactly one `task` invocation per rescue handoff.
@@ -53,7 +54,7 @@ Command selection:
 - For a clearly requested sequential follow-up such as "keep going", "resume", "apply the top fix" or "dig deeper", use `--resume-last` only when the parent supplied neither `--to` nor `--fresh`; an offered candidate always uses its exact job ID.
 
 Safety rules:
-- Default to write-capable Codex work in `fugato:codex-rescue` for implementation and fix requests. Pass `--sandbox read-only` explicitly for diagnosis, planning, research, and review without requested edits.
+- If the recorded sandbox prevents the requested work, return the blocker. An edit request alone never authorizes a wider sandbox on a follow-up.
 - Pass task text through a single-quoted `DUET_TASK` heredoc with its delimiter absent as a complete line from the prompt. Keep runtime flags separate and shell-quote their values. Do not interpolate prompt text into shell command syntax.
 - Preserve the user's task text as-is apart from stripping routing and runtime flags.
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.

@@ -184,6 +184,90 @@ function runWithPreload(f, source, args) {
   return run(process.execPath, ["--import", preload, script, ...args], { cwd: f.repo, env: f.env });
 }
 
+// Run every poll due in the same tick together, advancing only the poll clock.
+const pollClock = `
+  let elapsed = 0, pending = [], tick = () => {};
+  const start = Date.now(), timeout = globalThis.setTimeout;
+  Date.now = () => start + elapsed;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms !== 100) return timeout(fn, ms, ...args);
+    if (!pending.length) setImmediate(() => {
+      elapsed += 100;
+      tick();
+      for (const resolve of pending.splice(0)) resolve();
+    });
+    pending.push(fn);
+  };
+`;
+
+test("cancel --all records all 16 intents before the first confirmation and shares the deadline", () => {
+  const f = fixture();
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const files = Array.from({ length: 16 }, (_, i) => {
+    const job = { id: "batch-" + i, jobClass: "task", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID,
+      status: i % 2 ? "queued" : "running", pid: process.pid, backend: i % 3 ? "codex" : "antigravity" };
+    upsertJob(f.repo, job);
+    return writeJobFile(f.repo, job.id, job);
+  });
+  const trace = path.join(f.dir, "trace");
+  const response = json(runWithPreload(f, pollClock + `
+    const files = ${JSON.stringify(files)};
+    let first;
+    tick = () => { first ??= files.filter(file => JSON.parse(fs.readFileSync(file)).cancelRequested).length; };
+    process.on("exit", () => fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ first, elapsed })));
+  `, ["cancel", "--all", "--json"]), 2);
+  assert.equal(response.jobs.length, 16);
+  assert.ok(response.jobs.every(job => job.confirmation === "unconfirmed"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(trace)), { first: 16, elapsed: 6000 });
+});
+
+test("wait detects a review wrapper dying after the first poll", () => {
+  const f = fixture();
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const job = { id: "review-during-wait", jobClass: "review", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID,
+    status: "running", pid: 2147483647, threadId: "thread", turnId: "turn" };
+  upsertJob(f.repo, job); writeJobFile(f.repo, job.id, job);
+  const result = json(runWithPreload(f, pollClock + `
+    const kill = process.kill;
+    process.kill = (pid, signal) => pid === 2147483647 && signal === 0 && !elapsed ? true : kill(pid, signal);
+    process.on("exit", () => fs.writeFileSync(${JSON.stringify(path.join(f.dir, "elapsed"))}, String(elapsed)));
+  `, ["wait", job.id, "--timeout-sec", "10", "--json"]), 1);
+  assert.equal(result.status, "failed");
+  assert.equal(result.blockers[0].code, "review_wrapper_exited");
+  assert.equal(result.recovery.turnStatus, "unknown");
+  assert.equal(fs.readFileSync(path.join(f.dir, "elapsed"), "utf8"), "100");
+});
+
+test("wait backs off unchanged unknown and running reads, resetting on a new handle or stop", () => {
+  const f = fixture();
+  f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
+  const job = { id: "wait-backoff", jobClass: "task", workspaceRoot: f.repo, sessionId: f.env.CODEX_COMPANION_SESSION_ID,
+    status: "failed", threadId: "thread", turnId: "original", result: { failureSource: "transport", turnEnded: false } };
+  upsertJob(f.repo, job);
+  const file = writeJobFile(f.repo, job.id, job), trace = path.join(f.dir, "reads");
+  const report = json(runWithPreload(f, pollClock + `
+    import { CodexAppServerClient } from ${JSON.stringify(new URL("../plugins/codex/scripts/lib/app-server.mjs", import.meta.url).href)};
+    const reads = [], file = ${JSON.stringify(file)};
+    CodexAppServerClient.connect = async () => ({
+      request: async () => {
+        reads.push(elapsed);
+        return { thread: { turns: [{ id: "new", status: "inProgress" }] } };
+      }, close() {}
+    });
+    tick = () => {
+      if (elapsed !== 3500 && elapsed !== 7000) return;
+      const job = JSON.parse(fs.readFileSync(file));
+      if (elapsed === 3500) job.turnId = "new";
+      else job.cancelRequested = { reason: "cancelled_by_user" };
+      fs.writeFileSync(file, JSON.stringify(job));
+    };
+    process.on("exit", () => fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify(reads)));
+  `, ["wait", job.id, "--timeout-sec", "9", "--json"]));
+  assert.equal(report.status, "running");
+  assert.equal(report.recovery.status, "running");
+  assert.deepEqual(JSON.parse(fs.readFileSync(trace)), [0, 1000, 3000, 3500, 4500, 6500, 7000, 8000]);
+});
+
 test("private PID receipts recover dead workers, fence late claims, and confirm cancelled abandoned reservations", () => {
   const f = fixture("review-ok");
   f.env.CODEX_COMPANION_HOME = process.env.CODEX_COMPANION_HOME;
@@ -209,6 +293,18 @@ test("private PID receipts recover dead workers, fence late claims, and confirm 
   const saved = storedJob(f, cancelled.id);
   assert.deepEqual([saved.status, saved.result.turnStatus, saved.result.interruptionReason, saved.result.interruptionConfirmed],
     ["cancelled", "notStarted", "cancelled_by_user", true]);
+  const interrupted = seed("task-abandoned-interrupt", { cancelRequested: { reason: "owner_lost" } });
+  for (const [id, status] of [[cancelled.id, "cancelled"], [interrupted.id, "interrupted"]]) {
+    const wait = json(f.call("wait", id, "--json"), 1);
+    const details = json(f.call("result", id, "--details"), 1);
+    const native = json(f.call("result", id, "--report"), 1);
+    assert.deepEqual([wait.status, details.status, native.status], [status, status, status]);
+    for (const report of [wait, details]) {
+      assert.equal(report.interruptionConfirmed, true);
+      assert.equal(report.recovery.source, "launcher-liveness");
+      assert.equal(report.turnResolution, "notStarted");
+    }
+  }
 });
 
 test("definitive spawn failure settles immediately while an ambiguous handshake allows a claim", () => {
@@ -298,6 +394,33 @@ test("wait leaves a live index-only launch intact and recovers an abandoned one"
   upsertJob(f.repo, { id, launcherPid: 2147483647 });
   assert.equal(direct(f.call(...args), 1).status, "failed");
   assert.equal(storedJob(f, id).turnResolution, "notStarted");
+});
+
+test("cancel --all confirms recovered review stops only with proof submission never started", () => {
+  for (const [id, submission, turnId, confirmed] of [
+    ["review-before", null, null, true],
+    ["review-uncertain", { threadId: "t" }, null, false],
+    ["review-legacy", undefined, null, false],
+    ["review-started", null, "turn", false]
+  ]) {
+    const cwd = makeTempDir("review-stop-"), sessionId = "review-session";
+    // The stop is already durable when the wrapper disappears. cancel --all's
+    // status check reconciles it before reading the outcome of the stop.
+    const record = { id, jobClass: "review", workspaceRoot: cwd, sessionId, status: "queued",
+      pid: 2147483647, turnSubmission: submission, turnId, cancelRequested: { reason: "cancelled_by_user" } };
+    writeJobFile(cwd, id, record);
+    upsertJob(cwd, record);
+    const result = run(process.execPath, [script, "cancel", "--all", "--json"], { cwd, env: { CODEX_COMPANION_SESSION_ID: sessionId } });
+    const saved = readJobFile(resolveJobFile(cwd, id));
+    for (const outcome of [saved.result, saved.report]) {
+      assert.equal(outcome.turnResolution, confirmed ? "notStarted" : "unknown", id);
+      assert.equal(outcome.turnEnded, confirmed, id);
+      assert.equal(outcome.interruptionConfirmed, confirmed, id);
+    }
+    const [outcome] = json(result, confirmed ? 0 : 2).jobs;
+    assert.equal(outcome.status, confirmed ? "cancelled" : "interrupt_unconfirmed");
+    assert.equal(outcome.confirmation, confirmed ? "confirmed" : "unconfirmed");
+  }
 });
 
 test("dead review wrapper reconciles to terminal unknown outcome while preserving live reviews", () => {
