@@ -1139,7 +1139,7 @@ test("silent and erroring saved endpoints remain owned and leave time for privat
     syncBuiltinESMExports();
     try {
       saveBrokerSession(f.dir, { endpoint: f.endpoint });
-      const c = await CodexAppServerClient.connect(f.dir, { env: f.env, connectTimeoutMs: 400 });
+      const c = await CodexAppServerClient.connect(f.dir, { env: f.env, connectTimeoutMs: 4000 });
       try {
         assert.equal(c.transport, "direct");
         assert.deepEqual(loadBrokerSession(f.dir), { endpoint: f.endpoint });

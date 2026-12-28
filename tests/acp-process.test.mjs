@@ -134,7 +134,8 @@ test("processIdentity compares recorded acpProcessStart independently of wall-cl
 });
 
 test("an unconfirmed tree keeps its submitted slot after wrapper and leader exit", t => {
-  const root = makeTempDir("acp-unconfirmed-");
+  // A job file is only read below a real path. The temporary folder of Windows has a short name.
+  const root = fs.realpathSync.native(makeTempDir("acp-unconfirmed-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const env = { ...process.env, CODEX_COMPANION_HOME: path.join(root, "isolated") };
   const ledger = path.join(env.CODEX_COMPANION_HOME, "duet", "concurrency", "slots.json");

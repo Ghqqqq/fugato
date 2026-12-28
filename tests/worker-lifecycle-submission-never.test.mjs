@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { lifecycleHarness, buildEnv, installFakeCodex } from './fake-codex-fixture.mjs';
 import { installFakeAntigravity } from './fake-antigravity-fixture.mjs';
 import { contextSetup } from '../plugins/codex/scripts/lib/setup-config.mjs';
-import { makeTempDir, readyBroker, requireLocalSockets, waitForCondition } from './helpers.mjs';
+import { makeTempDir, preloadedMain, readyBroker, requireLocalSockets, waitForCondition } from './helpers.mjs';
 import { sendBrokerShutdown } from '../plugins/codex/scripts/lib/broker-lifecycle.mjs';
 const {
   fs, path, initGitRepo, resolveStateDir, run, readJobFile, script, alive, fixture, json, direct, waitUntil, patchJob
@@ -56,7 +56,7 @@ for (const backend of ["codex", "antigravity", "review"]) {
       };`);
     const args = backend === "review" ? ["review", "--scope", "working-tree"] :
       ["task", "--fresh", "--json", "--backend", backend, "Submission barrier"];
-    const result = run(process.execPath, ["--import", preload, script, ...args], { cwd: f.repo, env: f.env });
+    const result = run(process.execPath, [preloadedMain(f.dir, preload, script), ...args], { cwd: f.repo, env: f.env });
     const id = /Job handle: ([^;]+)/.exec(result.stderr)?.[1];
     assert.ok(id, result.stderr);
     const saved = storedJob(f, id);
@@ -102,8 +102,15 @@ test("submission records distinguish a dead wrapper's pending start from a never
       const seed = direct(busy.call("task", "--fresh", "--sandbox", "read-only", "--direct", "--quiet", "seed"));
       fs.writeFileSync(busyGate, JSON.stringify({ code: -32001, message: "Shared Codex broker is busy." }));
       const launch = json(busy.call("task", "--to", seed.jobId, "--detached", "--json", "busy"));
-      await waitUntil(() => fs.readFileSync(storedJob(busy, launch.jobId).logFile, "utf8").includes("waiting for it to finish"));
-      const waiting = storedJob(busy, launch.jobId);
+      // It submits again every few seconds. Hold it, so that it ends between two attempts also on a slow machine.
+      const waiting = await waitUntil(() => {
+        const job = storedJob(busy, launch.jobId);
+        if (!fs.readFileSync(job.logFile, "utf8").includes("waiting for it to finish")) return;
+        process.kill(job.pid, "SIGSTOP");
+        const held = storedJob(busy, launch.jobId);
+        if (held.turnSubmission === null) return held;
+        process.kill(job.pid, "SIGCONT");
+      });
       await kill(waiting.pid);
       const admission = path.join(busy.env.CODEX_COMPANION_HOME, "duet", "thread-admission");
       for (const lock of fs.readdirSync(admission)) for (const owner of fs.readdirSync(path.join(admission, lock))) {

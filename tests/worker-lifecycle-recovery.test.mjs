@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lifecycleHarness } from './fake-codex-fixture.mjs';
+import { preloadedMain } from './helpers.mjs';
 import { unresolvedTask, resolveJobFile } from '../plugins/codex/scripts/lib/state.mjs';
 import { buildSingleJobSnapshot, buildStatusSnapshot, isDeadReviewWrapper, reconcileDeadReviewWrapper } from '../plugins/codex/scripts/lib/job-control.mjs';
 import { reconcileLostTurn } from '../plugins/codex/scripts/codex-companion.mjs';
@@ -181,7 +182,7 @@ function runWithPreload(f, source, args) {
   fs.writeFileSync(preload, `import cp from "node:child_process"; import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
     ${source}
     syncBuiltinESMExports();`);
-  return run(process.execPath, ["--import", preload, script, ...args], { cwd: f.repo, env: f.env });
+  return run(process.execPath, [preloadedMain(f.dir, preload, script), ...args], { cwd: f.repo, env: f.env });
 }
 
 // Run every poll due in the same tick together, advancing only the poll clock.

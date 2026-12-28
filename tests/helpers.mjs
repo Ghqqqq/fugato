@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 export function makeTempDir(prefix = "codex-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -82,6 +83,16 @@ export function linkStaticExecutable(targetPath, fixturePath, { rewriteShebang =
     fs.symlinkSync(cached, targetPath);
   }
   return targetPath;
+}
+
+// A preload under --import has a module graph of its own in Node 18.18, so a class
+// that it patches is not the class of the program. This runs both in one graph.
+export function preloadedMain(dir, preload, script) {
+  const file = path.join(dir, `main-${path.basename(preload)}`);
+  fs.writeFileSync(file, `import ${JSON.stringify(pathToFileURL(preload).href)};
+    process.argv[1] = ${JSON.stringify(script)};
+    await import(${JSON.stringify(pathToFileURL(script).href)});`);
+  return file;
 }
 
 export function run(command, args, options = {}) {
